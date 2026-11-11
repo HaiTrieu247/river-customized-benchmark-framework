@@ -924,3 +924,81 @@ def test_the_plans_protocol_is_checked_arm_by_arm(tmp_path):
     assert "arms.confstream.log_signals: the dir ran [], the plan says ['stability']" in probs
     assert "arms.default.log_signals: the dir ran [], the plan says ['stability']" in probs
     assert not any(p.startswith("arms.default.e_size") for p in probs)      # a fixed arm runs one member
+
+
+# --- E5 on a dir that never ran scaled_default (the retained full run) ---------------------------
+
+_LOBO_GLOBALS = ("LOBO_SELECTORS", "LOBO_REGIMES", "LOBO_CONTRASTS", "LOBO_PRIMARY")
+
+
+def _isolate_lobo_globals(monkeypatch):
+    for name in _LOBO_GLOBALS:
+        monkeypatch.setattr(S, name, getattr(S, name))
+
+
+def _lobo_globals():
+    return (list(S.LOBO_SELECTORS.items()), S.LOBO_REGIMES, S.LOBO_CONTRASTS, S.LOBO_PRIMARY)
+
+
+def test_without_scaled_default_a_dir_that_never_ran_it_reads_online_minus_default(tmp_path, monkeypatch):
+    _isolate_lobo_globals(monkeypatch)
+    S.drop_scaled_default_selector()
+    S.drop_scaled_default_selector()  # idempotent
+    assert S.LOBO_PRIMARY == ("lobo_target", "lobo_default") and S.LOBO_CONTRASTS[0] == S.LOBO_PRIMARY
+    assert "lobo_scaled_default" not in S.LOBO_SELECTORS and "scaled_default" not in S.LOBO_REGIMES
+    assert not any("lobo_scaled_default" in c for c in S.LOBO_CONTRASTS)
+    res, _ = _lobo(make_out_dir(tmp_path / "o", arms=("default", "confstream")))
+    assert _status(res)["analysis_status"] == "eligible"
+    assert "lobo_scaled_default" not in set(res["folds"]["selector"])
+    summ = res["summary"].query("variant == 'same_data' and analysis == 'all sources'").set_index("difference")
+    assert summ.loc["lobo_target_minus_lobo_default", "analysis_status"] == "eligible"
+    assert np.isfinite(summ.loc["lobo_target_minus_lobo_default", "mean"])
+
+
+def test_the_frozen_selector_and_dropping_scaled_default_commute(tmp_path, monkeypatch):
+    _isolate_lobo_globals(monkeypatch)
+    start = _lobo_globals()
+    S.enable_frozen_selector()
+    S.drop_scaled_default_selector()
+    one = _lobo_globals()
+    S.LOBO_SELECTORS, S.LOBO_REGIMES, S.LOBO_CONTRASTS, S.LOBO_PRIMARY = dict(start[0]), *start[1:]
+    S.drop_scaled_default_selector()
+    S.enable_frozen_selector()
+    assert _lobo_globals() == one
+    assert S.LOBO_REGIMES == ("default", "confstream", "frozen_prefix")
+    assert ("lobo_target", "lobo_frozen_prefix") in S.LOBO_CONTRASTS
+    assert ("lobo_frozen_prefix", "lobo_default") in S.LOBO_CONTRASTS
+    res, _ = _lobo(make_out_dir(tmp_path / "o", arms=("default", "frozen_prefix", "confstream")))
+    assert _status(res)["analysis_status"] == "eligible"
+    rows = res["folds"].query("variant == 'same_data'")
+    assert rows.query("selector == 'lobo_frozen_prefix'")["pick"].notna().all()
+    diffs = res["differences"].query("variant == 'same_data'")
+    assert diffs["lobo_target_minus_lobo_frozen_prefix"].notna().all()
+
+
+def test_a_dir_without_a_manifest_reads_its_panel_off_the_runs_only_when_asked(tmp_path, monkeypatch):
+    _isolate_lobo_globals(monkeypatch)
+    S.drop_scaled_default_selector()
+    out = make_out_dir(tmp_path / "o", arms=("default", "confstream"))
+    status = lambda d: pd.read_csv(d / "report" / "lobo" / "lobo_status.csv").set_index("variant").loc["same_data"]  # noqa: E731
+    S.write_lobo(out)
+    assert status(out)["analysis_status"] == "ineligible"            # no plan on file, none asked for
+    S.write_lobo(out, plan_from_runs=True)
+    st = status(out)
+    assert st["analysis_status"] == "eligible" and "--lobo-plan-from-runs" in st["plan_source"]
+    md = (out / "report" / "lobo" / "lobo.md").read_text()
+    assert "Q_confstream,test(a_lobo_target) - Q_confstream,test(a_lobo_default)" in md
+    # a cell absent from the runs is still expected: the plan is the cross product of what they hold
+    gap = make_out_dir(tmp_path / "g", arms=("default", "confstream"))
+    runs = [json.loads(x) for x in (gap / "runs.jsonl").read_text().splitlines() if x]
+    runs = [r for r in runs if not (r["algo"] == "DenStream" and r["fold"] == "kdd99" and r["arm"] == "confstream")]
+    (gap / "runs.jsonl").write_text("\n".join(json.dumps(r) for r in runs) + "\n")
+    S.write_lobo(gap, plan_from_runs=True)
+    st = status(gap)
+    assert st["analysis_status"] == "ineligible" and "DenStream/kdd99/confstream: not on file" in st["missing"]
+
+
+@pytest.mark.parametrize("flag", ["--lobo-without-scaled-default", "--lobo-plan-from-runs"])
+def test_the_e5_flags_belong_to_lobo(tmp_path, flag):
+    with pytest.raises(SystemExit):
+        S.main(["--out-dir", str(tmp_path), flag])

@@ -118,7 +118,10 @@ leave-one-source-out sensitivity. The panel it expects is read from a plan befor
 (``read_lobo_plan``: ``--campaign-config``, the dir's campaign manifest, or its run manifest), and a
 held-out block whose training panel misses a regime, a job or a common window chooses nothing and says
 why (``lobo_status.csv``); the mean over blocks stays undefined unless every expected block is whole.
-``--reduced-panel`` adds the sensitivity that excludes what is missing, apart. Under the split seed policy
+``--reduced-panel`` adds the sensitivity that excludes what is missing, apart. ``--lobo-frozen-selector`` adds
+the frozen-prefix selector; ``--lobo-without-scaled-default`` reads a dir that never ran ``scaled_default``
+(primary difference online minus default); ``--lobo-plan-from-runs`` reads a dir with no plan against the
+cross product of the algorithms and real folds its runs hold. Under the split seed policy
 the held-out-seed variant of ``write_selection`` is read only on seeds given explicitly
 (``resolve_heldout_seeds``).
 
@@ -1237,7 +1240,9 @@ LOBO_FROZEN_SELECTOR: tuple[str, str] = ("lobo_frozen_prefix", "frozen_prefix")
 
 
 def enable_frozen_selector() -> None:
-    """Add ``LOBO_FROZEN_SELECTOR`` to the LOBO selectors, regimes and contrasts of this process (idempotent)."""
+    """Add ``LOBO_FROZEN_SELECTOR`` to the LOBO selectors, regimes and contrasts of this process (idempotent).
+    Its second contrast is against the scaled-default selector, or against the default one where
+    ``drop_scaled_default_selector`` left the former out (the two calls commute)."""
     global LOBO_SELECTORS, LOBO_REGIMES, LOBO_CONTRASTS
     name, regime = LOBO_FROZEN_SELECTOR
     if name in LOBO_SELECTORS:
@@ -1245,7 +1250,30 @@ def enable_frozen_selector() -> None:
     others = {k: v for k, v in LOBO_SELECTORS.items() if k != "random"}
     LOBO_SELECTORS = {**others, name: regime, **({"random": None} if "random" in LOBO_SELECTORS else {})}
     LOBO_REGIMES = LOBO_REGIMES + (regime,)
-    LOBO_CONTRASTS = LOBO_CONTRASTS + (("lobo_target", name), (name, "lobo_scaled_default"))
+    ref = "lobo_scaled_default" if "lobo_scaled_default" in LOBO_SELECTORS else "lobo_default"
+    LOBO_CONTRASTS = LOBO_CONTRASTS + (("lobo_target", name), (name, ref))
+
+
+#: E5 on a dir that never ran ``scaled_default`` (the retained full run), asked for by name
+#: (``--lobo-without-scaled-default``, ``drop_scaled_default_selector``): that selector and its regime
+#: leave the panel, and the primary difference becomes ``Q_online,test(a_lobo_target) - Q_online,test(a_lobo_default)``.
+LOBO_PRIMARY_WITHOUT_SCALED: tuple[str, str] = ("lobo_target", "lobo_default")
+
+
+def drop_scaled_default_selector() -> None:
+    """Leave the scaled-default selector, its regime and every contrast with it out of the LOBO reading of
+    this process (idempotent), and make ``LOBO_PRIMARY_WITHOUT_SCALED`` the primary difference. A contrast
+    of the frozen-prefix selector against the scaled-default one becomes one against the default one."""
+    global LOBO_SELECTORS, LOBO_REGIMES, LOBO_CONTRASTS, LOBO_PRIMARY
+    gone = "lobo_scaled_default"
+    LOBO_SELECTORS = {k: v for k, v in LOBO_SELECTORS.items() if k != gone}
+    LOBO_REGIMES = tuple(r for r in LOBO_REGIMES if r != "scaled_default")
+    kept = [c for c in LOBO_CONTRASTS if gone not in c]
+    frozen = LOBO_FROZEN_SELECTOR[0]
+    if frozen in LOBO_SELECTORS and (frozen, "lobo_default") not in kept:
+        kept.append((frozen, "lobo_default"))
+    LOBO_PRIMARY = LOBO_PRIMARY_WITHOUT_SCALED
+    LOBO_CONTRASTS = (LOBO_PRIMARY,) + tuple(c for c in kept if c != LOBO_PRIMARY)
 
 
 #: Two training scores closer than this are tied; a tie goes to the algorithm whose name sorts first.
@@ -1304,6 +1332,21 @@ def lobo_plan(algos, folds, *, source: str, regimes=None, jobs: dict | None = No
                 cells[(a, f, r)] = {"via": via, "jobs": None if jobs is None else list(jobs.get((a, f, via), [])),
                                     "planned": planned is None or (a, f, via) in planned}
     return {"source": source, "algos": algos, "blocks": blocks, "cells": cells, "problems": problems}
+
+
+#: Where a ``--lobo-plan-from-runs`` panel was read: said in every status row and in ``lobo.md``.
+RUNS_PLAN_SOURCE = ("the runs on file (--lobo-plan-from-runs, the dir having no plan): every algorithm x real fold "
+                    "x regime of the cross product of the algorithms and real folds they hold is expected, so a "
+                    "missing cell is seen, but an algorithm or a stream never run at all is not")
+
+
+def lobo_plan_from_runs(runs: pd.DataFrame) -> dict:
+    """``lobo_plan`` read off ``runs`` (``analysis_support.run_table``), asked for by name, for a dir that
+    holds no plan (the retained full run has no manifest): the cross product of the algorithms and the
+    folds the runs hold, every cell required (``RUNS_PLAN_SOURCE`` says what it cannot see)."""
+    algos = set(runs["algo"]) if len(runs) else set()
+    folds = set(runs["fold"]) if len(runs) else set()
+    return lobo_plan(algos, folds, source=RUNS_PLAN_SOURCE)
 
 
 def plan_from_inventory(inv: dict, source: str) -> dict:
@@ -1855,7 +1898,8 @@ def _plan_expected_jobs(plan: dict) -> dict[str, int] | None:
 
 
 def write_lobo(out_dir: Path, rep_dir: Path | None = None, metric: str = "ari", band: float = BAND,
-               fill: bool = True, config: Path | None = None, reduced_panel: bool = False) -> list[Path]:
+               fill: bool = True, config: Path | None = None, reduced_panel: bool = False,
+               plan_from_runs: bool = False) -> list[Path]:
     """``lobo_real`` on ``out_dir``'s latest runs, into ``<rep>/lobo[_<metric>]/``: ``lobo_status.csv``,
     ``lobo_folds.csv``, ``lobo_training_scores.csv``, ``lobo_differences.csv``, ``lobo_summary.csv``,
     ``lobo_loso.csv``, ``coverage.csv`` and ``lobo.md``.
@@ -1865,7 +1909,8 @@ def write_lobo(out_dir: Path, rep_dir: Path | None = None, metric: str = "ari", 
     eligible. ``fill``: ``scaled_default`` of an algorithm without a distance parameter reads its
     ``default`` windows (``analysis_support.fill_identical_windows``), before any panel.
     ``reduced_panel`` (a sensitivity, asked for by name) also writes the reduced-panel tables into
-    ``<rep>/reduced_panel/``; they never replace the primary ones."""
+    ``<rep>/reduced_panel/``; they never replace the primary ones. ``plan_from_runs`` (asked for by name)
+    reads the panel of a dir with no plan off its runs (``lobo_plan_from_runs``); a dir with a plan keeps it."""
     from . import analysis_support as AS
 
     out_dir = Path(out_dir)
@@ -1874,6 +1919,8 @@ def write_lobo(out_dir: Path, rep_dir: Path | None = None, metric: str = "ari", 
     rep.mkdir(parents=True, exist_ok=True)
     plan = read_lobo_plan(out_dir, config)
     runs = AS.run_table(out_dir, arms=LOBO_REGIMES)
+    if plan is None and plan_from_runs:
+        plan = lobo_plan_from_runs(runs)
     tw = AS.tail_windows(out_dir, runs, metrics=(col,))
     filled: list[str] = []
     if fill:
@@ -1950,7 +1997,9 @@ def _lobo_markdown(out_dir, res, metric, band, filled, fill, runs, plan=None) ->
         "A held-out block whose training panel misses a cell (a regime, a job, or a window every candidate reads) "
         "chooses nothing; a missing or failed test job keeps the choice and leaves its test quality unavailable. "
         "Nothing is imputed, and no number of a narrowed panel stands in for the primary reading.", "",
-        f"Primary difference: `Q_{PRIMARY_TARGET},test(a_lobo_target) - Q_{PRIMARY_TARGET},test(a_lobo_scaled_default)` "
+        f"Selectors (regime each picks by): {', '.join(f'`{s}` ({r or 'uniform'})' for s, r in LOBO_SELECTORS.items())}. "
+        f"Candidates the plan expects: {', '.join(plan['algos']) if plan is not None else 'unknown'}.", "",
+        f"Primary difference: `Q_{PRIMARY_TARGET},test(a_{LOBO_PRIMARY[0]}) - Q_{PRIMARY_TARGET},test(a_{LOBO_PRIMARY[1]})` "
         f"(`{primary}`), per held-out block, then the mean over blocks. Seeds never add a block: {_n_tuner_seeds(runs)} "
         f"tuner seeds feed {diffs['held_out'].nunique() if len(diffs) else 0} blocks. With so few blocks the "
         "interval is coarse (resampled blocks, three or more); no difference here is read as equivalence when "
@@ -2021,16 +2070,30 @@ def main(argv=None) -> None:
     parser.add_argument("--lobo-frozen-selector", action="store_true",
                         help="with --lobo (E5): add the global choice by the frozen-prefix readings; frozen_prefix then "
                              "joins the required training panel of every selector")
+    parser.add_argument("--lobo-without-scaled-default", action="store_true",
+                        help="with --lobo (E5 on a dir that never ran scaled_default, e.g. the retained full run): "
+                             "leave that selector and its regime out; the primary difference becomes online minus "
+                             "default")
+    parser.add_argument("--lobo-plan-from-runs", action="store_true",
+                        help="with --lobo, on a dir with no plan (no campaign config, campaign or run manifest): "
+                             "expect every algorithm x real fold x regime of the cross product the runs hold; an "
+                             "algorithm or stream never run at all cannot be seen")
     args = parser.parse_args(argv)
+    for flag, on in (("--lobo-without-scaled-default", args.lobo_without_scaled_default),
+                     ("--lobo-plan-from-runs", args.lobo_plan_from_runs)):
+        if on and not args.lobo:
+            raise SystemExit(f"{flag} belongs to --lobo")
     if args.lobo_frozen_selector:
         if not args.lobo:
             raise SystemExit("--lobo-frozen-selector belongs to --lobo; the per-fold analysis reads another "
                              "selecting arm with --selecting-arm frozen_prefix")
         enable_frozen_selector()
+    if args.lobo_without_scaled_default:
+        drop_scaled_default_selector()
     if args.lobo:
         for p in write_lobo(Path(args.out_dir), metric=args.metric, band=args.band, fill=not args.no_fill_identical,
                             config=Path(args.campaign_config) if args.campaign_config else None,
-                            reduced_panel=args.reduced_panel):
+                            reduced_panel=args.reduced_panel, plan_from_runs=args.lobo_plan_from_runs):
             print(p)
         return
     seeds = lambda s: tuple(int(x) for x in s.split(",") if x.strip()) if s else None  # noqa: E731
