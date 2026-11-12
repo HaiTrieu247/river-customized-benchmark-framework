@@ -210,25 +210,37 @@ def arm_windows(tw: pd.DataFrame, arm: str, metric: str) -> pd.DataFrame:
     if sub.empty:
         return pd.DataFrame(columns=cols)
     sub = sub.assign(support=_column(sub, SUPPORT_COLS.get(metric)), window_id=_window_ids(sub))
-    # --data-seed per_run: a fixed arm runs once per realisation, and each run is a replicate of its own,
-    # paired with the online run of the same realisation (spec 2026-11-12, section 3.2)
-    realised = sub["realisation"].notna() if "realisation" in sub.columns else pd.Series(False, index=sub.index)
-    if realised.any() and not realised.all():
-        raise ValueError(f"{arm}: runs with and without a realisation in one table")
-    if arm in C.FIXED_ARMS and not realised.any():
-        g = sub.groupby(["algo", "fold", "window"], sort=True)
-        out = pd.DataFrame({"value": g[metric].mean(), "n_runs": g.size(), "support": g["support"].agg(_agree),
-                            "window_id": g["window_id"].agg(_agree)}).reset_index()
-        out["replicate"] = "fixed"
-        out["model_seed"] = None
-    else:
-        out = sub[["algo", "fold", "seed", "model_seed", "window", metric, "support", "window_id"]].rename(
+    # --data-seed per_run: on a generated stream a fixed arm runs once per realisation, under the seed of the
+    # online run of that realisation, and each such run is a replicate of its own, paired with it (spec
+    # 2026-11-12, section 3.2). Elsewhere a fixed arm's seed is a model seed or None, never a tuner seed.
+    paired = pd.Series(False, index=sub.index)
+    if arm in C.FIXED_ARMS:
+        online = tw[~tw["arm"].isin(list(C.FIXED_ARMS))]
+        online_seeds = {k: set(g["seed"].dropna()) for k, g in online.groupby(["algo", "fold"])}
+        for k, g in sub.groupby(["algo", "fold"]):
+            seeds = set(g["seed"].dropna())
+            if seeds and g["seed"].notna().all() and seeds <= online_seeds.get(k, set()):
+                paired.loc[g.index] = True
+    parts = []
+    fixed_rows = sub[~paired] if arm in C.FIXED_ARMS else sub.iloc[0:0]
+    own_rows = sub[paired] if arm in C.FIXED_ARMS else sub
+    if not fixed_rows.empty:
+        g = fixed_rows.groupby(["algo", "fold", "window"], sort=True)
+        part = pd.DataFrame({"value": g[metric].mean(), "n_runs": g.size(), "support": g["support"].agg(_agree),
+                             "window_id": g["window_id"].agg(_agree)}).reset_index()
+        part["replicate"] = "fixed"
+        part["model_seed"] = None
+        parts.append(part)
+    if not own_rows.empty:
+        part = own_rows[["algo", "fold", "seed", "model_seed", "window", metric, "support", "window_id"]].rename(
             columns={"seed": "replicate", metric: "value"})
-        out["n_runs"] = 1
-        key = list(zip(out["algo"], out["fold"], out["replicate"].map(seed_key), out["model_seed"].map(seed_key),
-                       out["window"]))
+        part["n_runs"] = 1
+        key = list(zip(part["algo"], part["fold"], part["replicate"].map(seed_key), part["model_seed"].map(seed_key),
+                       part["window"]))
         if len(set(key)) != len(key):
             raise ValueError(f"{arm}: two runs read one window under the same tuner seed and model seed")
+        parts.append(part)
+    out = pd.concat([x[cols] for x in parts], ignore_index=True)
     out = out[cols].reset_index(drop=True)
     out["model_seed"] = pd.Series([seed_key(v) for v in out["model_seed"]], index=out.index, dtype=object)
     for c in ("support", "window_id"):
@@ -311,7 +323,6 @@ def paired_contrast(tw: pd.DataFrame, arm_a: str, arm_b: str, metric: str) -> pd
     arm (``broadcast``); two fixed arms are one replicate. A pair without a common window keeps its
     row, undefined, with the reason; an (algo, fold) with one arm only is reported the same."""
     a, b = arm_windows(tw, arm_a, metric), arm_windows(tw, arm_b, metric)
-    fixed_a, fixed_b = arm_a in C.FIXED_ARMS, arm_b in C.FIXED_ARMS
     rows = []
     cells = sorted(set(zip(a["algo"], a["fold"])) | set(zip(b["algo"], b["fold"])))
     for algo, fold in cells:
@@ -322,6 +333,8 @@ def paired_contrast(tw: pd.DataFrame, arm_a: str, arm_b: str, metric: str) -> pd
         if ga.empty or gb.empty:
             rows.append({**base, "replicate": None, "note": f"no reading of {arm_a if ga.empty else arm_b}"})
             continue
+        # a fixed arm is one replicate here unless it ran once per realisation (``arm_windows``)
+        fixed_a, fixed_b = (ga["replicate"] == "fixed").all(), (gb["replicate"] == "fixed").all()
         fixed = ("fixed", None)
         if fixed_a and fixed_b:
             pairs = [(fixed, fixed, fixed, False)]

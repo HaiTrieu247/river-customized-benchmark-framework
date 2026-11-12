@@ -174,3 +174,8 @@ Spec: `docs/superpowers/specs/2026-11-12-full-run-v2-design.md`, mục 3.2. Test
   trường hợp khác.
 - Manifest ghi `protocol.data_seed = "per_run"` và một mục cho mỗi cặp (luồng, data seed).
 - Một số nguyên giữ nghĩa cũ: một data seed cho cả thư mục.
+- Static reference dưới `per_run` (`tests/test_v2_reference.py`): `sweep --data-seed per_run` chạy mọi điểm
+  quét của luồng sinh trên bản chọn (data seed 1000); `oracle_static.json` ghi `select_data_seed`;
+  `run --arms oracle_static` chạy lại cấu hình được chọn trên từng bản đánh giá và từ chối khi bản chọn trùng
+  bản đang chạy hoặc không được ghi. Trên luồng sinh, quy tắc "không đọc trên model seed đã chọn" được thay
+  bằng quy tắc về bản sinh; trên luồng thật nó giữ nguyên.

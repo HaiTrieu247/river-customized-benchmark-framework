@@ -138,3 +138,14 @@ The paper built on this pipeline numbers its follow-up experiments E1-E10 (`resu
   `constructor_params`.
 - Chỉ số mới: `lag_ari_all_win` (ARI trên mọi cửa sổ có nhãn, kể cả cửa sổ một lớp),
   `lag_ari_all_win_tail_mean`, `lag_nmi_win_tail_mean`, `lag_purity_win_tail_mean`.
+
+**Giao thức v2, static reference và ba giai đoạn (2026-11-12).** Một campaign có khối
+`reference: {n_points, sobol_seed, model_seeds, incumbents}` chạy theo ba giai đoạn:
+
+    python -m conf_pipeline.campaign --config X.json --stage runs --execute
+    python -m conf_pipeline.campaign --config X.json --stage sweep --execute
+    python -m conf_pipeline.campaign --config X.json --stage oracle --execute
+
+Giai đoạn sau bị từ chối khi giai đoạn trước còn job chưa có dòng kết quả (job lỗi hoặc quá thời gian vẫn tính
+là đã chạy). `--stage S --status` liệt kê job còn thiếu. Dưới `--data-seed per_run`, sweep của luồng sinh chạy
+trên bản chọn (data seed 1000) và reference được chạy lại trên từng bản đánh giá.

@@ -243,9 +243,14 @@ def replicate_view(values: pd.DataFrame, value_cols=("value",), split: bool = Tr
     if not split or out.empty:
         return out
     fixed = out["arm"].isin(list(C.FIXED_ARMS))
-    if "realisation" in out.columns:
-        # --data-seed per_run: a fixed run of a realisation pairs with the online run of that realisation
-        fixed &= out["realisation"].isna()
+    _tuple = lambda k: k if isinstance(k, tuple) else (k,)  # noqa: E731
+    online_seeds = {_tuple(k): {int(s) for s in g["seed"].dropna()} for k, g in out[~fixed].groupby(list(keys))}
+    # --data-seed per_run: a fixed arm that ran once per realisation carries the seeds of the online runs of
+    # its (algo, fold); those runs pair with them and are not broadcast (analysis_support.arm_windows)
+    for k, g in out[fixed].groupby([*keys, "arm"], sort=False, dropna=False):
+        seeds = set(g["seed"].dropna())
+        if seeds and g["seed"].notna().all() and seeds <= online_seeds.get(_tuple(k)[:len(keys)], set()):
+            fixed.loc[g.index] = False
     online = out[~fixed]
     pair_seeds = {k: sorted({int(s) for s in g["seed"].dropna()}) for k, g in online.groupby(list(keys))}
     dir_seeds = sorted({int(s) for s in online["seed"].dropna()})

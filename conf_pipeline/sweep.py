@@ -188,7 +188,10 @@ def _sweep_job(algo, fold, seeds_of, n_samples, h, proto, config_id,
         "max_micro_clusters": proto["max_micro_clusters"],
         "freeze_after_window": proto["freeze_after_window"], "member_log": None,
         "config_id": config_id, "unit_override": unit_override, "params_override": params_override,
-        "data_seed": proto["data_seed"], "score_partition": proto["score_partition"],
+        # under per_run a fixed point of a generated stream is read on the selection realisation, apart
+        # from the realisations the arms run on (spec 2026-11-12, section 3.4)
+        "data_seed": C.data_seed_of(fold, C.SELECTION_DATA_SEED - C.DATA_SEED_OFFSET, proto["data_seed"]),
+        "data_seed_mode": proto["data_seed"], "score_partition": proto["score_partition"],
         "scaling_rule": proto["stream_scaling"], "stream_scaling": C.stream_scaling_of(fold, proto["stream_scaling"]),
         "scaling_window": (C.scaling_window(proto["scaling_window"], h) if proto["stream_scaling"] != "none" else None),
     }
@@ -404,6 +407,8 @@ def select_oracle(out_dir, metrics: tuple[str, ...] = C.ORACLE_METRICS) -> dict:
             "select_metric": metric,
             **{m: best.get(m) for m in metrics},
             "select_seeds": best["seeds"],
+            # the realisation a generated stream's reference was selected on (None: a real stream)
+            "select_data_seed": best.get("data_seed"),
             "select_sd": best.get(f"{metric}_sd"),
             "n_ok": n_ok,
             "n_error": n_configs - n_ok,
@@ -418,7 +423,7 @@ def _csv(value: str) -> list[str]:
     return [v.strip() for v in value.split(",") if v.strip()]
 
 
-def main() -> None:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--algos", default=",".join(C.ALGOS))
     parser.add_argument("--folds", default=",".join(C.FOLDS))
@@ -447,7 +452,7 @@ def main() -> None:
     parser.add_argument("--timeout", type=int, default=C.TIMEOUT_S)
     parser.add_argument("--no-cmm", action="store_true",
                         help="leave CMM (cmm, cmm_strict) out of the per-window external readings")
-    parser.add_argument("--data-seed", type=int, default=C.DATA_SEED,
+    parser.add_argument("--data-seed", type=C.parse_data_seed, default=C.DATA_SEED,
                         help="seed of the synthetic streams' generators (match the arms' --data-seed)")
     parser.add_argument("--stream-scaling", default=C.STREAM_SCALING, choices=C.STREAM_SCALING_RULES,
                         help="match the arms' --stream-scaling (default protocol)")
@@ -476,54 +481,65 @@ def main() -> None:
     parser.add_argument("--incumbents-from", default=None,
                         help="the out dir whose windows.jsonl --incumbents reads (default: --out-dir), "
                              "to sweep a reference for arms run elsewhere")
-    args = parser.parse_args()
+    return parser
+
+
+def plan_jobs(args, out: Path) -> tuple[list[dict], dict, int]:
+    """The jobs a ``sweep`` command with ``args`` runs (the design and, with ``--incumbents``, the
+    candidates read from the arms' windows), its history entry and the Sobol seed. Nothing is run."""
+    algos = _csv(args.algos)
+    unknown = [a for a in algos if a not in SPACES]
+    if unknown:
+        raise SystemExit(f"no search space for {unknown}; known: {sorted(SPACES)}")
+    n_samples = args.n_samples or None
+    folds = _csv(args.folds)
+    if args.runtime_gate and args.no_runtime_gate:
+        raise SystemExit("give --runtime-gate or --no-runtime-gate, not both")
+    gate = {} if args.runtime_gate else {"runtime_factor": None}
+    gate["score_partition"] = args.score_partition
+    gate["stream_scaling"], gate["scaling_window"] = args.stream_scaling, args.scaling_window
+    if args.seed_policy == "split":
+        if args.seed is not None or args.seeds is not None:
+            raise SystemExit("--seed and --seeds are the shared policy's; under the split policy give "
+                             "--sobol-seed (the design) and --model-seeds (the runs), or --seed-policy shared")
+        design_seed = 1 if args.sobol_seed is None else args.sobol_seed
+        run_seeds = None
+        seeds_kw = dict(seed_policy="split", model_seed=args.model_seed,
+                        model_seeds=tuple(int(s) for s in _csv(args.model_seeds)) if args.model_seeds else None)
+    else:
+        given = [f for f, v in (("--sobol-seed", args.sobol_seed), ("--model-seed", args.model_seed),
+                                ("--model-seeds", args.model_seeds)) if v is not None]
+        if given:
+            raise SystemExit(f"{', '.join(given)} belong to the split policy; the shared policy takes --seed, --seeds")
+        design_seed = 1 if args.seed is None else args.seed
+        run_seeds = tuple(int(s) for s in _csv(args.seeds)) if args.seeds else None
+        seeds_kw = dict(seed_policy="shared")
+    jobs = build_sweep_jobs(
+        algos, folds, n_points=args.n_points, seed=design_seed, n_samples=n_samples, h=args.h,
+        run_seeds=run_seeds, freeze_after_window=args.freeze_after_window, data_seed=args.data_seed,
+        **seeds_kw, **gate,
+    )
+    history = {"n_points": args.n_points}
+    if args.incumbents:
+        source = Path(args.incumbents_from) if args.incumbents_from else out
+        incumbents = build_incumbent_jobs(source, algos, folds, seed=design_seed,
+                                          n_samples=n_samples, h=args.h, run_seeds=run_seeds,
+                                          freeze_after_window=args.freeze_after_window,
+                                          data_seed=args.data_seed, **seeds_kw, **gate)
+        print(f"{len(incumbents)} incumbent jobs from {source / 'windows.jsonl'}")
+        history["incumbents_from"] = str(source / "windows.jsonl")
+        jobs += incumbents
+    for j in jobs:
+        j["cmm"] = not args.no_cmm
+    return jobs, history, design_seed
+
+
+def main(argv=None) -> None:
+    args = build_parser().parse_args(argv)
 
     out = Path(args.out_dir)
     if not args.select_only:
-        algos = _csv(args.algos)
-        unknown = [a for a in algos if a not in SPACES]
-        if unknown:
-            raise SystemExit(f"no search space for {unknown}; known: {sorted(SPACES)}")
-        n_samples = args.n_samples or None
-        folds = _csv(args.folds)
-        if args.runtime_gate and args.no_runtime_gate:
-            raise SystemExit("give --runtime-gate or --no-runtime-gate, not both")
-        gate = {} if args.runtime_gate else {"runtime_factor": None}
-        gate["score_partition"] = args.score_partition
-        gate["stream_scaling"], gate["scaling_window"] = args.stream_scaling, args.scaling_window
-        if args.seed_policy == "split":
-            if args.seed is not None or args.seeds is not None:
-                raise SystemExit("--seed and --seeds are the shared policy's; under the split policy give "
-                                 "--sobol-seed (the design) and --model-seeds (the runs), or --seed-policy shared")
-            design_seed = 1 if args.sobol_seed is None else args.sobol_seed
-            run_seeds = None
-            seeds_kw = dict(seed_policy="split", model_seed=args.model_seed,
-                            model_seeds=tuple(int(s) for s in _csv(args.model_seeds)) if args.model_seeds else None)
-        else:
-            given = [f for f, v in (("--sobol-seed", args.sobol_seed), ("--model-seed", args.model_seed),
-                                    ("--model-seeds", args.model_seeds)) if v is not None]
-            if given:
-                raise SystemExit(f"{', '.join(given)} belong to the split policy; the shared policy takes --seed, --seeds")
-            design_seed = 1 if args.seed is None else args.seed
-            run_seeds = tuple(int(s) for s in _csv(args.seeds)) if args.seeds else None
-            seeds_kw = dict(seed_policy="shared")
-        jobs = build_sweep_jobs(
-            algos, folds, n_points=args.n_points, seed=design_seed, n_samples=n_samples, h=args.h,
-            run_seeds=run_seeds, freeze_after_window=args.freeze_after_window, data_seed=args.data_seed,
-            **seeds_kw, **gate,
-        )
-        history = {"n_points": args.n_points}
-        if args.incumbents:
-            source = Path(args.incumbents_from) if args.incumbents_from else out
-            incumbents = build_incumbent_jobs(source, algos, folds, seed=design_seed,
-                                              n_samples=n_samples, h=args.h, run_seeds=run_seeds,
-                                              freeze_after_window=args.freeze_after_window,
-                                              data_seed=args.data_seed, **seeds_kw, **gate)
-            print(f"{len(incumbents)} incumbent jobs from {source / 'windows.jsonl'}")
-            history["incumbents_from"] = str(source / "windows.jsonl")
-            jobs += incumbents
-        for j in jobs:
-            j["cmm"] = not args.no_cmm
+        jobs, history, design_seed = plan_jobs(args, out)
         run_sweep(
             jobs, out, workers=args.workers, timeout=args.timeout,
             retry_failed=args.retry_failed, force=args.force, design={"sobol_seed": design_seed},

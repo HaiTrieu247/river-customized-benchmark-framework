@@ -1345,10 +1345,6 @@ def plan_jobs(args: argparse.Namespace) -> tuple[list[dict], list[tuple[dict, di
             raise SystemExit(f"--data-seed per_run: tuner seeds must be consecutive from 101, got {tuner}")
         if len(seed_kw["fixed_model_seeds"]) != 1:
             raise SystemExit("--data-seed per_run takes one fixed model seed: a run is keyed by its realisation")
-        if "oracle_static" in arms:
-            raise SystemExit("--data-seed per_run: the static reference of a generated stream is selected on a "
-                             "selection realisation (data seed 1000) and rerun on the others; that step is not "
-                             "in this driver yet (plan 2 of docs/superpowers/specs/2026-11-12-full-run-v2-design.md)")
     signals = list(check_signals(_csv(args.signals)))
     if signals and not args.log_members:
         raise SystemExit("--signals needs --log-members: the readings are written only to the member logs")
@@ -1423,7 +1419,15 @@ def plan_jobs(args: argparse.Namespace) -> tuple[list[dict], list[tuple[dict, di
             job["config_id"], job["unit_override"] = entry.get("config_id"), entry["unit"]
             job["params_override"] = entry.get("params_override")
             # The reference is never read on a model seed that picked it (docs/SEED_RULES.md, rule 4).
-            if policy == "split" and job["model_seed"] is not None and job["model_seed"] in (entry.get("select_seeds") or []):
+            if per_run_mode and job["data_seed"] is not None:
+                # a generated stream: the reference is read on realisations other than the one it was
+                # selected on (spec 2026-11-12, section 3.4); the data differ, so the model seed may repeat
+                if entry.get("select_data_seed") in (None, job["data_seed"]):
+                    raise SystemExit(
+                        f"the reference of {algo}/{fold} was selected on data seed {entry.get('select_data_seed')!r} "
+                        f"and would be read on data seed {job['data_seed']}: under --data-seed per_run it must be "
+                        f"selected on a realisation of its own (sweep --data-seed per_run reads {C.SELECTION_DATA_SEED})")
+            elif policy == "split" and job["model_seed"] is not None and job["model_seed"] in (entry.get("select_seeds") or []):
                 picked.append(f"{algo}/{fold} model seed {job['model_seed']}")
         if args.log_members:
             job["member_log"] = _member_log_path(out, job)

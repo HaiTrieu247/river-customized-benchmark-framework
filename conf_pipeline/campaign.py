@@ -33,6 +33,8 @@ content differs stops ``run`` before its row is written.
 from __future__ import annotations
 
 import argparse
+import contextlib
+import io
 import hashlib
 import json
 import os
@@ -238,6 +240,15 @@ def check_config(cfg: dict) -> None:
         if proto[key] != want:
             raise SystemExit(f"protocol.{key} = {proto[key]!r} but the repo's locked value is {want!r} "
                              f"(_common.{REPO_CONSTANTS[key]}); a campaign does not retune the protocol")
+    ref = cfg.get("reference")
+    if ref is not None:
+        lack = [k for k in REFERENCE_KEYS if k not in ref]
+        if lack:
+            raise SystemExit(f"campaign reference lacks {lack}")
+        both = sorted(set(ref["model_seeds"]) & set(proto["fixed_model_seeds"]))
+        if both:
+            raise SystemExit(f"reference.model_seeds and protocol.fixed_model_seeds share {both}: the reference "
+                             "would be reread on a model seed that selected it (docs/SEED_RULES.md, rule 4)")
     if not isinstance(cfg["operational"].get("timeout_s"), int) or cfg["operational"]["timeout_s"] <= 0:
         raise SystemExit("operational.timeout_s must be a positive integer of seconds")
 
@@ -274,6 +285,71 @@ def run_argv(cfg: dict, group: dict, out_dir: Path, workers: int, dry_run: bool 
         argv.append("--dry-run")
     assert not set(argv) & set(BYPASS_FLAGS)
     return argv
+
+
+#: The stages of a campaign with a ``reference`` block (spec 2026-11-12, section 5.1): the arms, the sweep
+#: of fixed configurations (with the arms' incumbents), the reruns of the configuration it selects.
+STAGES = ("runs", "sweep", "oracle")
+REFERENCE_KEYS = ("n_points", "sobol_seed", "model_seeds", "incumbents")
+
+
+def sweep_argv(cfg: dict, out_dir: Path, workers: int, dry_run: bool = False) -> list[str]:
+    """The ``conf_pipeline.sweep`` arguments of the campaign's reference, under the campaign's protocol."""
+    p, ref = cfg["protocol"], cfg["reference"]
+    algos = [a for g in cfg["groups"] for a in g["algos"]]
+    argv = ["--algos", ",".join(algos), "--folds", ",".join(cfg["folds"]), "--n-points", str(int(ref["n_points"])),
+            "--seed-policy", p["seed_policy"], "--sobol-seed", str(int(ref["sobol_seed"])),
+            "--model-seed", str(p["model_seed"]), "--model-seeds", ",".join(map(str, ref["model_seeds"])),
+            "--data-seed", str(p["data_seed"]), "--n-samples", str(p["n_samples"]), "--h", str(p["h"]),
+            "--freeze-after-window", str(p["freeze_after_window"]), "--score-partition", p["score_partition"],
+            "--stream-scaling", p["stream_scaling"], "--out-dir", str(out_dir), "--workers", str(int(workers)),
+            "--timeout", str(cfg["operational"]["timeout_s"])]
+    if p.get("scaling_window") is not None:
+        argv += ["--scaling-window", str(int(p["scaling_window"]))]
+    if p["runtime_gate"]:
+        argv.append("--runtime-gate")
+    if not p["cmm"]:
+        argv.append("--no-cmm")
+    if ref["incumbents"]:
+        argv.append("--incumbents")
+    if dry_run:
+        argv.append("--dry-run")
+    assert not set(argv) & set(BYPASS_FLAGS)
+    return argv
+
+
+def oracle_argv(cfg: dict, group: dict, out_dir: Path, workers: int, dry_run: bool = False) -> list[str]:
+    """The ``conf_pipeline.run`` arguments that rerun the selected reference for one group."""
+    return run_argv({**cfg, "arms": ["oracle_static"]}, group, out_dir, workers, dry_run=dry_run)
+
+
+def stage_missing(cfg: dict, out_dir: Path, stage: str) -> list[str]:
+    """What ``stage`` has not produced yet, as readable lines; empty when the stage is complete. A job with a
+    row counts as run, whatever its status: an error or a timeout is a result, a missing row is not."""
+    out_dir = Path(out_dir)
+    if stage == "sweep":
+        from . import sweep as S
+
+        if not (out_dir / "windows.jsonl").exists():
+            return [f"no windows.jsonl in {out_dir}: the sweep reads the arms' incumbents from it"]
+        args = S.build_parser().parse_args(sweep_argv(cfg, out_dir, 1, dry_run=True))
+        with contextlib.redirect_stdout(io.StringIO()):
+            jobs, _, _ = S.plan_jobs(args, out_dir)
+        rows = out_dir / "sweep.jsonl"
+        done = {S._row_key(r) for r in C.read_jsonl(rows)} if rows.exists() else set()
+        missing = [f"{j['algo']}/{j['fold']}/config={j['config_id']}/seed={j['seed']}" for j in jobs
+                   if S._job_key(j) not in done]
+        oracle = out_dir / C.ORACLE_JSON.name
+        if not missing and not (oracle.exists() and oracle.stat().st_mtime >= rows.stat().st_mtime):
+            missing = [f"{C.ORACLE_JSON.name} is absent or older than sweep.jsonl: the selection has not run"]
+        return missing
+    inv = inventory(cfg if stage == "runs" else {**cfg, "arms": ["oracle_static"]}, out_dir)
+    from .analysis_support import latest_attempts, seed_key
+
+    latest = latest_attempts(C.read_jsonl(out_dir / "runs.jsonl")) if (out_dir / "runs.jsonl").exists() else {}
+    return [f"{j['algo']}/{j['fold']}/{j['arm']}/seed={j['seed']}" for j in inv["jobs"]
+            if (j["algo"], j["fold"], j["arm"], seed_key(j["seed"]), seed_key(j["model_seed"]), j["config_id"])
+            not in latest]
 
 
 def job_key(job: dict) -> tuple:
@@ -492,6 +568,45 @@ def _print_measurement(ms: dict) -> None:
         print(f"    campaign: open, {c}")
 
 
+def _later_stage(cfg: dict, out_dir: Path, workers: int, args) -> None:
+    """The sweep or the oracle stage: refused without a reference block or before the stage it rests on."""
+    from . import sweep as S
+
+    if cfg.get("reference") is None:
+        raise SystemExit(f"--stage {args.stage} needs a reference block in the campaign config {REFERENCE_KEYS}")
+    # every stage before this one, in order: the oracle stage rests on the runs as well as on the sweep
+    before, missing = STAGES[STAGES.index(args.stage) - 1], []
+    for earlier in STAGES[:STAGES.index(args.stage)]:
+        missing = stage_missing(cfg, out_dir, earlier)
+        if missing:
+            before = earlier
+            break
+    commands = ([("conf_pipeline.sweep", sweep_argv(cfg, out_dir, workers))] if args.stage == "sweep" else
+                [("conf_pipeline.run", oracle_argv(cfg, g, out_dir, workers)) for g in cfg["groups"]])
+    if args.status:
+        print(json.dumps({"stage": args.stage, "missing": stage_missing(cfg, out_dir, args.stage),
+                          f"missing_{before}": missing}, indent=2))
+        return
+    for module, argv in commands:
+        print(f"  {args.stage}: PYTHONHASHSEED={C.PYTHONHASHSEED} python -m {module} " + " ".join(argv))
+    if not args.execute:
+        print(f"dry run: nothing executed ({len(missing)} jobs of the {before} stage still missing)")
+        return
+    if missing:
+        raise SystemExit(f"the {before} stage is not complete ({len(missing)} missing, first: {missing[0]}); "
+                         f"finish it before --stage {args.stage}")
+    if os.environ.get("PYTHONHASHSEED") != C.PYTHONHASHSEED:
+        raise SystemExit(f"run the campaign with PYTHONHASHSEED={C.PYTHONHASHSEED}")
+    guard_out_dir(out_dir)
+    on_file = load_manifest(out_dir)
+    if on_file is None or on_file.get("config_sha256") != config_sha256(cfg):
+        raise SystemExit(f"the config differs from the one {out_dir} was run under (or no runs stage was run "
+                         "there): run --stage runs --execute with this config first, so the campaign manifest "
+                         "records it and the arms it adds are run")
+    for module, argv in commands:
+        (S.main if module.endswith("sweep") else R.main)(argv)
+
+
 def main(argv=None) -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--config", required=True, help="a campaign config (conf_pipeline/campaigns/*.json)")
@@ -501,6 +616,10 @@ def main(argv=None) -> None:
     group.add_argument("--dry-run", action="store_true", help="print the inventory and the commands (the default)")
     group.add_argument("--execute", action="store_true", help="write the campaign manifest and run every group")
     group.add_argument("--status", action="store_true", help="per arm, the latest status of every inventory job")
+    parser.add_argument("--stage", default="runs", choices=STAGES,
+                        help="runs (the arms, the default), sweep (the fixed configurations, after runs) or "
+                             "oracle (the reruns of the selected reference, after sweep); the last two need a "
+                             "reference block in the config")
     parser.add_argument("--write-inventory", default=None,
                         help="dry run: write the inventory as JSON to this path (outside the out dir)")
     args = parser.parse_args(argv)
@@ -508,6 +627,9 @@ def main(argv=None) -> None:
     cfg = load_config(cfg_path)
     out_dir = Path(args.out_dir or cfg["out_dir"])
     workers = int(args.workers or cfg["operational"].get("workers", 1))
+    if args.stage != "runs":
+        _later_stage(cfg, out_dir, workers, args)
+        return
     inv = inventory(cfg, out_dir)
     if args.status:
         print(json.dumps({"status": status(out_dir, inv), "fingerprints": refresh_fingerprints(out_dir),
