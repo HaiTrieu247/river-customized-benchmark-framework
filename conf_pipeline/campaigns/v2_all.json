@@ -1,0 +1,772 @@
+{
+  "name": "v2_all",
+  "state_dir": "conf_pipeline/out/_runall/v2_all",
+  "steps": [
+    {
+      "name": "preflight full_v2 runs",
+      "campaign": "conf_pipeline/campaigns/full_v2.json",
+      "stage": "runs",
+      "config_name": "preflight_full_v2",
+      "override": {
+        "name": "preflight_full_v2",
+        "out_dir": "conf_pipeline/out/_preflight/full_v2",
+        "folds": [
+          "covtype",
+          "covtype_raw",
+          "scale_drift",
+          "scale_drift_std"
+        ],
+        "groups": [
+          {
+            "name": "preflight",
+            "algos": [
+              "DenStream",
+              "CluStream",
+              "HPStreamStableLabels",
+              "RepStream",
+              "DBSTREAM",
+              "STREAMKMeans",
+              "SOStream",
+              "BIRCH",
+              "DenStreamPatchedFast"
+            ],
+            "tuner_seeds": [
+              101
+            ]
+          }
+        ],
+        "protocol": {
+          "n_samples": 3000,
+          "h": 300,
+          "e_size": 4,
+          "e_test": 2,
+          "freeze_after_window": 3
+        },
+        "operational": {
+          "timeout_s": 1800,
+          "workers": 16,
+          "timeout_source": "preflight: a miniature"
+        },
+        "reference": {
+          "n_points": 2
+        }
+      },
+      "require_ok": true
+    },
+    {
+      "name": "preflight full_v2 sweep",
+      "campaign": "conf_pipeline/campaigns/full_v2.json",
+      "stage": "sweep",
+      "config_name": "preflight_full_v2",
+      "override": {
+        "name": "preflight_full_v2",
+        "out_dir": "conf_pipeline/out/_preflight/full_v2",
+        "folds": [
+          "covtype",
+          "covtype_raw",
+          "scale_drift",
+          "scale_drift_std"
+        ],
+        "groups": [
+          {
+            "name": "preflight",
+            "algos": [
+              "DenStream",
+              "CluStream",
+              "HPStreamStableLabels",
+              "RepStream",
+              "DBSTREAM",
+              "STREAMKMeans",
+              "SOStream",
+              "BIRCH",
+              "DenStreamPatchedFast"
+            ],
+            "tuner_seeds": [
+              101
+            ]
+          }
+        ],
+        "protocol": {
+          "n_samples": 3000,
+          "h": 300,
+          "e_size": 4,
+          "e_test": 2,
+          "freeze_after_window": 3
+        },
+        "operational": {
+          "timeout_s": 1800,
+          "workers": 16,
+          "timeout_source": "preflight: a miniature"
+        },
+        "reference": {
+          "n_points": 2
+        }
+      },
+      "require_ok": true
+    },
+    {
+      "name": "preflight full_v2 oracle",
+      "campaign": "conf_pipeline/campaigns/full_v2.json",
+      "stage": "oracle",
+      "config_name": "preflight_full_v2",
+      "override": {
+        "name": "preflight_full_v2",
+        "out_dir": "conf_pipeline/out/_preflight/full_v2",
+        "folds": [
+          "covtype",
+          "covtype_raw",
+          "scale_drift",
+          "scale_drift_std"
+        ],
+        "groups": [
+          {
+            "name": "preflight",
+            "algos": [
+              "DenStream",
+              "CluStream",
+              "HPStreamStableLabels",
+              "RepStream",
+              "DBSTREAM",
+              "STREAMKMeans",
+              "SOStream",
+              "BIRCH",
+              "DenStreamPatchedFast"
+            ],
+            "tuner_seeds": [
+              101
+            ]
+          }
+        ],
+        "protocol": {
+          "n_samples": 3000,
+          "h": 300,
+          "e_size": 4,
+          "e_test": 2,
+          "freeze_after_window": 3
+        },
+        "operational": {
+          "timeout_s": 1800,
+          "workers": 16,
+          "timeout_source": "preflight: a miniature"
+        },
+        "reference": {
+          "n_points": 2
+        }
+      },
+      "require_ok": true
+    },
+    {
+      "name": "preflight e3_mechanism_v2 runs",
+      "campaign": "conf_pipeline/campaigns/e3_mechanism_v2.json",
+      "stage": "runs",
+      "config_name": "preflight_e3_mechanism_v2",
+      "override": {
+        "name": "preflight_e3_mechanism_v2",
+        "out_dir": "conf_pipeline/out/_preflight/e3_mechanism_v2",
+        "folds": [
+          "covtype",
+          "scale_drift"
+        ],
+        "groups": [
+          {
+            "name": "preflight",
+            "algos": [
+              "DenStream",
+              "CluStream",
+              "HPStreamStableLabels",
+              "RepStream",
+              "DBSTREAM",
+              "STREAMKMeans",
+              "SOStream",
+              "BIRCH",
+              "DenStreamPatchedFast"
+            ],
+            "tuner_seeds": [
+              101
+            ]
+          }
+        ],
+        "protocol": {
+          "n_samples": 3000,
+          "h": 300,
+          "e_size": 4,
+          "e_test": 2,
+          "freeze_after_window": 3
+        },
+        "operational": {
+          "timeout_s": 1800,
+          "workers": 16,
+          "timeout_source": "preflight: a miniature"
+        }
+      },
+      "require_ok": true
+    },
+    {
+      "name": "preflight full_v2_prefix runs",
+      "campaign": "conf_pipeline/campaigns/full_v2_prefix.json",
+      "stage": "runs",
+      "config_name": "preflight_full_v2_prefix",
+      "override": {
+        "name": "preflight_full_v2_prefix",
+        "out_dir": "conf_pipeline/out/_preflight/full_v2_prefix",
+        "folds": [
+          "covtype"
+        ],
+        "groups": [
+          {
+            "name": "preflight",
+            "algos": [
+              "DenStream",
+              "CluStream",
+              "HPStreamStableLabels",
+              "RepStream",
+              "DBSTREAM",
+              "STREAMKMeans",
+              "SOStream",
+              "BIRCH",
+              "DenStreamPatchedFast"
+            ],
+            "tuner_seeds": [
+              101
+            ]
+          }
+        ],
+        "protocol": {
+          "n_samples": 3000,
+          "h": 300,
+          "e_size": 4,
+          "e_test": 2,
+          "freeze_after_window": 3
+        },
+        "operational": {
+          "timeout_s": 1800,
+          "workers": 16,
+          "timeout_source": "preflight: a miniature"
+        }
+      },
+      "require_ok": true
+    },
+    {
+      "name": "preflight signals_v2 runs",
+      "campaign": "conf_pipeline/campaigns/signals_v2.json",
+      "stage": "runs",
+      "config_name": "preflight_signals_v2",
+      "override": {
+        "name": "preflight_signals_v2",
+        "out_dir": "conf_pipeline/out/_preflight/signals_v2",
+        "folds": [
+          "covtype"
+        ],
+        "groups": [
+          {
+            "name": "preflight",
+            "algos": [
+              "DenStream",
+              "CluStream",
+              "HPStreamStableLabels",
+              "RepStream",
+              "DBSTREAM",
+              "STREAMKMeans",
+              "SOStream",
+              "BIRCH",
+              "DenStreamPatchedFast"
+            ],
+            "tuner_seeds": [
+              101
+            ]
+          }
+        ],
+        "protocol": {
+          "n_samples": 3000,
+          "h": 300,
+          "e_size": 4,
+          "e_test": 2,
+          "freeze_after_window": 3
+        },
+        "operational": {
+          "timeout_s": 1800,
+          "workers": 16,
+          "timeout_source": "preflight: a miniature"
+        }
+      },
+      "require_ok": true
+    },
+    {
+      "name": "preflight e8_factorial runs",
+      "campaign": "conf_pipeline/campaigns/e8_factorial.json",
+      "stage": "runs",
+      "config_name": "preflight_e8_factorial",
+      "override": {
+        "name": "preflight_e8_factorial",
+        "out_dir": "conf_pipeline/out/_preflight/e8_factorial",
+        "folds": [
+          "fd_abrupt_location_overlap_early",
+          "fd_abrupt_location_imbalance_late"
+        ],
+        "groups": [
+          {
+            "name": "preflight",
+            "algos": [
+              "DenStream",
+              "CluStream",
+              "HPStreamStableLabels",
+              "RepStream",
+              "DBSTREAM",
+              "STREAMKMeans",
+              "SOStream",
+              "BIRCH",
+              "DenStreamPatchedFast"
+            ],
+            "tuner_seeds": [
+              101
+            ]
+          }
+        ],
+        "protocol": {
+          "n_samples": 3000,
+          "h": 300,
+          "e_size": 4,
+          "e_test": 2,
+          "freeze_after_window": 3
+        },
+        "operational": {
+          "timeout_s": 1800,
+          "workers": 16,
+          "timeout_source": "preflight: a miniature"
+        }
+      },
+      "require_ok": true
+    },
+    {
+      "name": "preflight budgets_v2 runs",
+      "campaign": "conf_pipeline/campaigns/budgets_v2.json",
+      "stage": "runs",
+      "config_name": "preflight_budgets_v2",
+      "override": {
+        "name": "preflight_budgets_v2",
+        "out_dir": "conf_pipeline/out/_preflight/budgets_v2",
+        "folds": [
+          "covtype",
+          "scale_drift"
+        ],
+        "groups": [
+          {
+            "name": "preflight",
+            "algos": [
+              "DenStream",
+              "CluStream",
+              "HPStreamStableLabels",
+              "RepStream",
+              "DBSTREAM",
+              "STREAMKMeans",
+              "SOStream",
+              "BIRCH",
+              "DenStreamPatchedFast"
+            ],
+            "tuner_seeds": [
+              101
+            ]
+          }
+        ],
+        "protocol": {
+          "n_samples": 3000,
+          "h": 300,
+          "e_size": 4,
+          "e_test": 2,
+          "freeze_after_window": 3
+        },
+        "operational": {
+          "timeout_s": 1800,
+          "workers": 16,
+          "timeout_source": "preflight: a miniature"
+        }
+      },
+      "require_ok": true
+    },
+    {
+      "name": "preflight fidelity_v2_birch_global5 runs",
+      "campaign": "conf_pipeline/campaigns/fidelity_v2_birch_global5.json",
+      "stage": "runs",
+      "config_name": "preflight_fidelity_v2_birch_global5",
+      "override": {
+        "name": "preflight_fidelity_v2_birch_global5",
+        "out_dir": "conf_pipeline/out/_preflight/fidelity_v2_birch_global5",
+        "folds": [
+          "covtype"
+        ],
+        "groups": [
+          {
+            "name": "preflight",
+            "algos": [
+              "BIRCH"
+            ],
+            "tuner_seeds": [
+              101
+            ]
+          }
+        ],
+        "protocol": {
+          "n_samples": 3000,
+          "h": 300,
+          "e_size": 4,
+          "e_test": 2,
+          "freeze_after_window": 3
+        },
+        "operational": {
+          "timeout_s": 1800,
+          "workers": 16,
+          "timeout_source": "preflight: a miniature"
+        }
+      },
+      "require_ok": true
+    },
+    {
+      "name": "preflight fidelity_v2_birch_global20 runs",
+      "campaign": "conf_pipeline/campaigns/fidelity_v2_birch_global20.json",
+      "stage": "runs",
+      "config_name": "preflight_fidelity_v2_birch_global20",
+      "override": {
+        "name": "preflight_fidelity_v2_birch_global20",
+        "out_dir": "conf_pipeline/out/_preflight/fidelity_v2_birch_global20",
+        "folds": [
+          "covtype"
+        ],
+        "groups": [
+          {
+            "name": "preflight",
+            "algos": [
+              "BIRCH"
+            ],
+            "tuner_seeds": [
+              101
+            ]
+          }
+        ],
+        "protocol": {
+          "n_samples": 3000,
+          "h": 300,
+          "e_size": 4,
+          "e_test": 2,
+          "freeze_after_window": 3
+        },
+        "operational": {
+          "timeout_s": 1800,
+          "workers": 16,
+          "timeout_source": "preflight: a miniature"
+        }
+      },
+      "require_ok": true
+    },
+    {
+      "name": "preflight fidelity_v2_hpstream_init2000 runs",
+      "campaign": "conf_pipeline/campaigns/fidelity_v2_hpstream_init2000.json",
+      "stage": "runs",
+      "config_name": "preflight_fidelity_v2_hpstream_init2000",
+      "override": {
+        "name": "preflight_fidelity_v2_hpstream_init2000",
+        "out_dir": "conf_pipeline/out/_preflight/fidelity_v2_hpstream_init2000",
+        "folds": [
+          "covtype"
+        ],
+        "groups": [
+          {
+            "name": "preflight",
+            "algos": [
+              "HPStreamStableLabels"
+            ],
+            "tuner_seeds": [
+              101
+            ]
+          }
+        ],
+        "protocol": {
+          "n_samples": 3000,
+          "h": 300,
+          "e_size": 4,
+          "e_test": 2,
+          "freeze_after_window": 3
+        },
+        "operational": {
+          "timeout_s": 1800,
+          "workers": 16,
+          "timeout_source": "preflight: a miniature"
+        }
+      },
+      "require_ok": true
+    },
+    {
+      "name": "label reach of rialto and sensor",
+      "module": "conf_pipeline.label_reach",
+      "blocking": false,
+      "args": [
+        "--folds",
+        "rialto,sensor",
+        "--out-dir",
+        "conf_pipeline/out/full_v2_prelock",
+        "--workers",
+        "{workers}"
+      ]
+    },
+    {
+      "name": "repeat sample a",
+      "campaign": "conf_pipeline/campaigns/full_v2_repeat.json",
+      "stage": "runs",
+      "config_name": "full_v2_repeat_a",
+      "override": {
+        "out_dir": "conf_pipeline/out/full_v2_repeat_a"
+      }
+    },
+    {
+      "name": "repeat sample b",
+      "campaign": "conf_pipeline/campaigns/full_v2_repeat.json",
+      "stage": "runs",
+      "config_name": "full_v2_repeat_b",
+      "override": {
+        "out_dir": "conf_pipeline/out/full_v2_repeat_b"
+      }
+    },
+    {
+      "name": "repeat check",
+      "module": "conf_pipeline.repeat",
+      "args": [
+        "--a",
+        "conf_pipeline/out/full_v2_repeat_a",
+        "--b",
+        "conf_pipeline/out/full_v2_repeat_b",
+        "--strict",
+        "--require-members"
+      ]
+    },
+    {
+      "name": "full_v2 runs",
+      "campaign": "conf_pipeline/campaigns/full_v2.json",
+      "stage": "runs"
+    },
+    {
+      "name": "challenger timing audit",
+      "module": "conf_pipeline.followup",
+      "args": [
+        "post-freeze",
+        "--out-dir",
+        "conf_pipeline/out/full_v2",
+        "--workers",
+        "{workers}",
+        "--strict"
+      ]
+    },
+    {
+      "name": "partition identity on the run",
+      "module": "conf_pipeline.identity_audit",
+      "blocking": false,
+      "args": [
+        "--read-run",
+        "conf_pipeline/out/full_v2"
+      ]
+    },
+    {
+      "name": "full_v2 sweep",
+      "campaign": "conf_pipeline/campaigns/full_v2.json",
+      "stage": "sweep"
+    },
+    {
+      "name": "full_v2 oracle",
+      "campaign": "conf_pipeline/campaigns/full_v2.json",
+      "stage": "oracle"
+    },
+    {
+      "name": "e3_mechanism_v2 runs",
+      "campaign": "conf_pipeline/campaigns/e3_mechanism_v2.json",
+      "stage": "runs"
+    },
+    {
+      "name": "full_v2_prefix runs",
+      "campaign": "conf_pipeline/campaigns/full_v2_prefix.json",
+      "stage": "runs"
+    },
+    {
+      "name": "fidelity_v2_birch_global5 runs",
+      "campaign": "conf_pipeline/campaigns/fidelity_v2_birch_global5.json",
+      "stage": "runs"
+    },
+    {
+      "name": "fidelity_v2_birch_global20 runs",
+      "campaign": "conf_pipeline/campaigns/fidelity_v2_birch_global20.json",
+      "stage": "runs"
+    },
+    {
+      "name": "fidelity_v2_hpstream_init2000 runs",
+      "campaign": "conf_pipeline/campaigns/fidelity_v2_hpstream_init2000.json",
+      "stage": "runs"
+    },
+    {
+      "name": "signals_v2 runs",
+      "campaign": "conf_pipeline/campaigns/signals_v2.json",
+      "stage": "runs"
+    },
+    {
+      "name": "budgets_v2 ec20_10",
+      "campaign": "conf_pipeline/campaigns/budgets_v2.json",
+      "stage": "runs",
+      "config_name": "budgets_v2_ec20_10",
+      "override": {
+        "name": "budgets_v2_ec20_10",
+        "out_dir": "conf_pipeline/out/budgets_v2_ec20_10",
+        "protocol": {
+          "e_size": 20,
+          "e_test": 10
+        }
+      }
+    },
+    {
+      "name": "budgets_v2 ec15_7",
+      "campaign": "conf_pipeline/campaigns/budgets_v2.json",
+      "stage": "runs",
+      "config_name": "budgets_v2_ec15_7",
+      "override": {
+        "name": "budgets_v2_ec15_7",
+        "out_dir": "conf_pipeline/out/budgets_v2_ec15_7",
+        "protocol": {
+          "e_size": 15,
+          "e_test": 7
+        }
+      }
+    },
+    {
+      "name": "budgets_v2 ec10_5",
+      "campaign": "conf_pipeline/campaigns/budgets_v2.json",
+      "stage": "runs",
+      "config_name": "budgets_v2_ec10_5",
+      "override": {
+        "name": "budgets_v2_ec10_5",
+        "out_dir": "conf_pipeline/out/budgets_v2_ec10_5",
+        "protocol": {
+          "e_size": 10,
+          "e_test": 5
+        }
+      }
+    },
+    {
+      "name": "budgets_v2 ec5_2",
+      "campaign": "conf_pipeline/campaigns/budgets_v2.json",
+      "stage": "runs",
+      "config_name": "budgets_v2_ec5_2",
+      "override": {
+        "name": "budgets_v2_ec5_2",
+        "out_dir": "conf_pipeline/out/budgets_v2_ec5_2",
+        "protocol": {
+          "e_size": 5,
+          "e_test": 2
+        }
+      }
+    },
+    {
+      "name": "budgets_v2 ec20_5",
+      "campaign": "conf_pipeline/campaigns/budgets_v2.json",
+      "stage": "runs",
+      "config_name": "budgets_v2_ec20_5",
+      "override": {
+        "name": "budgets_v2_ec20_5",
+        "out_dir": "conf_pipeline/out/budgets_v2_ec20_5",
+        "protocol": {
+          "e_size": 20,
+          "e_test": 5
+        }
+      }
+    },
+    {
+      "name": "budgets_v2 ec20_2",
+      "campaign": "conf_pipeline/campaigns/budgets_v2.json",
+      "stage": "runs",
+      "config_name": "budgets_v2_ec20_2",
+      "override": {
+        "name": "budgets_v2_ec20_2",
+        "out_dir": "conf_pipeline/out/budgets_v2_ec20_2",
+        "protocol": {
+          "e_size": 20,
+          "e_test": 2
+        }
+      }
+    },
+    {
+      "name": "e8_factorial runs",
+      "campaign": "conf_pipeline/campaigns/e8_factorial.json",
+      "stage": "runs"
+    },
+    {
+      "name": "full_v2 survivors",
+      "module": "conf_pipeline.followup",
+      "blocking": false,
+      "args": [
+        "survivors",
+        "--out-dir",
+        "conf_pipeline/out/full_v2"
+      ]
+    },
+    {
+      "name": "full_v2 lagged-validity",
+      "module": "conf_pipeline.followup",
+      "blocking": false,
+      "args": [
+        "lagged-validity",
+        "--out-dir",
+        "conf_pipeline/out/full_v2"
+      ]
+    },
+    {
+      "name": "full_v2 equivalence",
+      "module": "conf_pipeline.followup",
+      "blocking": false,
+      "args": [
+        "equivalence",
+        "--out-dir",
+        "conf_pipeline/out/full_v2",
+        "--margin",
+        "0.05"
+      ]
+    },
+    {
+      "name": "replay on common windows",
+      "module": "conf_pipeline.readings_v2",
+      "blocking": false,
+      "args": [
+        "replay",
+        "--out-dir",
+        "conf_pipeline/out/full_v2"
+      ]
+    },
+    {
+      "name": "three scalings",
+      "module": "conf_pipeline.readings_v2",
+      "blocking": false,
+      "args": [
+        "scaling",
+        "--rolling",
+        "conf_pipeline/out/full_v2",
+        "--prefix",
+        "conf_pipeline/out/full_v2_prefix"
+      ]
+    },
+    {
+      "name": "criterion choice",
+      "module": "conf_pipeline.readings_v2",
+      "blocking": false,
+      "args": [
+        "criterion",
+        "--silhouette",
+        "conf_pipeline/out/full_v2",
+        "--signals",
+        "conf_pipeline/out/signals_v2"
+      ]
+    },
+    {
+      "name": "factor effects",
+      "module": "conf_pipeline.readings_v2",
+      "blocking": false,
+      "args": [
+        "factors",
+        "--out-dir",
+        "conf_pipeline/out/e8_factorial"
+      ]
+    }
+  ]
+}

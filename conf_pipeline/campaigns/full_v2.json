@@ -1,0 +1,173 @@
+{
+  "schema": 1,
+  "name": "full_v2",
+  "description": "The v2 full run: 13 real streams in 7 source blocks (5 tuner seeds), 7 generated streams (10 realisations each), their sensitivity twins, the four operational arms, shadow members and snapshot readings, and a static reference in three stages.",
+  "out_dir": "conf_pipeline/out/full_v2",
+  "folds": [
+    "covtype",
+    "kdd99",
+    "insects_abrupt_balanced",
+    "insects_abrupt_imbalanced",
+    "insects_gradual_balanced",
+    "insects_gradual_imbalanced",
+    "insects_incremental_balanced",
+    "insects_incremental_abrupt_balanced",
+    "insects_incremental_reoccurring_balanced",
+    "electricity",
+    "shuttle",
+    "rialto",
+    "sensor",
+    "covtype_raw",
+    "kdd99_raw",
+    "insects_abrupt_balanced_raw",
+    "electricity_raw",
+    "shuttle_raw",
+    "rialto_raw",
+    "sensor_raw",
+    "scale_drift",
+    "density_drift",
+    "k_drift",
+    "mixed_drift",
+    "static_overlap",
+    "incremental_drift",
+    "evolving",
+    "scale_drift_std",
+    "density_drift_std",
+    "k_drift_std",
+    "mixed_drift_std"
+  ],
+  "arms": [
+    "default",
+    "scaled_default",
+    "confstream",
+    "frozen_prefix"
+  ],
+  "groups": [
+    {
+      "name": "real_five_tuner_seeds",
+      "algos": [
+        "DenStream",
+        "CluStream",
+        "HPStreamStableLabels",
+        "RepStream",
+        "DBSTREAM",
+        "STREAMKMeans",
+        "SOStream",
+        "BIRCH",
+        "DenStreamPatchedFast"
+      ],
+      "folds": [
+        "covtype",
+        "kdd99",
+        "insects_abrupt_balanced",
+        "insects_abrupt_imbalanced",
+        "insects_gradual_balanced",
+        "insects_gradual_imbalanced",
+        "insects_incremental_balanced",
+        "insects_incremental_abrupt_balanced",
+        "insects_incremental_reoccurring_balanced",
+        "electricity",
+        "shuttle",
+        "rialto",
+        "sensor",
+        "covtype_raw",
+        "kdd99_raw",
+        "insects_abrupt_balanced_raw",
+        "electricity_raw",
+        "shuttle_raw",
+        "rialto_raw",
+        "sensor_raw"
+      ],
+      "tuner_seeds": [
+        101,
+        102,
+        103,
+        104,
+        105
+      ]
+    },
+    {
+      "name": "generated_ten_realisations",
+      "algos": [
+        "DenStream",
+        "CluStream",
+        "HPStreamStableLabels",
+        "RepStream",
+        "DBSTREAM",
+        "STREAMKMeans",
+        "SOStream",
+        "BIRCH",
+        "DenStreamPatchedFast"
+      ],
+      "folds": [
+        "scale_drift",
+        "density_drift",
+        "k_drift",
+        "mixed_drift",
+        "static_overlap",
+        "incremental_drift",
+        "evolving",
+        "scale_drift_std",
+        "density_drift_std",
+        "k_drift_std",
+        "mixed_drift_std"
+      ],
+      "tuner_seeds": [
+        101,
+        102,
+        103,
+        104,
+        105,
+        106,
+        107,
+        108,
+        109,
+        110
+      ]
+    }
+  ],
+  "protocol": {
+    "seed_policy": "split",
+    "model_seed": 201,
+    "fixed_model_seeds": [
+      201
+    ],
+    "data_seed": "per_run",
+    "h": 1000,
+    "e_size": 20,
+    "e_test": 10,
+    "freeze_after_window": 20,
+    "n_samples": 100000,
+    "p_reset": 0.01,
+    "half_life_frac": 0.1,
+    "lam": null,
+    "runtime_gate": false,
+    "max_memory_mb": 2048.0,
+    "max_micro_clusters": 10000,
+    "tie_break": "micro_clusters",
+    "log_members": true,
+    "signals": [],
+    "signal_noise": "label",
+    "cmm": true,
+    "score_partition": "snapshot",
+    "stream_scaling": "protocol",
+    "scaling_window": null,
+    "equivalence_margin": 0.05,
+    "shadow_size": 10,
+    "snapshot_eval": true
+  },
+  "locked_to_repo_constants": [],
+  "operational": {
+    "timeout_s": 172800,
+    "workers": 16,
+    "timeout_source": "48 h, twice e3_mechanism.json's projection for its longest job; to be replaced by the measurement of the pre-lock smoke (spec 2026-11-12, section 6.3)"
+  },
+  "reference": {
+    "n_points": 32,
+    "sobol_seed": 1,
+    "model_seeds": [
+      301
+    ],
+    "incumbents": true
+  }
+}

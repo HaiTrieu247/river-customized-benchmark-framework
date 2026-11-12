@@ -536,6 +536,9 @@ def run_ensemble(
                     start_params=start, config=cfg, rng=rng, seed=model_seed,
                     post_resolve=lambda params: {**clamp_init_buffers(algo, params, h), **pinned},
                     keep_predictions=prediction_log is not None,
+                    # a pinned init buffer may lie outside the space's choices (E9): its start sits at the
+                    # clamped value in the unit cube, and every model is still built with the pin
+                    unit_view=lambda params: clamp_init_buffers(algo, params, h),
                 )
                 ensemble.initialise(calibration[0], window_index=0)
                 for extra in calibration[1:]:
@@ -633,6 +636,10 @@ def run_ensemble(
             "n_discarded": report.n_discarded, "n_spawned": report.n_spawned,
             "n_reset": report.n_reset,
             "ensemble_runtime_s": report.ensemble_runtime_s, "wall_s": wall,
+            #: Spec 2026-11-12, 12.8: the models' time split into predicting and learning, and the memory of
+            #: all the window's models together.
+            "ensemble_predict_s": report.ensemble_predict_s, "ensemble_learn_s": report.ensemble_learn_s,
+            "ensemble_memory_mb": report.ensemble_memory_mb,
             "signals_runtime_s": report.signals_runtime_s,
             "cmm_runtime_s": report.cmm_runtime_s,
             #: The rest of the window's time, apart from the models' (``ensemble_runtime_s``):
@@ -696,6 +703,9 @@ def run_ensemble(
         "start_params": start[0], "final_params": window_rows[-1]["params"] if window_rows else None,
         "wall_s": time.perf_counter() - t_start,
         "ensemble_runtime_s": ens_runtime,
+        "ensemble_predict_s": sum(r.get("ensemble_predict_s") or 0.0 for r in window_rows),
+        "ensemble_learn_s": sum(r.get("ensemble_learn_s") or 0.0 for r in window_rows),
+        "ensemble_memory_mb_peak": max((r.get("ensemble_memory_mb") or 0.0 for r in window_rows), default=None),
         "incumbent_runtime_s": inc_runtime,
         "incumbent_throughput_sps": (len(window_rows) * h / inc_runtime) if inc_runtime > 0 else None,
         #: Spec 4.5: what tuning costs on top of running the incumbent alone (1.0 for one member).

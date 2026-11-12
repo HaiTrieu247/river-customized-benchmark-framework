@@ -1,0 +1,140 @@
+{
+  "schema": 1,
+  "name": "budgets_v2",
+  "description": "Review point 10: quality against cost under the ensemble sizes of variants.EC_GRID; runall overrides e_size, e_test and out_dir per budget.",
+  "out_dir": "conf_pipeline/out/budgets_v2",
+  "folds": [
+    "covtype",
+    "kdd99",
+    "insects_abrupt_balanced",
+    "insects_abrupt_imbalanced",
+    "insects_gradual_balanced",
+    "insects_gradual_imbalanced",
+    "insects_incremental_balanced",
+    "insects_incremental_abrupt_balanced",
+    "insects_incremental_reoccurring_balanced",
+    "electricity",
+    "shuttle",
+    "rialto",
+    "sensor",
+    "scale_drift",
+    "density_drift",
+    "k_drift",
+    "mixed_drift",
+    "static_overlap",
+    "incremental_drift",
+    "evolving"
+  ],
+  "arms": [
+    "confstream",
+    "frozen_prefix",
+    "frozen_prefix_matched"
+  ],
+  "groups": [
+    {
+      "name": "real_five_tuner_seeds",
+      "algos": [
+        "DenStream",
+        "CluStream",
+        "HPStreamStableLabels",
+        "RepStream",
+        "DBSTREAM",
+        "STREAMKMeans",
+        "SOStream",
+        "BIRCH",
+        "DenStreamPatchedFast"
+      ],
+      "folds": [
+        "covtype",
+        "kdd99",
+        "insects_abrupt_balanced",
+        "insects_abrupt_imbalanced",
+        "insects_gradual_balanced",
+        "insects_gradual_imbalanced",
+        "insects_incremental_balanced",
+        "insects_incremental_abrupt_balanced",
+        "insects_incremental_reoccurring_balanced",
+        "electricity",
+        "shuttle",
+        "rialto",
+        "sensor"
+      ],
+      "tuner_seeds": [
+        101,
+        102,
+        103,
+        104,
+        105
+      ]
+    },
+    {
+      "name": "generated_ten_realisations",
+      "algos": [
+        "DenStream",
+        "CluStream",
+        "HPStreamStableLabels",
+        "RepStream",
+        "DBSTREAM",
+        "STREAMKMeans",
+        "SOStream",
+        "BIRCH",
+        "DenStreamPatchedFast"
+      ],
+      "folds": [
+        "scale_drift",
+        "density_drift",
+        "k_drift",
+        "mixed_drift",
+        "static_overlap",
+        "incremental_drift",
+        "evolving"
+      ],
+      "tuner_seeds": [
+        101,
+        102,
+        103,
+        104,
+        105,
+        106,
+        107,
+        108,
+        109,
+        110
+      ]
+    }
+  ],
+  "protocol": {
+    "seed_policy": "split",
+    "model_seed": 201,
+    "fixed_model_seeds": [
+      201
+    ],
+    "data_seed": "per_run",
+    "h": 1000,
+    "e_size": 20,
+    "e_test": 10,
+    "freeze_after_window": 20,
+    "n_samples": 100000,
+    "p_reset": 0.01,
+    "half_life_frac": 0.1,
+    "lam": null,
+    "runtime_gate": false,
+    "max_memory_mb": 2048.0,
+    "max_micro_clusters": 10000,
+    "tie_break": "micro_clusters",
+    "log_members": true,
+    "signals": [],
+    "signal_noise": "label",
+    "cmm": true,
+    "score_partition": "snapshot",
+    "stream_scaling": "protocol",
+    "scaling_window": null,
+    "equivalence_margin": 0.05
+  },
+  "locked_to_repo_constants": [],
+  "operational": {
+    "timeout_s": 172800,
+    "workers": 16,
+    "timeout_source": "48 h, twice e3_mechanism.json's projection for its longest job; to be replaced by the measurement of the pre-lock smoke (spec 2026-11-12, section 6.3)"
+  }
+}

@@ -1,0 +1,319 @@
+"""Readings of the v2 campaigns that answer the review's open points (spec 2026-11-12, section 12).
+
+    python -m conf_pipeline.readings_v2 replay    --out-dir conf_pipeline/out/full_v2
+    python -m conf_pipeline.readings_v2 scaling   --rolling .../full_v2 --prefix .../full_v2_prefix
+    python -m conf_pipeline.readings_v2 criterion --silhouette .../full_v2 --signals .../signals_v2
+    python -m conf_pipeline.readings_v2 factors   --out-dir conf_pipeline/out/e8_factorial
+
+Each writes CSV tables and a short markdown under ``<out-dir>/report/readings_v2/<name>/`` and reads only
+``runs.jsonl``, ``windows.jsonl`` and the member and shadow logs. The functions take data frames, so the
+tests state each rule on a table small enough to check by hand.
+
+- ``replay`` (point 7): the online arm, the label replay and the static reference on ONE window set per
+  (algorithm, stream, seed): the tail windows on which all three have a reading. The replay picks, on window
+  t, the member with the best ARI on t-1 among those with a reading on both windows (ties: smallest id); with
+  the shadow log its pool also holds the members the tuner had removed.
+- ``scaling`` (point 4): each real source read without scaling (the ``*_raw`` twin), with the first window's
+  statistics held fixed (the prefix campaign) and with the rolling scaler (the main run).
+- ``criterion`` (point 4): the selection criterion is chosen on the other source blocks and read on the one
+  held out, so no criterion is chosen with the ARI of the stream it is read on.
+- ``factors`` (point 8): the mean of online minus frozen-prefix at each level of each design factor, with a
+  percentile interval over the realisations, and the stationary controls beside them.
+"""
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from . import _common as C
+
+METRIC = "lag_ari_win_tail_mean"
+ONLINE, FROZEN, DEFAULT, REFERENCE = "confstream", "frozen_prefix", "default", "oracle_static"
+KEY = ["algo", "fold", "seed"]
+
+
+# --- loading ----------------------------------------------------------------------------------------
+
+def _frame(path: Path) -> pd.DataFrame:
+    return pd.DataFrame(list(C.read_jsonl(path))) if Path(path).exists() else pd.DataFrame()
+
+
+def ok_runs(out_dir: Path) -> pd.DataFrame:
+    """The latest ok row of every run of ``out_dir`` (protocol algorithms, twins included)."""
+    r = _frame(Path(out_dir) / "runs.jsonl")
+    if r.empty:
+        return r
+    r = r[r.get("kind", "run") == "run"] if "kind" in r else r
+    r = r.drop_duplicates(["algo", "fold", "arm", "seed", "model_seed", "config_id"], keep="last")
+    return r[r["status"] == "ok"].reset_index(drop=True)
+
+
+def cell_means(runs: pd.DataFrame, metric: str = METRIC) -> pd.DataFrame:
+    """Per (algo, fold, arm): the mean of ``metric`` over the runs that have it."""
+    if runs.empty:
+        return pd.DataFrame(columns=["algo", "fold", "arm", "value", "n_runs"])
+    g = runs.dropna(subset=[metric]).groupby(["algo", "fold", "arm"])[metric]
+    return pd.DataFrame({"value": g.mean(), "n_runs": g.size()}).reset_index()
+
+
+def _member_logs(out_dir: Path, sub: str, arm: str) -> pd.DataFrame:
+    d = Path(out_dir) / sub
+    rows = [r for p in sorted(d.glob(f"*__{arm}.jsonl")) for r in C.read_jsonl(p)] if d.is_dir() else []
+    cols = ["algo", "fold", "seed", "member_id", "window", "ari_win"]
+    return pd.DataFrame(rows)[cols] if rows else pd.DataFrame(columns=cols)
+
+
+# --- replay on a common window set (point 7) ----------------------------------------------------------
+
+def replay_readings(members: pd.DataFrame) -> pd.DataFrame:
+    """Per (algo, fold, seed, window t): the ARI on t of the member with the best ARI on t-1, among the members
+    with a reading on both (ties: the smallest id). ``members``: ``algo, fold, seed, member_id, window, ari_win``."""
+    cols = [*KEY, "window", "replay"]
+    m = members.dropna(subset=["ari_win"])
+    if m.empty:
+        return pd.DataFrame(columns=cols)
+    prev = m.assign(window=m["window"] + 1).rename(columns={"ari_win": "prev"})
+    both = m.merge(prev[[*KEY, "member_id", "window", "prev"]], on=[*KEY, "member_id", "window"])
+    both = both.sort_values([*KEY, "window", "prev", "member_id"], ascending=[True] * 4 + [False, True])
+    pick = both.groupby([*KEY, "window"], sort=False).head(1)
+    return pick.rename(columns={"ari_win": "replay"})[cols].reset_index(drop=True)
+
+
+def replay_table(windows: pd.DataFrame, members: pd.DataFrame, shadow: pd.DataFrame | None = None) -> pd.DataFrame:
+    """Per (algo, fold, seed): online, replay and reference means over the tail windows all three read, the two
+    terms of the identity, and the windows left out. ``windows``: ``algo, fold, seed, arm, window, tail,
+    lag_ari_win`` for the online arm and the reference (a reference run once is read beside every seed)."""
+    w = windows[windows["tail"]]
+    on = w[w["arm"] == ONLINE][[*KEY, "window", "lag_ari_win"]].rename(columns={"lag_ari_win": "online"})
+    ref = w[w["arm"] == REFERENCE]
+    paired = ref.dropna(subset=["seed"]).groupby([*KEY, "window"])["lag_ari_win"].mean().rename("reference")
+    fixed = ref[ref["seed"].isna()].groupby(["algo", "fold", "window"])["lag_ari_win"].mean().rename("reference_fixed")
+    t = on.merge(paired.reset_index(), on=[*KEY, "window"], how="left")
+    t = t.merge(fixed.reset_index(), on=["algo", "fold", "window"], how="left")
+    t["reference"] = t["reference"].fillna(t["reference_fixed"])
+    t = t.merge(replay_readings(members), on=[*KEY, "window"], how="left")
+    if shadow is not None and not shadow.empty:
+        pool = pd.concat([members, shadow], ignore_index=True)
+        t = t.merge(replay_readings(pool).rename(columns={"replay": "replay_shadow"}), on=[*KEY, "window"], how="left")
+    need = ["online", "replay", "reference"]
+    rows = []
+    for key, g in t.groupby(KEY, dropna=False, sort=True):
+        common = g.dropna(subset=need)
+        row = dict(zip(KEY, key), n_tail=len(g), n_common=len(common),
+                   **{f"n_without_{c}": int(g[c].isna().sum()) for c in need})
+        if len(common):
+            m = common[need].mean()
+            row.update(online=m["online"], replay=m["replay"], reference=m["reference"],
+                       selection_gap=m["replay"] - m["online"], reference_residual=m["reference"] - m["replay"])
+            if "replay_shadow" in common:
+                sh = common.dropna(subset=["replay_shadow"])
+                row.update(n_common_shadow=len(sh),
+                           shadow_gain=(sh["replay_shadow"] - sh["replay"]).mean() if len(sh) else np.nan)
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+
+def by_group(cells: pd.DataFrame, values: list[str]) -> pd.DataFrame:
+    """Mean over (algo, fold) cells per stream group, seeds averaged first; the sensitivity twins left out."""
+    c = cells[~cells["fold"].isin(C.TWIN_FOLDS)]
+    if c.empty:
+        return pd.DataFrame(columns=["group", "n_cells", *values])
+    per = c.groupby(["algo", "fold"])[values].mean().reset_index()
+    per["group"] = per["fold"].map(C.stream_group)
+    out = per.groupby("group")[values].mean()
+    out.insert(0, "n_cells", per.groupby("group").size())
+    return out.reset_index()
+
+
+def cmd_replay(out_dir: Path) -> dict[str, pd.DataFrame]:
+    runs, win = ok_runs(out_dir), _frame(Path(out_dir) / "windows.jsonl")
+    win = win[(win["kind"] == "window") & win["arm"].isin([ONLINE, REFERENCE])].copy()
+    tail_from = runs.dropna(subset=["tail_from"]).groupby(["algo", "fold", "arm"])["tail_from"].first()
+    win = win.merge(tail_from.reset_index(), on=["algo", "fold", "arm"], how="left")
+    win["tail"] = win["window"] >= win["tail_from"]
+    cells = replay_table(win, _member_logs(out_dir, "members", ONLINE), _member_logs(out_dir, "shadow", ONLINE))
+    vals = [v for v in ("online", "replay", "reference", "selection_gap", "reference_residual", "shadow_gain")
+            if v in cells]
+    return {"cells": cells, "groups": by_group(cells.dropna(subset=["online"]), vals) if "online" in cells else cells}
+
+
+# --- three scalings of the real sources (point 4) ------------------------------------------------------
+
+def scaling_table(rolling: pd.DataFrame, prefix: pd.DataFrame) -> pd.DataFrame:
+    """Per (algo, source stream, arm): the reading without scaling (the ``*_raw`` twin of the main run), with the
+    first window's statistics (the prefix campaign) and with the rolling scaler (the main run)."""
+    r = cell_means(rolling)
+    raw = r[r["fold"].isin(C.UNSCALED_TWIN_FOLDS)].assign(fold=lambda d: d["fold"].map(C.twin_base))
+    base = r[r["fold"].isin(set(raw["fold"]))]
+    p = cell_means(prefix)
+    key = ["algo", "fold", "arm"]
+    t = (raw[[*key, "value"]].rename(columns={"value": "none"})
+         .merge(p[[*key, "value"]].rename(columns={"value": "prefix"}), on=key, how="outer")
+         .merge(base[[*key, "value"]].rename(columns={"value": "rolling"}), on=key, how="outer"))
+    return t.sort_values(key).reset_index(drop=True)
+
+
+def scaling_contrasts(table: pd.DataFrame, pairs=((ONLINE, DEFAULT), (ONLINE, FROZEN), (ONLINE, "scaled_default"))) -> pd.DataFrame:
+    """Per contrast and scaling: the mean over the (algo, stream) cells that read both arms under all three."""
+    rows = []
+    for a, b in pairs:
+        wide = table[table["arm"].isin([a, b])].pivot_table(index=["algo", "fold"], columns="arm",
+                                                            values=["none", "prefix", "rolling"])
+        wide = wide.dropna()
+        row = {"contrast": f"{a} - {b}", "n_cells": len(wide)}
+        for s in ("none", "prefix", "rolling"):
+            row[s] = float((wide[(s, a)] - wide[(s, b)]).mean()) if len(wide) and (s, a) in wide and (s, b) in wide else np.nan
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+
+# --- the criterion chosen leaving a source block out (point 4) -----------------------------------------
+
+def criterion_choice(cells: pd.DataFrame) -> pd.DataFrame:
+    """``cells``: ``algo, fold, arm, value`` on the real streams, one arm per criterion. Per held-out source
+    block: the criterion with the best mean over the other blocks (each block weighted once, a block's value the
+    mean of its cells; ties: the first in name order), its value on the held-out block, the silhouette's
+    (``confstream``) and the difference."""
+    c = cells[~cells["fold"].isin(C.TWIN_FOLDS)].copy()
+    c["block"] = c["fold"].map(C.source_block)
+    block = c.groupby(["block", "arm"])["value"].mean().unstack("arm")
+    block = block.dropna(axis=1)                                   # a criterion needs a reading on every block
+    rows = []
+    for held in block.index:
+        train = block.drop(index=held).mean().sort_index()
+        if len(block) < 2 or train.isna().all():
+            continue                                               # one block alone: nothing to choose on
+        chosen = train.idxmax()
+        rows.append({"held_out": held, "chosen": chosen, "training_mean": float(train[chosen]),
+                     "chosen_value": float(block.loc[held, chosen]),
+                     "silhouette_value": float(block.loc[held, ONLINE]) if ONLINE in block else np.nan,
+                     "delta": float(block.loc[held, chosen] - block.loc[held, ONLINE]) if ONLINE in block else np.nan})
+    return pd.DataFrame(rows)
+
+
+# --- the factorial design (point 8) --------------------------------------------------------------------
+
+FACTORS = ("type", "mechanism", "difficulty", "timing")
+
+
+def design_of(fold: str) -> dict | None:
+    """The factor levels of a factorial stream ``fd_<type>_<mechanism>_<difficulty>_<timing>``; None for another."""
+    parts = fold.split("_")
+    return dict(zip(FACTORS, parts[1:])) if parts[0] == "fd" and len(parts) == 5 else None
+
+
+def paired_gain(runs: pd.DataFrame, a: str = ONLINE, b: str = FROZEN, metric: str = METRIC) -> pd.DataFrame:
+    """Per (algo, fold, seed): ``a`` minus ``b`` on the runs both arms have (a seed is a realisation)."""
+    w = runs[runs["arm"].isin([a, b])].pivot_table(index=KEY, columns="arm", values=metric).dropna()
+    return (w[a] - w[b]).rename("gain").reset_index() if len(w) else pd.DataFrame(columns=[*KEY, "gain"])
+
+
+def interval(per_seed: pd.Series, n_boot: int = 2000, seed: int = 0) -> tuple[float, float]:
+    """95% percentile interval of the mean of ``per_seed`` (one value per realisation), realisations redrawn."""
+    v = per_seed.to_numpy(dtype=float)
+    if len(v) < 2:
+        return (np.nan, np.nan)
+    rng = np.random.default_rng(seed)
+    means = v[rng.integers(0, len(v), size=(n_boot, len(v)))].mean(axis=1)
+    return (float(np.quantile(means, 0.025)), float(np.quantile(means, 0.975)))
+
+
+def factor_effects(gain: pd.DataFrame, n_boot: int = 2000) -> pd.DataFrame:
+    """Per factor and level: the mean gain over the factorial streams at that level (algorithms and streams
+    averaged within a realisation first), with the interval over realisations."""
+    g = gain.assign(design=gain["fold"].map(design_of)).dropna(subset=["design"])
+    rows = []
+    for f in FACTORS:
+        lv = g.assign(level=g["design"].map(lambda d: d[f]))
+        for level, sub in lv.groupby("level"):
+            per_seed = sub.groupby("seed")["gain"].mean()
+            lo, hi = interval(per_seed, n_boot)
+            rows.append({"factor": f, "level": level, "gain": float(per_seed.mean()), "low": lo, "high": hi,
+                         "n_realisations": int(len(per_seed)), "n_streams": int(sub["fold"].nunique())})
+    return pd.DataFrame(rows)
+
+
+def stationary_controls(runs: pd.DataFrame, n_boot: int = 2000) -> pd.DataFrame:
+    """On the streams that never change: online minus frozen-prefix (a loss is the cost of tuning on), with its
+    interval over realisations, and the online arm's mean number of incumbent switches."""
+    s = runs[runs["fold"].str.contains("stationary")]
+    gain = paired_gain(s)
+    rows = []
+    for fold, sub in gain.groupby("fold"):
+        per_seed = sub.groupby("seed")["gain"].mean()
+        lo, hi = interval(per_seed, n_boot)
+        on = s[(s["fold"] == fold) & (s["arm"] == ONLINE)]
+        rows.append({"fold": fold, "gain": float(per_seed.mean()), "low": lo, "high": hi,
+                     "n_realisations": int(len(per_seed)),
+                     "online_switches_mean": float(on["n_switches"].mean()) if "n_switches" in on else np.nan})
+    return pd.DataFrame(rows)
+
+
+# --- CLI ----------------------------------------------------------------------------------------------
+
+def _markdown(df: pd.DataFrame) -> str:
+    """A pipe table of ``df`` (floats to four decimals); pandas' own needs a package the repo does not require."""
+    def cell(v):
+        if isinstance(v, (float, np.floating)):
+            return "" if np.isnan(v) else f"{v:.4f}"
+        return "" if v is None else str(v)
+    head = "| " + " | ".join(map(str, df.columns)) + " |"
+    rule = "|" + "|".join(" --- " for _ in df.columns) + "|"
+    return "\n".join([head, rule, *("| " + " | ".join(cell(v) for v in row) + " |" for row in df.itertuples(index=False))])
+
+
+def _save(out_dir: Path, name: str, tables: dict[str, pd.DataFrame], notes: list[str]) -> Path:
+    rep = Path(out_dir) / C.REPORT_DIR.name / "readings_v2" / name
+    rep.mkdir(parents=True, exist_ok=True)
+    md = [f"# {name}", "", *notes, ""]
+    for key, df in tables.items():
+        df.to_csv(rep / f"{key}.csv", index=False)
+        md += [f"## {key}", "", _markdown(df) if len(df) else "(no rows)", ""]
+    (rep / f"{name}.md").write_text("\n".join(md), encoding="utf-8")
+    return rep
+
+
+def main(argv=None) -> None:
+    ap = argparse.ArgumentParser(prog="python -m conf_pipeline.readings_v2", description=__doc__.splitlines()[0])
+    sub = ap.add_subparsers(dest="command", required=True)
+    sub.add_parser("replay").add_argument("--out-dir", type=Path, required=True)
+    sp = sub.add_parser("scaling")
+    sp.add_argument("--rolling", type=Path, required=True)
+    sp.add_argument("--prefix", type=Path, required=True)
+    sp = sub.add_parser("criterion")
+    sp.add_argument("--silhouette", type=Path, required=True)
+    sp.add_argument("--signals", type=Path, required=True)
+    sub.add_parser("factors").add_argument("--out-dir", type=Path, required=True)
+    a = ap.parse_args(argv)
+    if a.command == "replay":
+        rep = _save(a.out_dir, "replay", cmd_replay(a.out_dir), [
+            "Online, label replay and static reference over the tail windows all three read, per (algo, fold, seed).",
+            "`selection_gap` = replay - online; `reference_residual` = reference - replay; `shadow_gain` = the "
+            "replay with the removed members in its pool minus the replay without."])
+    elif a.command == "scaling":
+        table = scaling_table(ok_runs(a.rolling), ok_runs(a.prefix))
+        rep = _save(a.rolling, "scaling", {"cells": table, "contrasts": scaling_contrasts(table)}, [
+            "Each real source without scaling (`*_raw`), with the first window's statistics held fixed, and with "
+            "the rolling scaler; contrasts over the cells read all three ways."])
+    elif a.command == "criterion":
+        sil = cell_means(ok_runs(a.silhouette))
+        sil = sil[sil["arm"] == ONLINE]
+        cells = pd.concat([sil, cell_means(ok_runs(a.signals))], ignore_index=True)
+        cells = cells[cells["fold"].map(lambda f: C.stream_group(f) == "real")]
+        rep = _save(a.signals, "criterion", {"choice": criterion_choice(cells)}, [
+            "The criterion chosen on the other source blocks, read on the block held out; `delta` is against the "
+            "silhouette."])
+    else:
+        runs = ok_runs(a.out_dir)
+        rep = _save(a.out_dir, "factors", {"effects": factor_effects(paired_gain(runs)),
+                                           "stationary": stationary_controls(runs)}, [
+            "Online minus frozen-prefix at each level of each design factor, and on the stationary controls; "
+            "intervals redraw the realisations."])
+    print(rep)
+
+
+if __name__ == "__main__":
+    main()

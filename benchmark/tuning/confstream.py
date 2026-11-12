@@ -262,6 +262,9 @@ class WindowOutcome:
     defined: bool
     runtime_s: float
     memory_bytes: int | None = None
+    #: The parts of ``runtime_s`` spent predicting and learning (None when not timed).
+    predict_runtime_s: float | None = None
+    learn_runtime_s: float | None = None
     n_micro_clusters: int | None = None
     n_macro_clusters: int | None = None
     n_pred_labels: int | None = None
@@ -460,6 +463,20 @@ class WindowReport:
     @property
     def ensemble_runtime_s(self) -> float:
         return float(sum(o.runtime_s for o in self.outcomes))
+
+    @property
+    def ensemble_predict_s(self) -> float:
+        return float(sum(o.predict_runtime_s or 0.0 for o in self.outcomes))
+
+    @property
+    def ensemble_learn_s(self) -> float:
+        return float(sum(o.learn_runtime_s or 0.0 for o in self.outcomes))
+
+    @property
+    def ensemble_memory_mb(self) -> float:
+        """The estimated memory of every model the window ran, summed: what the ensemble holds, where
+        ``max_memory_mb`` caps each model apart."""
+        return float(sum(o.memory_mb or 0.0 for o in self.outcomes))
 
     @property
     def n_feasible(self) -> int:
@@ -701,6 +718,7 @@ class ConfStreamEnsemble:
         seed: int,
         post_resolve: Callable[[dict], dict] | None = None,
         keep_predictions: bool = False,
+        unit_view: Callable[[dict], dict] | None = None,
     ):
         """``post_resolve`` rewrites every child's resolved parameters before
         the member records them and its model is built (e.g. the driver caps
@@ -720,6 +738,10 @@ class ConfStreamEnsemble:
         self.rng = rng
         self.seed = seed
         self.post_resolve = post_resolve
+        #: What a start's parameters read as when they are placed in the unit cube: a value the driver set
+        #: outside the space (a pinned constructor value) has no unit coordinate of its own, so the driver
+        #: gives the in-space point the start's offspring are drawn around. The identity by default.
+        self.unit_view = unit_view
         self.active: list[Member] = []
         self.test: list[Member] = []
         self._next_id = 0
@@ -779,7 +801,7 @@ class ConfStreamEnsemble:
             params = dict(sp)
             for k, v in self.space.fixed.items():
                 params.setdefault(k, v)
-            u = self.space.unit_point(params, self.ctx)
+            u = self.space.unit_point(self.unit_view(params) if self.unit_view is not None else params, self.ctx)
             self.active.append(self._new_member(
                 u, params, SamplerState.initial(self.space), None, window_index, buffer, origin="start",
             ))
@@ -846,6 +868,7 @@ class ConfStreamEnsemble:
             score=score, defined=defined,
             runtime_s=res.efficiency.total_runtime_s,
             memory_bytes=res.efficiency.peak_memory_bytes,
+            predict_runtime_s=res.efficiency.predict_runtime_s, learn_runtime_s=res.efficiency.learn_runtime_s,
             n_micro_clusters=res.efficiency.max_micro_clusters,
             n_macro_clusters=res.efficiency.final_macro_clusters,
             n_pred_labels=len({p for p in preds if p is not None}),

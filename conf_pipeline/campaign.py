@@ -225,14 +225,22 @@ def check_config(cfg: dict) -> None:
         raise SystemExit(f"unknown arms {bad}")
     for f in cfg["folds"]:
         C.stream_group(f)  # raises on a stream without a group
-    seen: dict[str, str] = {}
+    seen: dict[tuple, str] = {}
     for g in cfg["groups"]:
+        # a group may name folds of its own (a subset of the campaign's): the v2 campaigns run the real
+        # streams and the generated ones under different seed lists
+        folds = g.get("folds", cfg["folds"])
+        outside = [f for f in folds if f not in cfg["folds"]]
+        if outside:
+            raise SystemExit(f"group {g['name']} names folds outside the campaign's: {outside}")
         for a in g["algos"]:
             if a not in SPACES:
                 raise SystemExit(f"group {g['name']}: no search space for {a}")
-            if a in seen:
-                raise SystemExit(f"{a} is in groups {seen[a]} and {g['name']}: one group per algorithm")
-            seen[a] = g["name"]
+            for f in folds:
+                if (a, f) in seen:
+                    raise SystemExit(f"{a} on {f} is in groups {seen[(a, f)]} and {g['name']}: one group per "
+                                     "algorithm and stream")
+                seen[(a, f)] = g["name"]
         if not g.get("tuner_seeds"):
             raise SystemExit(f"group {g['name']} names no tuner seed")
     for key in cfg.get("locked_to_repo_constants", []):
@@ -258,7 +266,8 @@ def check_config(cfg: dict) -> None:
 def run_argv(cfg: dict, group: dict, out_dir: Path, workers: int, dry_run: bool = False) -> list[str]:
     """The ``conf_pipeline.run`` arguments of one group, exactly as the campaign passes them."""
     p = cfg["protocol"]
-    argv = ["--algos", ",".join(group["algos"]), "--folds", ",".join(cfg["folds"]), "--arms", ",".join(cfg["arms"]),
+    argv = ["--algos", ",".join(group["algos"]), "--folds", ",".join(group.get("folds", cfg["folds"])),
+            "--arms", ",".join(cfg["arms"]),
             "--seed-policy", p["seed_policy"], "--tuner-seeds", ",".join(map(str, group["tuner_seeds"])),
             "--model-seed", str(p["model_seed"]), "--fixed-model-seeds", ",".join(map(str, p["fixed_model_seeds"])),
             "--data-seed", str(p["data_seed"]), "--n-samples", str(p["n_samples"]),
@@ -277,6 +286,15 @@ def run_argv(cfg: dict, group: dict, out_dir: Path, workers: int, dry_run: bool 
         argv.append("--runtime-gate")
     if p["log_members"]:
         argv.append("--log-members")
+    # optional keys, absent from the campaigns written before 2026-11-12
+    if p.get("shadow_size"):
+        argv += ["--shadow-size", str(int(p["shadow_size"]))]
+    if p.get("snapshot_eval"):
+        argv.append("--snapshot-eval")
+    if p.get("prefix_scaling") not in (None, "none"):
+        argv += ["--prefix-scaling", p["prefix_scaling"]]
+    for pin in p.get("pins") or []:
+        argv += ["--pin", pin]
     if p["signals"]:
         argv += ["--signals", ",".join(p["signals"])]
     if not p["cmm"]:
@@ -296,8 +314,9 @@ REFERENCE_KEYS = ("n_points", "sobol_seed", "model_seeds", "incumbents")
 def sweep_argv(cfg: dict, out_dir: Path, workers: int, dry_run: bool = False) -> list[str]:
     """The ``conf_pipeline.sweep`` arguments of the campaign's reference, under the campaign's protocol."""
     p, ref = cfg["protocol"], cfg["reference"]
-    algos = [a for g in cfg["groups"] for a in g["algos"]]
-    argv = ["--algos", ",".join(algos), "--folds", ",".join(cfg["folds"]), "--n-points", str(int(ref["n_points"])),
+    algos = list(dict.fromkeys(a for g in cfg["groups"] for a in g["algos"]))
+    folds = [f for f in cfg["folds"] if any(f in g.get("folds", cfg["folds"]) for g in cfg["groups"])]
+    argv = ["--algos", ",".join(algos), "--folds", ",".join(folds), "--n-points", str(int(ref["n_points"])),
             "--seed-policy", p["seed_policy"], "--sobol-seed", str(int(ref["sobol_seed"])),
             "--model-seed", str(p["model_seed"]), "--model-seeds", ",".join(map(str, ref["model_seeds"])),
             "--data-seed", str(p["data_seed"]), "--n-samples", str(p["n_samples"]), "--h", str(p["h"]),
@@ -343,6 +362,11 @@ def stage_missing(cfg: dict, out_dir: Path, stage: str) -> list[str]:
         if not missing and not (oracle.exists() and oracle.stat().st_mtime >= rows.stat().st_mtime):
             missing = [f"{C.ORACLE_JSON.name} is absent or older than sweep.jsonl: the selection has not run"]
         return missing
+    if stage == "oracle":
+        # without a selected reference every rerun is planned as skipped, which would read as "nothing missing"
+        sweep_missing = stage_missing(cfg, out_dir, "sweep")
+        if sweep_missing:
+            return [f"the sweep stage is not complete ({len(sweep_missing)} missing, first: {sweep_missing[0]})"]
     inv = inventory(cfg if stage == "runs" else {**cfg, "arms": ["oracle_static"]}, out_dir)
     from .analysis_support import latest_attempts, seed_key
 
@@ -350,6 +374,28 @@ def stage_missing(cfg: dict, out_dir: Path, stage: str) -> list[str]:
     return [f"{j['algo']}/{j['fold']}/{j['arm']}/seed={j['seed']}" for j in inv["jobs"]
             if (j["algo"], j["fold"], j["arm"], seed_key(j["seed"]), seed_key(j["model_seed"]), j["config_id"])
             not in latest]
+
+
+def stage_counts(cfg: dict, out_dir: Path, stage: str) -> dict:
+    """Latest status -> number of jobs of ``stage`` that have a row (ok, error, timeout, oom, skipped)."""
+    out_dir, counts = Path(out_dir), {}
+    if stage == "sweep":
+        rows = out_dir / "sweep.jsonl"
+        latest = {}
+        for r in (C.read_jsonl(rows) if rows.exists() else []):
+            latest[(r["algo"], r["fold"], r.get("seed"), r.get("config_id"))] = r.get("status", "ok")
+        for st in latest.values():
+            counts[st] = counts.get(st, 0) + 1
+        return counts
+    from .analysis_support import latest_attempts, seed_key
+
+    inv = inventory(cfg if stage == "runs" else {**cfg, "arms": ["oracle_static"]}, out_dir)
+    latest = latest_attempts(C.read_jsonl(out_dir / "runs.jsonl")) if (out_dir / "runs.jsonl").exists() else {}
+    for j in inv["jobs"]:
+        row = latest.get((j["algo"], j["fold"], j["arm"], seed_key(j["seed"]), seed_key(j["model_seed"]), j["config_id"]))
+        if row is not None:
+            counts[row.get("status", "ok")] = counts.get(row.get("status", "ok"), 0) + 1
+    return counts
 
 
 def job_key(job: dict) -> tuple:

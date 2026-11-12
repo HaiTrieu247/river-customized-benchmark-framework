@@ -35,3 +35,20 @@ def test_a_run_records_the_constructor_params_of_a_pinned_start():
                             cfg=EnsembleConfig(e_size=1, e_test=0, runtime_factor=None), h=500, n_samples=1500,
                             lam=0.05, pins={"n_samples_init": 1000})
     assert rows[-1]["constructor_params"]["n_samples_init"] == 1000
+
+
+def test_a_run_with_an_init_buffer_pinned_outside_the_search_grid_runs_and_builds_it():
+    """Review of plan 3: the pin reached the start, and the ensemble failed mapping it to the unit cube."""
+    from benchmark.tuning.confstream import EnsembleConfig
+    from conf_pipeline.spaces import SPACES, start_params
+
+    data = [({"a": float(i % 7) + (4.0 if i % 2 else 0.0), "b": float(i % 3)}, i % 2) for i in range(3000)]
+    for cfg in (EnsembleConfig(e_size=1, e_test=0, runtime_factor=None),
+                EnsembleConfig(e_size=3, e_test=1, runtime_factor=None)):
+        rows = run.run_ensemble(algo="HPStreamStableLabels", space=SPACES["HPStreamStableLabels"],
+                                start=[start_params("HPStreamStableLabels", 300, d=2)], dataset=data,
+                                fold="static_easy", seed=1, arm="default" if cfg.e_size == 1 else "confstream",
+                                cfg=cfg, h=300, n_samples=3000, lam=0.05,
+                                pins={"n_samples_init": 2000})
+        assert rows[-1].get("status", "ok") == "ok" and rows[-1]["constructor_params"]["n_samples_init"] == 2000
+        assert all(r["params"]["n_samples_init"] == 2000 for r in rows[:-1] if r.get("params"))

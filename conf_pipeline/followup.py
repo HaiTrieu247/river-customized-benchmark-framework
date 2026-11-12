@@ -238,7 +238,8 @@ def load_members(out_dir: Path, arms=None, workers: int | None = None) -> pd.Dat
 
 def _window_rows(out_dir: Path, cols=("incumbent_id", "lag_member_id", "pred_sha", "lag_pred_sha")) -> pd.DataFrame:
     """``windows.jsonl`` (``report.load_windows``) reduced to the job, the window and ``cols`` it has."""
-    win = report.load_windows(out_dir)
+    # the twins too: these rows are joined with the member and lifecycle logs, which hold every run of the dir
+    win = report.load_windows(out_dir, twins=True)
     if win.empty:
         return pd.DataFrame(columns=["job", "algo", "fold", "seed", "arm", "window", *cols])
     keep = ["algo", "fold", "seed", "arm", "window"] + [c for c in cols if c in win]
@@ -259,6 +260,8 @@ def unit_bootstrap(cells: pd.DataFrame, value: str = "value", unit: str = "fold"
     are held fixed; ``n_used`` replicates had a reading. ``cells``: ``algo, fold, value``."""
     cols = ["unit", "group", "algo", "point", "low", "high", "n_cells", "n_units", "n_used", "n_boot"]
     df = cells.dropna(subset=[value])
+    # the scaling-sensitivity twins enter no pooled figure (``_common.TWIN_FOLDS``)
+    df = df[~df["fold"].isin(C.TWIN_FOLDS)]
     if df.empty:
         return pd.DataFrame(columns=cols)
     rows = []
@@ -2060,6 +2063,17 @@ def _ints(text: str) -> list[int]:
     return [int(t) for t in text.split(",") if t.strip()]
 
 
+def audit_verdict(paths) -> tuple[bool, str]:
+    """Whether the timing audit among ``paths`` (``timing_audit.csv``) is clean: at least one check made and
+    no violation. ``post-freeze --strict`` exits on it, so a plan can stop before the next stage."""
+    path = next((p for p in paths if Path(p).name == "timing_audit.csv"), None)
+    audit = pd.read_csv(path) if path is not None else pd.DataFrame(columns=AUDIT_COLS)
+    n, bad = int(audit["n_checked"].sum()) if len(audit) else 0, int(audit["n_violations"].sum()) if len(audit) else 0
+    if n == 0:
+        return False, "nothing was checked: the run has no member or lifecycle log to audit"
+    return bad == 0, f"{n} checks made, {bad} violations"
+
+
 def main(argv=None) -> None:
     ap = argparse.ArgumentParser(prog="python -m conf_pipeline.followup", description=__doc__.splitlines()[0])
     subs = ap.add_subparsers(dest="command", required=True)
@@ -2078,6 +2092,8 @@ def main(argv=None) -> None:
         sp.add_argument("--workers", type=int, default=None, help="processes reading the member logs")
 
     sp = sub("post-freeze", "E2: contrasts on t >= t0, t0+1, t0+2 and the challenger-timing audit")
+    sp.add_argument("--strict", action="store_true",
+                    help="exit 1 when the challenger-timing audit has a violation or checked nothing")
     sp.add_argument("--start", type=_ints, default=None,
                     help="comma list of absolute start windows (default: each run's tail_from + 0, 1, 2)")
     boot(sp), workers(sp)
@@ -2106,6 +2122,11 @@ def main(argv=None) -> None:
     out = a.out_dir
     if a.command == "post-freeze":
         paths = cmd_post_freeze(out, a.start, a.n_boot, a.boot_seed, a.workers)
+        if a.strict:
+            ok, note = audit_verdict(paths)
+            print(f"timing audit: {note}")
+            if not ok:
+                raise SystemExit(1)
     elif a.command == "prefix-identity":
         paths = cmd_prefix_identity(out, a.workers)
     elif a.command == "survivors":

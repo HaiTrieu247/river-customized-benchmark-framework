@@ -15,6 +15,10 @@ class EfficiencyMetrics:
     #: comparable number across algorithms: it excludes the interpreter, the
     #: dataset and the metric objects.
     peak_memory_bytes: int | None = None
+    #: The part of ``total_runtime_s`` spent in the model's predictions and in its learning (None when the
+    #: adapter does not time them).
+    predict_runtime_s: float | None = None
+    learn_runtime_s: float | None = None
     #: Whole-process RSS, for context only. It includes everything the process
     #: holds, so it is not a fair per-algorithm comparison — read it as an upper
     #: bound on what a deployment would need.

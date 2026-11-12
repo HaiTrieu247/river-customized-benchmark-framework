@@ -1,0 +1,201 @@
+"""Writes the campaign configs and the plan of the v2 full run (spec 2026-11-12, sections 2-6 and 12).
+
+    python -m conf_pipeline.campaigns.build_v2          # rewrites conf_pipeline/campaigns/*_v2*.json, v2_all.json
+
+The files are generated so that the stream lists, the seeds and the protocol are stated once.
+``tests/test_v2_campaign_files.py`` checks that the files on disk are what this module writes.
+"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from conf_pipeline import _common as C
+from conf_pipeline import variants as V
+
+HERE = Path(__file__).resolve().parent
+OUT = "conf_pipeline/out"
+#: HPStream is read through its label-stable variant in every v2 run (user's decision, 2026-11-12).
+ALGOS = ["DenStream", "CluStream", "HPStreamStableLabels", "RepStream", "DBSTREAM", "STREAMKMeans", "SOStream",
+         "BIRCH", "DenStreamPatchedFast"]
+REAL_SEEDS = [101, 102, 103, 104, 105]
+SYNTH_SEEDS = list(range(101, 111))            # ten realisations: data seeds 1001-1010
+REAL = list(C.REAL_FOLDS_V2)
+REAL_TWINS = list(C.UNSCALED_TWIN_FOLDS_V2)
+SYNTH = list(C.SYNTH_FOLDS)
+SYNTH_TWINS = list(C.SCALED_TWIN_FOLDS)
+MAIN_ARMS = ["default", "scaled_default", "confstream", "frozen_prefix"]
+E3_ARMS = ["frozen_prefix", "frozen_ensemble", "portfolio_renewal", "random_after_prefix", "confstream",
+           "frozen_prefix_matched"]
+
+PROTOCOL = {
+    "seed_policy": "split", "model_seed": 201, "fixed_model_seeds": [201], "data_seed": "per_run",
+    "h": C.H, "e_size": C.E_SIZE, "e_test": C.E_TEST, "freeze_after_window": C.FREEZE_AFTER_WINDOW,
+    "n_samples": C.N_SAMPLES_CAP, "p_reset": C.P_RESET, "half_life_frac": C.HALF_LIFE_FRAC, "lam": None,
+    "runtime_gate": False, "max_memory_mb": C.MAX_MEMORY_MB, "max_micro_clusters": C.MAX_MICRO_CLUSTERS,
+    "tie_break": "micro_clusters", "log_members": True, "signals": [], "signal_noise": "label", "cmm": True,
+    "score_partition": "snapshot", "stream_scaling": "protocol", "scaling_window": None, "equivalence_margin": 0.05,
+}
+#: Placeholder until the pre-lock smoke measures a gate-free job (spec section 6.3): 48 h, twice the
+#: projection e3_mechanism.json carries for its longest job.
+OPERATIONAL = {"timeout_s": 172800, "workers": 16,
+               "timeout_source": "48 h, twice e3_mechanism.json's projection for its longest job; to be replaced by "
+                                 "the measurement of the pre-lock smoke (spec 2026-11-12, section 6.3)"}
+REFERENCE = {"n_points": C.SWEEP_N_POINTS, "sobol_seed": 1, "model_seeds": [301], "incumbents": True}
+
+
+def _groups(real, synth, algos=ALGOS):
+    g = []
+    if real:
+        g.append({"name": "real_five_tuner_seeds", "algos": algos, "folds": real, "tuner_seeds": REAL_SEEDS})
+    if synth:
+        g.append({"name": "generated_ten_realisations", "algos": algos, "folds": synth, "tuner_seeds": SYNTH_SEEDS})
+    return g
+
+
+def _campaign(name, description, real, synth, arms, protocol=None, reference=None, algos=ALGOS, groups=None):
+    cfg = {"schema": 1, "name": name, "description": description, "out_dir": f"{OUT}/{name}",
+           "folds": [*real, *synth], "arms": arms, "groups": groups or _groups(real, synth, algos),
+           "protocol": {**PROTOCOL, **(protocol or {})}, "locked_to_repo_constants": [],
+           "operational": dict(OPERATIONAL)}
+    if reference:
+        cfg["reference"] = dict(reference)
+    return cfg
+
+
+def e8_folds() -> list[str]:
+    from benchmark.datasets.synthetic.param_drift import factorial_scenarios
+
+    return [*factorial_scenarios(fraction="half"), "stationary_k4", "stationary_k10", "k_drift_same_ids",
+            "mixed_drift_same_ids"]
+
+
+def campaigns() -> dict[str, dict]:
+    out = {}
+    out["full_v2"] = _campaign(
+        "full_v2", "The v2 full run: 13 real streams in 7 source blocks (5 tuner seeds), 7 generated streams (10 "
+        "realisations each), their sensitivity twins, the four operational arms, shadow members and snapshot "
+        "readings, and a static reference in three stages.",
+        [*REAL, *REAL_TWINS], [*SYNTH, *SYNTH_TWINS], MAIN_ARMS,
+        protocol={"shadow_size": 10, "snapshot_eval": True}, reference=REFERENCE)
+    out["e3_mechanism_v2"] = _campaign(
+        "e3_mechanism_v2", "Review point 3: parameter change, renewal and continued selection, branched from one "
+        "prefix, under the v2 protocol and seeds.", REAL, SYNTH, E3_ARMS)
+    out["full_v2_prefix"] = _campaign(
+        "full_v2_prefix", "Review point 4: the real streams standardised with the first window's statistics, then "
+        "held fixed, beside full_v2 (rolling) and its *_raw twins (none).", REAL, [], MAIN_ARMS,
+        protocol={"stream_scaling": "none", "prefix_scaling": "standard"})
+    out["signals_v2"] = _campaign(
+        "signals_v2", "Review point 4: label-free selection criteria other than the silhouette, on the real streams; "
+        "the criterion is chosen leaving one source block out.", REAL, [], list(C.SIGNAL_ARMS))
+    out["e8_factorial"] = _campaign(
+        "e8_factorial", "Review point 8: the half-fraction factorial of drift type, mechanism, difficulty and "
+        "timing, its stationary controls and the same-identity variants, ten realisations each.",
+        [], e8_folds(), ["default", "confstream", "frozen_prefix"])
+    out["budgets_v2"] = _campaign(
+        "budgets_v2", "Review point 10: quality against cost under the ensemble sizes of variants.EC_GRID; runall "
+        "overrides e_size, e_test and out_dir per budget.", REAL, SYNTH,
+        ["confstream", "frozen_prefix", "frozen_prefix_matched"])
+    for tag, algo, pin in (("birch_global5", "BIRCH", "BIRCH.n_macro_clusters=5"),
+                           ("birch_global20", "BIRCH", "BIRCH.n_macro_clusters=20"),
+                           ("hpstream_init2000", "HPStreamStableLabels", "HPStreamStableLabels.n_samples_init=2000")):
+        # BIRCH's global phase re-clusters on every prediction (about 0.25 s per observation, measured
+        # 2026-11-12): an online arm of 20 such members cannot finish, so the comparison is on the default arm
+        arms = ["default"] if algo == "BIRCH" else ["default", "confstream"]
+        out[f"fidelity_v2_{tag}"] = _campaign(
+            f"fidelity_v2_{tag}", f"Review point 9: {pin} beside the protocol's {algo} in full_v2.", REAL, [],
+            arms, protocol={"pins": [pin]}, algos=[algo])
+    out["full_v2_repeat"] = _campaign(
+        "full_v2_repeat", "Repeatability sample and pre-lock smoke: 12 jobs at the protocol's h, E and C on 30 000 "
+        "observations, run twice by runall and compared by conf_pipeline.repeat.",
+        ["covtype"], ["scale_drift"], ["default", "confstream"], protocol={"n_samples": 30000},
+        groups=[{"name": "sample", "algos": ["CluStream", "DBSTREAM", "STREAMKMeans"], "tuner_seeds": [101]}])
+    return out
+
+
+#: The preflight: every campaign in miniature, first, every job required ok. A campaign never retries a
+#: failed job and refuses to resume after a code change, so a crash must be found before the long runs.
+PREFLIGHT_PROTOCOL = {"n_samples": 3000, "h": 300, "e_size": 4, "e_test": 2, "freeze_after_window": 3}
+PREFLIGHT_FOLDS = ("covtype", "covtype_raw", "scale_drift", "scale_drift_std")
+
+
+def preflight_override(name: str, cfg: dict) -> dict:
+    folds = [f for f in cfg["folds"] if f in PREFLIGHT_FOLDS] or cfg["folds"][:2]
+    algos = list(dict.fromkeys(a for g in cfg["groups"] for a in g["algos"]))
+    over = {"name": f"preflight_{name}", "out_dir": f"{OUT}/_preflight/{name}", "folds": folds,
+            "groups": [{"name": "preflight", "algos": algos, "tuner_seeds": [101]}],
+            "protocol": dict(PREFLIGHT_PROTOCOL),
+            "operational": {"timeout_s": 1800, "workers": 16, "timeout_source": "preflight: a miniature"}}
+    if "reference" in cfg:
+        over["reference"] = {"n_points": 2}
+    return over
+
+
+def plan() -> dict:
+    cfg = lambda n: f"conf_pipeline/campaigns/{n}.json"  # noqa: E731
+    steps = []
+    for name, c in campaigns().items():
+        if name == "full_v2_repeat":
+            continue
+        for stage in (("runs", "sweep", "oracle") if "reference" in c else ("runs",)):
+            steps.append({"name": f"preflight {name} {stage}", "campaign": cfg(name), "stage": stage,
+                          "config_name": f"preflight_{name}", "override": preflight_override(name, c),
+                          "require_ok": True})
+    steps += [
+        {"name": "label reach of rialto and sensor", "module": "conf_pipeline.label_reach", "blocking": False,
+         "args": ["--folds", "rialto,sensor", "--out-dir", f"{OUT}/full_v2_prelock", "--workers", "{workers}"]},
+    ]
+    for side in ("a", "b"):
+        steps.append({"name": f"repeat sample {side}", "campaign": cfg("full_v2_repeat"), "stage": "runs",
+                      "config_name": f"full_v2_repeat_{side}", "override": {"out_dir": f"{OUT}/full_v2_repeat_{side}"}})
+    steps.append({"name": "repeat check", "module": "conf_pipeline.repeat",
+                  "args": ["--a", f"{OUT}/full_v2_repeat_a", "--b", f"{OUT}/full_v2_repeat_b", "--strict",
+                           "--require-members"]})
+    steps.append({"name": "full_v2 runs", "campaign": cfg("full_v2"), "stage": "runs"})
+    # blocking: a challenger scored on a window it had learned would void every later stage (spec 12.1)
+    steps.append({"name": "challenger timing audit", "module": "conf_pipeline.followup",
+                  "args": ["post-freeze", "--out-dir", f"{OUT}/full_v2", "--workers", "{workers}", "--strict"]})
+    steps.append({"name": "partition identity on the run", "module": "conf_pipeline.identity_audit",
+                  "blocking": False,
+                  "args": ["--read-run", f"{OUT}/full_v2"]})
+    steps.append({"name": "full_v2 sweep", "campaign": cfg("full_v2"), "stage": "sweep"})
+    steps.append({"name": "full_v2 oracle", "campaign": cfg("full_v2"), "stage": "oracle"})
+    for name in ("e3_mechanism_v2", "full_v2_prefix", "fidelity_v2_birch_global5", "fidelity_v2_birch_global20",
+                 "fidelity_v2_hpstream_init2000", "signals_v2"):
+        steps.append({"name": f"{name} runs", "campaign": cfg(name), "stage": "runs"})
+    for tag, sizes in V.EC_GRID.items():
+        steps.append({"name": f"budgets_v2 {tag}", "campaign": cfg("budgets_v2"), "stage": "runs",
+                      "config_name": f"budgets_v2_{tag}",
+                      "override": {"name": f"budgets_v2_{tag}", "out_dir": f"{OUT}/budgets_v2_{tag}",
+                                   "protocol": dict(sizes)}})
+    steps.append({"name": "e8_factorial runs", "campaign": cfg("e8_factorial"), "stage": "runs"})
+    # readings of the finished runs that the framework already has; none blocks, each can be rerun
+    for sub, extra in (("survivors", []), ("lagged-validity", []),
+                       ("equivalence", ["--margin", str(PROTOCOL["equivalence_margin"])])):
+        steps.append({"name": f"full_v2 {sub}", "module": "conf_pipeline.followup", "blocking": False,
+                      "args": [sub, "--out-dir", f"{OUT}/full_v2", *extra]})
+    # the readings written for the review's open points (conf_pipeline.readings_v2)
+    for name, args in (("replay on common windows", ["replay", "--out-dir", f"{OUT}/full_v2"]),
+                       ("three scalings", ["scaling", "--rolling", f"{OUT}/full_v2", "--prefix", f"{OUT}/full_v2_prefix"]),
+                       ("criterion choice", ["criterion", "--silhouette", f"{OUT}/full_v2",
+                                             "--signals", f"{OUT}/signals_v2"]),
+                       ("factor effects", ["factors", "--out-dir", f"{OUT}/e8_factorial"])):
+        steps.append({"name": name, "module": "conf_pipeline.readings_v2", "blocking": False, "args": args})
+    return {"name": "v2_all", "state_dir": f"{OUT}/_runall/v2_all", "steps": steps}
+
+
+def files() -> dict[str, str]:
+    """File name -> text, for every campaign and the plan."""
+    out = {f"{name}.json": json.dumps(cfg, indent=2) + "\n" for name, cfg in campaigns().items()}
+    out["v2_all.json"] = json.dumps(plan(), indent=2) + "\n"
+    return out
+
+
+def main() -> None:
+    for name, text in files().items():
+        (HERE / name).write_text(text, encoding="utf-8")
+        print(f"wrote {HERE / name}")
+
+
+if __name__ == "__main__":
+    main()

@@ -358,6 +358,7 @@ def run_once(
 
     checkpoints: list[Checkpoint] = []
     total_runtime = 0.0
+    predict_before, learn_before = getattr(adapter, "predict_s", None), getattr(adapter, "learn_s", None)
     peak_mem = 0
     peak_rss = 0
     max_mc = 0
@@ -508,6 +509,8 @@ def run_once(
     efficiency = EfficiencyMetrics(
         total_runtime_s=total_runtime,
         n_samples=n_seen,
+        predict_runtime_s=(adapter.predict_s - predict_before) if predict_before is not None else None,
+        learn_runtime_s=(adapter.learn_s - learn_before) if learn_before is not None else None,
         peak_memory_bytes=peak_mem or None,
         peak_process_rss_bytes=peak_rss or None,
         mean_micro_clusters=(float(np.mean(mc_samples)) if mc_samples else None),

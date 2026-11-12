@@ -82,3 +82,9 @@ def test_a_reference_seed_that_a_rerun_would_reuse_is_refused_at_once(tmp_path):
     path.write_text(json.dumps(cfg))
     with pytest.raises(SystemExit, match="model_seeds"):
         K.load_config(path)
+
+
+def test_the_oracle_stage_is_not_done_before_the_sweep(tmp_path):
+    _, cfg = _cfg(tmp_path)
+    missing = K.stage_missing(cfg, Path(cfg["out_dir"]), "oracle")
+    assert missing and "sweep" in missing[0]

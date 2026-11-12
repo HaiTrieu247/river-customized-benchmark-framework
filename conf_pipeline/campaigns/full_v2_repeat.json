@@ -1,0 +1,61 @@
+{
+  "schema": 1,
+  "name": "full_v2_repeat",
+  "description": "Repeatability sample and pre-lock smoke: 12 jobs at the protocol's h, E and C on 30 000 observations, run twice by runall and compared by conf_pipeline.repeat.",
+  "out_dir": "conf_pipeline/out/full_v2_repeat",
+  "folds": [
+    "covtype",
+    "scale_drift"
+  ],
+  "arms": [
+    "default",
+    "confstream"
+  ],
+  "groups": [
+    {
+      "name": "sample",
+      "algos": [
+        "CluStream",
+        "DBSTREAM",
+        "STREAMKMeans"
+      ],
+      "tuner_seeds": [
+        101
+      ]
+    }
+  ],
+  "protocol": {
+    "seed_policy": "split",
+    "model_seed": 201,
+    "fixed_model_seeds": [
+      201
+    ],
+    "data_seed": "per_run",
+    "h": 1000,
+    "e_size": 20,
+    "e_test": 10,
+    "freeze_after_window": 20,
+    "n_samples": 30000,
+    "p_reset": 0.01,
+    "half_life_frac": 0.1,
+    "lam": null,
+    "runtime_gate": false,
+    "max_memory_mb": 2048.0,
+    "max_micro_clusters": 10000,
+    "tie_break": "micro_clusters",
+    "log_members": true,
+    "signals": [],
+    "signal_noise": "label",
+    "cmm": true,
+    "score_partition": "snapshot",
+    "stream_scaling": "protocol",
+    "scaling_window": null,
+    "equivalence_margin": 0.05
+  },
+  "locked_to_repo_constants": [],
+  "operational": {
+    "timeout_s": 172800,
+    "workers": 16,
+    "timeout_source": "48 h, twice e3_mechanism.json's projection for its longest job; to be replaced by the measurement of the pre-lock smoke (spec 2026-11-12, section 6.3)"
+  }
+}

@@ -27,6 +27,7 @@ from __future__ import annotations
 import inspect
 import os
 import sys
+import time
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -138,6 +139,10 @@ class ClustererAdapter:
         # once, by signature, rather than guessing per sample.
         self._learn_takes_t = self._accepts(self.model.learn_one, "t")
         self._n_seen = 0
+        #: Seconds spent predicting and learning in ``process_one`` since the model was built (the scaler's
+        #: time is in neither): what the driver reports apart as the cost of each half of a step.
+        self.predict_s = 0.0
+        self.learn_s = 0.0
 
     @staticmethod
     def _accepts(method, kwarg: str) -> bool:
@@ -228,8 +233,12 @@ class ClustererAdapter:
         """
         xs = self._scale(x)
         self.last_x_scaled = xs
+        t0 = time.perf_counter()
         y_pred = self.predict_one(xs)
+        t1 = time.perf_counter()
         self.learn_one(xs)
+        self.predict_s += t1 - t0
+        self.learn_s += time.perf_counter() - t1
         self._n_seen += 1
         return y_pred
 

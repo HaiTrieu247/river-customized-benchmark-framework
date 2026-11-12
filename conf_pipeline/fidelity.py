@@ -1178,7 +1178,7 @@ AUDIT: list[dict] = [
              "before any learn_one there are no centres and predict_one raises (BUG-5), which the adapter turns into "
              "label 0 and counts as a fallback.",
      "refs": [_R("streamkmeans.py", 84, "self._kmeans = cluster.KMeans(n_clusters=self.n_clusters, **self.kwargs)"),
-              _R("streamkmeans.py", 86, "self.centers = {}"), _F("benchmark/algorithms/adapter.py", 190, "self.n_fallback_predictions += 1")]},
+              _R("streamkmeans.py", 86, "self.centers = {}"), _F("benchmark/algorithms/adapter.py", 195, "self.n_fallback_predictions += 1")]},
     {"algo": "STREAMKMeans", "aspect": "prediction", "basis": "code",
      "text": "The nearest centre of the global incremental KMeans; the centres exist from the first learn_one, still "
              "at their random start until the first chunk completes.",
