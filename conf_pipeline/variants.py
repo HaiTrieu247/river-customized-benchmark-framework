@@ -146,7 +146,8 @@ def commands(name: str, out_dir: Path, algos, folds, seeds, arms, workers: int, 
     tuner = ["--e-size", str(c["e_size"]), "--e-test", str(c["e_test"]), "--tie-break", tie_break]
     py = [sys.executable, "-m"]
     # The base run (out/full) seeded tuner and models with one job seed: the variants do the same.
-    shared = ["--seed-policy", "shared"]
+    # ... and it ran under the 30x runtime cap, which is no longer the default (2026-11-12): ask for it.
+    shared = ["--seed-policy", "shared", "--runtime-gate"]
     cmds = [[*py, "conf_pipeline.run", *shape, *tuner, *shared, "--seeds", ",".join(map(str, seeds)),
              "--arms", ",".join(arms), *(["--log-members"] if log_members else [])]]
     if own_reference:

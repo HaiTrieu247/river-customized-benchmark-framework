@@ -403,14 +403,16 @@ def test_describe_cli_writes_into_the_report_dir_only(tmp_path):
 
 
 def test_a_sweep_into_a_dir_run_without_the_runtime_gate_drops_it_too(tmp_path):
+    # no gate is the default since 2026-11-12; the old flag is still accepted and means the same
     assert _cli(*COMMON, "--out-dir", str(tmp_path), "--no-runtime-gate").returncode == 0
     assert json.loads((tmp_path / "manifest.json").read_text())["protocol"]["runtime_factor"] is None
     sweep_common = ["--algos", "DenStream", "--folds", "static_easy", "--n-samples", "900", "--h", "300",
                     "--out-dir", str(tmp_path), "--n-points", "1", "--dry-run", ANY_CODE]
-    refused = _cli(*sweep_common, module="conf_pipeline.sweep")
+    refused = _cli(*sweep_common, "--runtime-gate", module="conf_pipeline.sweep")
     assert refused.returncode != 0 and "protocol.runtime_factor" in refused.stderr
-    ok = _cli(*sweep_common, "--no-runtime-gate", module="conf_pipeline.sweep")
-    assert ok.returncode == 0, ok.stderr
+    for flags in ([], ["--no-runtime-gate"]):
+        ok = _cli(*sweep_common, *flags, module="conf_pipeline.sweep")
+        assert ok.returncode == 0, ok.stderr
 
 
 def test_an_oracle_rerun_whose_file_names_another_point_under_the_same_id_is_refused(tmp_path):

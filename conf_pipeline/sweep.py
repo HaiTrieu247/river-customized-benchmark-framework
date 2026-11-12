@@ -456,9 +456,10 @@ def main() -> None:
     parser.add_argument("--score-partition", default=C.SCORE_PARTITION, choices=("snapshot", "sequential"),
                         help="match the arms' --score-partition: under snapshot every point's ARI reads its "
                              "snapshot at the start of each window, the reading the oracle is picked on")
+    parser.add_argument("--runtime-gate", action="store_true",
+                        help="match arms run with --runtime-gate (the out dir's manifest needs them to agree)")
     parser.add_argument("--no-runtime-gate", action="store_true",
-                        help="the protocol of arms run with --no-runtime-gate (one member is never shed "
-                             "for its runtime either way; the out dir's manifest needs them to agree)")
+                        help="accepted for commands written before 2026-11-12; no gate is the default now")
     parser.add_argument("--adopt-legacy", action="store_true",
                         help="resume into an out dir that holds results but no manifest, recording that "
                              "their protocol is unknown")
@@ -485,7 +486,9 @@ def main() -> None:
             raise SystemExit(f"no search space for {unknown}; known: {sorted(SPACES)}")
         n_samples = args.n_samples or None
         folds = _csv(args.folds)
-        gate = {"runtime_factor": None} if args.no_runtime_gate else {}
+        if args.runtime_gate and args.no_runtime_gate:
+            raise SystemExit("give --runtime-gate or --no-runtime-gate, not both")
+        gate = {} if args.runtime_gate else {"runtime_factor": None}
         gate["score_partition"] = args.score_partition
         gate["stream_scaling"], gate["scaling_window"] = args.stream_scaling, args.scaling_window
         if args.seed_policy == "split":

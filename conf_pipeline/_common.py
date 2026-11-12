@@ -106,9 +106,46 @@ SCALED_TWIN_FOLDS: tuple[str, ...] = tuple(f"{f}{SCALED_TWIN_SUFFIX}" for f in P
 SENSITIVITY_GROUP = "param_drift_scaled"
 
 
+def _first_of_each_block(folds: tuple[str, ...]) -> tuple[str, ...]:
+    """The first fold of every source block in ``folds``, in their order (INSECTS: its first variant)."""
+    seen, out = set(), []
+    for f in folds:
+        block = "insects" if f.startswith("insects_") else f
+        if block not in seen:
+            seen.add(block)
+            out.append(f)
+    return tuple(out)
+
+
+#: The reverse check, for the real streams: an unscaled twin reads a real stream in its supplied
+#: coordinates, the protocol's scaling switched off, so that a reading of the main tables (an arm
+#: contrast, the agreement of two arms' rankings, the winner) can be set beside the same reading without
+#: the scaler. One twin per source block, its first fold in ``REAL_FOLDS`` + ``NATURAL_DRIFT_FOLDS``
+#: (a placeholder rule, the researchers' to change: the block is the unit every interval resamples). Their
+#: group is ``UNSCALED_SENSITIVITY_GROUP``; like the scaled twins they are read apart
+#: (``report --scaling-sensitivity``), never in a main table, ranking or pool.
+UNSCALED_TWIN_SUFFIX = "_raw"
+UNSCALED_TWIN_FOLDS: tuple[str, ...] = tuple(
+    f"{f}{UNSCALED_TWIN_SUFFIX}" for f in _first_of_each_block(REAL_FOLDS + NATURAL_DRIFT_FOLDS))
+UNSCALED_SENSITIVITY_GROUP = "real_unscaled"
+#: Every scaling-sensitivity twin, scaled or not: what the main tables leave out.
+TWIN_FOLDS: tuple[str, ...] = SCALED_TWIN_FOLDS + UNSCALED_TWIN_FOLDS
+#: The panel of the v2 full run (docs/superpowers/specs/2026-11-12-full-run-v2-design.md, section 2):
+#: the real streams of ``FOLDS`` plus Rialto and Sensor, seven source blocks. ``FOLDS`` keeps meaning
+#: "what out/full ran".
+REAL_FOLDS_V2: tuple[str, ...] = REAL_FOLDS + ("rialto", "sensor")
+FOLDS_V2: tuple[str, ...] = REAL_FOLDS_V2 + SYNTH_FOLDS
+UNSCALED_TWIN_FOLDS_V2: tuple[str, ...] = tuple(
+    f"{f}{UNSCALED_TWIN_SUFFIX}" for f in _first_of_each_block(REAL_FOLDS_V2))
+
+
 def twin_base(fold: str) -> str:
-    """The parameter-drift fold a scaled twin copies; any other fold itself."""
-    return fold[: -len(SCALED_TWIN_SUFFIX)] if fold in SCALED_TWIN_FOLDS else fold
+    """The fold a scaling-sensitivity twin copies (scaled or unscaled); any other fold itself."""
+    if fold in SCALED_TWIN_FOLDS:
+        return fold[: -len(SCALED_TWIN_SUFFIX)]
+    if fold in UNSCALED_TWIN_FOLDS:
+        return fold[: -len(UNSCALED_TWIN_SUFFIX)]
+    return fold
 
 
 def _e8_folds() -> tuple[tuple[str, ...], tuple[str, ...]]:
@@ -129,6 +166,8 @@ def stream_group(fold: str) -> str:
     ``other_synth`` (a grouping for the reports, the researchers' to change)."""
     if fold in SCALED_TWIN_FOLDS:
         return SENSITIVITY_GROUP
+    if fold in UNSCALED_TWIN_FOLDS:
+        return UNSCALED_SENSITIVITY_GROUP
     if fold in REAL_FOLDS or fold in NATURAL_DRIFT_FOLDS:
         return "real"
     if fold in PARAM_DRIFT_FOLDS or fold in DRIFT_VARIANT_FOLDS:
@@ -246,6 +285,22 @@ SYNTH_N_SAMPLES = 120_000
 #: every synthetic stream of the full run was drawn with. One per out dir (``--data-seed``),
 #: so the reports, which key runs by (algo, fold, seed, arm), never mix two draws of a stream.
 DATA_SEED = 42
+#: ``per_run``: on a generated fold every run draws its own realisation, data seed = tuner seed +
+#: ``DATA_SEED_OFFSET`` (spec 2026-11-12, section 3.2); real folds have no data seed. An integer keeps
+#: the meaning it had: one data seed for the whole out dir.
+DATA_SEED_PER_RUN = "per_run"
+DATA_SEED_OFFSET = 900
+#: The realisation a static reference is selected on, outside the ten it is read on (tuner seeds 101-110).
+SELECTION_DATA_SEED = 1000
+
+
+def parse_data_seed(value) -> int | str:
+    if value == DATA_SEED_PER_RUN:
+        return DATA_SEED_PER_RUN
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"--data-seed takes an integer or {DATA_SEED_PER_RUN!r}, got {value!r}") from None
 
 #: No scaler inside a model's adapter: a stream is scaled once, before every model and every reading
 #: (``STREAM_SCALING``), so all models of a run share their coordinates.
@@ -256,7 +311,8 @@ SCALER = "none"
 #: parameter-drift group, which keeps its supplied coordinates: those streams are built to change the best
 #: parameters (the coordinate scale, the radius, the cluster count), and a rolling standardisation would
 #: undo the change they are built to produce. Their scaled twins (``SCALED_TWIN_FOLDS``) are the
-#: sensitivity check. ``rolling_standard`` and ``none`` apply one scaling to every stream (``none`` as every
+#: sensitivity check, and the unscaled twins of the real streams (``UNSCALED_TWIN_FOLDS``) the reverse one.
+#: ``rolling_standard`` and ``none`` apply one scaling to every stream (``none`` as every
 #: run before 2026-11-09). ``SCALING_WINDOW`` None means one window ``h``: a placeholder.
 STREAM_SCALING = "protocol"
 STREAM_SCALING_RULES: tuple[str, ...] = ("protocol", "rolling_standard", "none")
@@ -265,14 +321,17 @@ SCALING_WINDOW: int | None = None
 
 def stream_scaling_of(fold: str, rule: str = STREAM_SCALING) -> str:
     """The scaling ``rule`` gives ``fold`` (``none`` or ``rolling_standard``): under ``protocol``, the
-    parameter-drift group reads its supplied coordinates, its scaled twins and every other stream,
-    a stream outside the protocol's lists included, are standardised."""
+    parameter-drift group and the unscaled twins of the real streams read their supplied coordinates;
+    the scaled twins and every other stream, a stream outside the protocol's lists included, are
+    standardised. A rule other than ``protocol`` applies to every fold, twins included."""
     if rule not in STREAM_SCALING_RULES:
         raise ValueError(f"scaling rule must be one of {STREAM_SCALING_RULES}, got {rule!r}")
     if rule != "protocol":
         return rule
     if fold in SCALED_TWIN_FOLDS:
         return "rolling_standard"
+    if fold in UNSCALED_TWIN_FOLDS:
+        return "none"
     try:
         group = stream_group(fold)
     except ValueError:
@@ -409,8 +468,8 @@ def load_fold(name: str, n_samples: int | None = None, data_seed: int = DATA_SEE
         load_kddcup99, load_shuttle, make_param_drift, make_scenario,
     )
 
-    if name in SCALED_TWIN_FOLDS:
-        # the same points as the fold it copies; the driver scales it (``stream_scaling_of``)
+    if name in TWIN_FOLDS:
+        # the same points as the fold it copies; the driver scales it or not (``stream_scaling_of``)
         return load_fold(twin_base(name), n_samples=n_samples, data_seed=data_seed)
     if name == "covtype":
         return load_covtype(quantitative_only=True)
@@ -448,6 +507,17 @@ def is_synthetic(name: str) -> bool:
     return name in PARAM_DRIFT_SCENARIOS or name in SCENARIOS
 
 
+def data_seed_of(fold: str, tuner_seed: int | None, mode: int | str) -> int | None:
+    """The data seed a run of ``fold`` reads under ``mode`` (``parse_data_seed``)."""
+    if mode != DATA_SEED_PER_RUN:
+        return int(mode)
+    if not is_synthetic(fold):
+        return None
+    if tuner_seed is None:
+        raise ValueError(f"per_run: a run of the generated fold {fold!r} needs the tuner seed of its realisation")
+    return int(tuner_seed) + DATA_SEED_OFFSET
+
+
 def fold_source(name: str) -> dict:
     """What ``load_fold(name)`` reads: the loader and its arguments, for the manifest.
 
@@ -457,6 +527,8 @@ def fold_source(name: str) -> dict:
     """
     if name in SCALED_TWIN_FOLDS:
         return {**fold_source(twin_base(name)), "scaled_twin_of": twin_base(name)}
+    if name in UNSCALED_TWIN_FOLDS:
+        return {**fold_source(twin_base(name)), "unscaled_twin_of": twin_base(name)}
     real = {
         "covtype": ("load_covtype", {"quantitative_only": True}),
         "kdd99": ("load_kddcup99", {"n_samples": None}),

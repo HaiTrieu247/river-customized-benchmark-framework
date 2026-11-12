@@ -129,13 +129,16 @@ def show(title: str, df: pd.DataFrame, cols: list[str] | None = None) -> None:
 PANEL_MD = r"""
 ## 1. Bảng điều khiển
 
-Cell dưới chọn preset theo `OTB_PRESET` (mặc định `pilot`), thư mục kết quả theo `OTB_OUT_DIR` (mặc định `conf_pipeline/out/<preset>`) và số worker theo `OTB_WORKERS` (mặc định của preset), dựng sẵn danh sách cờ cho ba lệnh CLI rồi in toàn bộ thiết lập đã chốt để đối chiếu trước khi chạy. Muốn đổi một giá trị cho riêng lần chạy này thì gán lại ở chỗ đánh dấu ngay dưới các cờ, ví dụ `WORKERS = 4`; khi đổi `N_SAMPLES`, `H`, `E_SIZE`, `E_TEST` hay `FREEZE_AFTER_WINDOW` thì nên đổi cả `OTB_OUT_DIR` để hai lần chạy không trộn vào cùng một file. `FREEZE_AFTER_WINDOW` là cửa sổ mà `frozen_prefix` thôi tune; phần đuôi của mọi arm bắt đầu sau nó hai cửa sổ (`POST_FREEZE_LAG`), cửa sổ đầu tiên mà một quyết định sau khi đóng băng có thể chạm tới; `tiny` đặt nó bằng 1 vì luồng chỉ có 5 cửa sổ (đuôi là cửa sổ 3 và 4). Preset `full` thêm `DenStreamPatchedFast` vào `ALGOS`: đây là DenStream đã sửa BUG-7 và BUG-8 với pha offline nhanh (GAP-3), được chạy như mọi thuật toán khác nhưng không bao giờ được xếp hạng chung, chỉ so với DenStream ở bảng T7. `RUN_SWEEP` và `RUN_ORACLE` bật hoặc tắt hai bước quét và chạy lại oracle, `LOG_MEMBERS` ghi kết quả của từng thành viên ensemble (cần cho `R_proxy`, `R_search` và mốc hồi phục sau drift), còn `RETRY_FAILED = True` chạy lại các job đã lỗi. Preset `smoke` và `full` chạy thêm bốn bản sao `*_std` của nhóm drift tham số: cùng luồng nhưng được chuẩn hoá như luồng thật, chỉ để kiểm độ nhạy (`report --scaling-sensitivity`), không vào bảng chính. `RUNTIME_GATE` mặc định tắt (từ 08/11/2026): một thành viên bị loại vì thời gian chạy đo được làm kết quả phụ thuộc tải của máy, và các nhánh của cùng một tuner không còn chung phần đầu; `OTB_RUNTIME_GATE=1` bật lại giới hạn 30 lần mà `out/full` đã chạy.
+Cell dưới chọn preset theo `OTB_PRESET` (mặc định `pilot`), thư mục kết quả theo `OTB_OUT_DIR` (mặc định `conf_pipeline/out/<preset>`) và số worker theo `OTB_WORKERS` (mặc định của preset), dựng sẵn danh sách cờ cho ba lệnh CLI rồi in toàn bộ thiết lập đã chốt để đối chiếu trước khi chạy. Muốn đổi một giá trị cho riêng lần chạy này thì gán lại ở chỗ đánh dấu ngay dưới các cờ, ví dụ `WORKERS = 4`; khi đổi `N_SAMPLES`, `H`, `E_SIZE`, `E_TEST` hay `FREEZE_AFTER_WINDOW` thì nên đổi cả `OTB_OUT_DIR` để hai lần chạy không trộn vào cùng một file. `FREEZE_AFTER_WINDOW` là cửa sổ mà `frozen_prefix` thôi tune; phần đuôi của mọi arm bắt đầu sau nó hai cửa sổ (`POST_FREEZE_LAG`), cửa sổ đầu tiên mà một quyết định sau khi đóng băng có thể chạm tới; `tiny` đặt nó bằng 1 vì luồng chỉ có 5 cửa sổ (đuôi là cửa sổ 3 và 4). Preset `full` thêm `DenStreamPatchedFast` vào `ALGOS`: đây là DenStream đã sửa BUG-7 và BUG-8 với pha offline nhanh (GAP-3), được chạy như mọi thuật toán khác nhưng không bao giờ được xếp hạng chung, chỉ so với DenStream ở bảng T7. `RUN_SWEEP` và `RUN_ORACLE` bật hoặc tắt hai bước quét và chạy lại oracle, `LOG_MEMBERS` ghi kết quả của từng thành viên ensemble (cần cho `R_proxy`, `R_search` và mốc hồi phục sau drift), còn `RETRY_FAILED = True` chạy lại các job đã lỗi. Preset `smoke` và `full` chạy thêm bốn bản sao `*_std` của nhóm drift tham số (cùng luồng nhưng được chuẩn hoá như luồng thật) và bản sao `*_raw` của mỗi nguồn thật trong `FOLDS` (cùng luồng nhưng đọc toạ độ gốc, không qua scaler), chỉ để kiểm độ nhạy theo hai chiều (`report --scaling-sensitivity`), không vào bảng chính. Bỏ các bản sao khỏi `FOLDS` nếu không cần kiểm. `RUNTIME_GATE` mặc định tắt (từ 08/11/2026): một thành viên bị loại vì thời gian chạy đo được làm kết quả phụ thuộc tải của máy, và các nhánh của cùng một tuner không còn chung phần đầu; `OTB_RUNTIME_GATE=1` bật lại giới hạn 30 lần mà `out/full` đã chạy.
 """
 
 PANEL = r"""
 PRESET = os.environ.get("OTB_PRESET", "pilot")
 OUT_DIR = Path(os.environ.get("OTB_OUT_DIR", REPO / "conf_pipeline" / "out" / PRESET))
 
+#: The scaling-sensitivity twins the smoke and full presets run beside FOLDS: the scaled twins of the
+#: parameter-drift group and the unscaled twin of every real source in FOLDS (placeholders, drop them to skip).
+TWINS = [*C.SCALED_TWIN_FOLDS, *[f for f in C.UNSCALED_TWIN_FOLDS if C.twin_base(f) in C.FOLDS]]
 PRESETS = {
     "tiny": dict(ALGOS=["DenStream"], FOLDS=["static_easy"], SEEDS=[1], ARMS=["default", "confstream"],
                  N_SAMPLES=1500, H=300, E_SIZE=2, E_TEST=1, FREEZE_AFTER_WINDOW=1, SWEEP_N_POINTS=2,
@@ -145,11 +148,11 @@ PRESETS = {
                   SEEDS=[1], ARMS=list(C.ARMS), N_SAMPLES=C.N_SAMPLES_CAP, H=C.H, E_SIZE=C.E_SIZE,
                   E_TEST=C.E_TEST, FREEZE_AFTER_WINDOW=C.FREEZE_AFTER_WINDOW, SWEEP_N_POINTS=8,
                   WORKERS=8, TIMEOUT_S=6 * 3600, ORACLE_SEEDS=[1]),
-    "smoke": dict(ALGOS=[*C.ALGOS, *C.IMPL_VARIANTS], FOLDS=[*C.FOLDS, *C.SCALED_TWIN_FOLDS], SEEDS=[1],
+    "smoke": dict(ALGOS=[*C.ALGOS, *C.IMPL_VARIANTS], FOLDS=[*C.FOLDS, *TWINS], SEEDS=[1],
                   ARMS=["default", "confstream"], N_SAMPLES=25_000, H=C.H, E_SIZE=C.E_SIZE,
                   E_TEST=C.E_TEST, FREEZE_AFTER_WINDOW=C.FREEZE_AFTER_WINDOW, SWEEP_N_POINTS=2,
                   WORKERS=8, TIMEOUT_S=2 * 3600, ORACLE_SEEDS=[1]),
-    "full": dict(ALGOS=[*C.ALGOS, *C.IMPL_VARIANTS], FOLDS=[*C.FOLDS, *C.SCALED_TWIN_FOLDS], SEEDS=list(C.SEEDS),
+    "full": dict(ALGOS=[*C.ALGOS, *C.IMPL_VARIANTS], FOLDS=[*C.FOLDS, *TWINS], SEEDS=list(C.SEEDS),
                  ARMS=list(C.ARMS),
                  N_SAMPLES=C.N_SAMPLES_CAP, H=C.H, E_SIZE=C.E_SIZE, E_TEST=C.E_TEST,
                  FREEZE_AFTER_WINDOW=C.FREEZE_AFTER_WINDOW, SWEEP_N_POINTS=C.SWEEP_N_POINTS,
@@ -179,7 +182,7 @@ COMMON_ARGS = ["--algos", ",".join(ALGOS), "--folds", ",".join(FOLDS), "--n-samp
 # The protocol of out/full: one job seed drives the tuner and the models (docs/SEED_RULES.md).
 COMMON_ARGS += ["--seed-policy", "shared"]
 COMMON_ARGS += ["--retry-failed"] if RETRY_FAILED else []
-COMMON_ARGS += [] if RUNTIME_GATE else ["--no-runtime-gate"]
+COMMON_ARGS += ["--runtime-gate"] if RUNTIME_GATE else []
 DRIVER_ARGS = ["--e-size", E_SIZE, "--e-test", E_TEST, "--freeze-after-window", FREEZE_AFTER_WINDOW]
 RUN_ARGS = [*COMMON_ARGS, *DRIVER_ARGS, "--seeds", ",".join(map(str, SEEDS)), "--arms", ",".join(ARMS)]
 RUN_ARGS += ["--log-members"] if LOG_MEMBERS else []

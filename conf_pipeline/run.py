@@ -76,16 +76,19 @@ def batch_external(y, pred, metrics: tuple[str, ...]) -> dict:
     return out
 
 
-def _make_adapter_factory(algo: str, h: int):
+def _make_adapter_factory(algo: str, h: int, pinned: frozenset[str] = frozenset()):
     """Build one member's adapter; its initialisation buffer never exceeds the
-    window ``h`` (``clamp_init_buffers``), whatever path its parameters took.
+    window ``h`` (``clamp_init_buffers``), whatever path its parameters took, except for a
+    parameter the command pinned (``--pin``, E9): a pin is the experimenter's value and reaches
+    the model as given (until 2026-11-12 it was recorded as given and clamped here).
 
     The driver clamps the parameters it records the same way (the starts, and
     every child through the ensemble's ``post_resolve``), so this is the
     guarantee, not the place the clamp becomes visible.
     """
     def make(params: dict, seed: int):
-        kw = clamp_init_buffers(algo, params, h)
+        kept = {k: params[k] for k in pinned if k in params}
+        kw = {**clamp_init_buffers(algo, params, h), **kept}
         if accepts_seed(algo):
             kw.setdefault("seed", seed)
         return get_algorithm(algo, scaler=C.SCALER, **kw)
@@ -112,6 +115,7 @@ def _incumbent_fields(o: WindowOutcome, prefix: str = "") -> dict:
     return {
         f"{prefix}member_id": o.member_id,
         f"{prefix}score": o.score,
+        f"{prefix}ari_all_win": o.ari_all,
         f"{prefix}defined": o.defined,
         f"{prefix}feasible": o.feasible,
         f"{prefix}feasible_reason": o.feasible_reason,
@@ -528,7 +532,7 @@ def run_ensemble(
                                                                            frozen=True)}
                     cfg = EnsembleConfig(**{**cfg.__dict__, "e_size": e_m, "e_test": c_m})
                 ensemble = ConfStreamEnsemble(
-                    space=space, ctx=ctx, make_adapter=_make_adapter_factory(algo, h),
+                    space=space, ctx=ctx, make_adapter=_make_adapter_factory(algo, h, frozenset(pinned)),
                     start_params=start, config=cfg, rng=rng, seed=model_seed,
                     post_resolve=lambda params: {**clamp_init_buffers(algo, params, h), **pinned},
                     keep_predictions=prediction_log is not None,
@@ -718,6 +722,11 @@ def run_ensemble(
         #: The freeze window the tail is counted from (``_common.tail_start``), whatever the arm.
         "tail_freeze_window": freeze_after_window,
         "lag_ari_win_tail_mean": _mean("lag_ari_win", tail),
+        #: Spec 2026-11-12, 4.3: ARI on every labelled window (single-class ones included), and the second
+        #: external metric over the same region as the primary one.
+        "lag_ari_all_win_tail_mean": _mean("lag_ari_all_win", tail),
+        "lag_nmi_win_tail_mean": _mean("lag_nmi_win", tail),
+        "lag_purity_win_tail_mean": _mean("lag_purity_win", tail),
         "lag_score_tail_mean": _mean("lag_score", tail),
         "lag_ari_A_kmeans_mean": _mean("lag_ari_A_kmeans"),
         "lag_ari_A_dbscan_mean": _mean("lag_ari_A_dbscan"),
@@ -825,6 +834,8 @@ def run_ensemble(
         summary["prediction_log"] = True
     if pins:
         summary["pins"] = dict(pins)
+        # what the start model was built with: the recorded start, the pin applied as given
+        summary["constructor_params"] = {**summary.get("start_params", {}), **dict(pins)}
     if snapshot_eval:
         summary["snapshot_eval"] = True
         summary["snapshot_runtime_s"] = float(sum(r.get("snapshot_runtime_s", 0.0) for r in window_rows))
@@ -928,7 +939,7 @@ def _accepts_seed(algo: str) -> bool:
 
 
 def job_seeds(algo: str, arm: str, policy: str, seeds=(), tuner_seeds=(), model_seed: int | None = None,
-              fixed_model_seeds=()) -> list[dict]:
+              fixed_model_seeds=(), per_run: bool = False) -> list[dict]:
     """The runs of (``algo``, ``arm``), one dict per run: ``seed`` (its index within the arm), ``tuner_seed``,
     ``model_seed`` (docs/superpowers/specs/2026-10-24-seed-split-design.md, section 4).
 
@@ -943,6 +954,11 @@ def job_seeds(algo: str, arm: str, policy: str, seeds=(), tuner_seeds=(), model_
     if policy != "split":
         raise ValueError(f"seed policy must be one of {C.SEED_POLICIES}, got {policy!r}")
     if arm in C.FIXED_ARMS:
+        if per_run:
+            # one run per realisation (--data-seed per_run): the data differ, so even a deterministic
+            # algorithm repeats nothing; ``seed`` names the realisation, as it does for the arms that tune
+            return [{"seed": t, "tuner_seed": None, "model_seed": m}
+                    for t in tuner_seeds for m in (fixed_model_seeds if seeded else [None])]
         if not seeded:
             return [{"seed": None, "tuner_seed": None, "model_seed": None}]
         return [{"seed": m, "tuner_seed": None, "model_seed": m} for m in fixed_model_seeds]
@@ -956,8 +972,12 @@ def seed_fields(job: dict) -> dict:
     if policy == "shared" and "tuner_seed" not in job:
         return {"seed": job["seed"], "seed_policy": "shared", "tuner_seed": job["seed"],
                 "model_seed": job["seed"] if _accepts_seed(job["algo"]) else None, "calibration_seed": None}
-    return {"seed": job["seed"], "seed_policy": policy, "tuner_seed": job.get("tuner_seed"),
-            "model_seed": job.get("model_seed"), "calibration_seed": job.get("calibration_seed")}
+    out = {"seed": job["seed"], "seed_policy": policy, "tuner_seed": job.get("tuner_seed"),
+           "model_seed": job.get("model_seed"), "calibration_seed": job.get("calibration_seed")}
+    if job.get("data_seed_mode") == C.DATA_SEED_PER_RUN and job.get("data_seed") is not None:
+        # every row of a run on its own realisation says so: the readers pair such runs by seed
+        out["realisation"] = job["data_seed"]
+    return out
 
 
 def _model_seed_of(d: dict):
@@ -1168,11 +1188,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--p-reset", type=float, default=C.P_RESET)
     parser.add_argument("--half-life-frac", type=float, default=C.HALF_LIFE_FRAC)
     parser.add_argument("--lam", type=float, default=None, help="override the per-fold lambda")
-    parser.add_argument("--runtime-factor", type=float, default=C.RUNTIME_FACTOR)
+    parser.add_argument("--runtime-factor", type=float, default=None,
+                        help=f"the cap of --runtime-gate (default {C.RUNTIME_FACTOR}); refused without it")
+    parser.add_argument("--runtime-gate", action="store_true",
+                        help="E10 variant: shed a member whose window runtime exceeds --runtime-factor times the "
+                             "fastest eligible member's (off by default since 2026-11-12: it makes a run depend "
+                             "on machine load)")
     parser.add_argument("--no-runtime-gate", action="store_true",
-                        help="never shed a member for its measured runtime (repeatable selection); "
-                             "memory, micro-cluster and timeout limits still apply, and every member's "
-                             "runtime ratio is still logged")
+                        help="accepted for commands written before 2026-11-12; no gate is the default now")
     parser.add_argument("--max-memory-mb", type=float, default=C.MAX_MEMORY_MB)
     parser.add_argument("--max-micro-clusters", type=int, default=C.MAX_MICRO_CLUSTERS)
     parser.add_argument("--out-dir", default=str(C.OUT))
@@ -1192,9 +1215,10 @@ def build_parser() -> argparse.ArgumentParser:
                              "cluster (label, the default), left out (drop), or one cluster per point (singleton)")
     parser.add_argument("--no-cmm", action="store_true",
                         help="leave CMM (cmm, cmm_strict) out of the per-window external readings")
-    parser.add_argument("--data-seed", type=int, default=C.DATA_SEED,
+    parser.add_argument("--data-seed", type=C.parse_data_seed, default=C.DATA_SEED,
                         help="seed of the synthetic streams' generators, one per out dir (real streams "
-                             "have none)")
+                             "have none), or 'per_run': every run of a generated stream draws its own "
+                             "realisation, data seed = tuner seed + 900")
     parser.add_argument("--shadow-size", type=int, default=0,
                         help="E7: keep evaluating up to this many members the tuner removed (rejected challengers, "
                              "replaced victims, members a freeze discards), never selecting by them; their rows go "
@@ -1259,6 +1283,17 @@ def parse_pins(specs: list[str], algos: list[str]) -> dict[str, dict]:
     return out
 
 
+def _runtime_factor(args) -> float | None:
+    """The runtime cap a command asks for: none unless ``--runtime-gate`` (spec 2026-11-12, section 4.1)."""
+    if getattr(args, "runtime_gate", False) and getattr(args, "no_runtime_gate", False):
+        raise SystemExit("give --runtime-gate or --no-runtime-gate, not both")
+    gate, factor = getattr(args, "runtime_gate", False), getattr(args, "runtime_factor", None)
+    if factor is not None and not gate:
+        raise SystemExit("--runtime-factor has no effect without --runtime-gate (no gate is the default since "
+                         "2026-11-12); add --runtime-gate to run with the cap")
+    return float(C.RUNTIME_FACTOR if factor is None else factor) if gate else None
+
+
 def plan_jobs(args: argparse.Namespace) -> tuple[list[dict], list[tuple[dict, dict]], Path, dict]:
     """The jobs a ``run`` command with ``args`` runs, and the ones it writes down as skipped (each with its
     row): ``(jobs, skipped, oracle_file, oracle)``. Nothing is read from the out dir but the oracle file,
@@ -1300,6 +1335,20 @@ def plan_jobs(args: argparse.Namespace) -> tuple[list[dict], list[tuple[dict, di
             raise SystemExit(f"{', '.join(given)} belong to the split policy; the shared policy takes --seeds")
         model_seed = None
         seed_kw = dict(seeds=[int(s) for s in _csv(args.seeds)] if args.seeds else list(C.SEEDS))
+    data_mode = C.parse_data_seed(args.data_seed)
+    per_run_mode = data_mode == C.DATA_SEED_PER_RUN
+    if per_run_mode:
+        if policy != "split":
+            raise SystemExit("--data-seed per_run needs the split seed policy: a realisation is named by its tuner seed")
+        tuner = list(seed_kw["tuner_seeds"])
+        if tuner != list(range(101, 101 + len(tuner))):
+            raise SystemExit(f"--data-seed per_run: tuner seeds must be consecutive from 101, got {tuner}")
+        if len(seed_kw["fixed_model_seeds"]) != 1:
+            raise SystemExit("--data-seed per_run takes one fixed model seed: a run is keyed by its realisation")
+        if "oracle_static" in arms:
+            raise SystemExit("--data-seed per_run: the static reference of a generated stream is selected on a "
+                             "selection realisation (data seed 1000) and rerun on the others; that step is not "
+                             "in this driver yet (plan 2 of docs/superpowers/specs/2026-11-12-full-run-v2-design.md)")
     signals = list(check_signals(_csv(args.signals)))
     if signals and not args.log_members:
         raise SystemExit("--signals needs --log-members: the readings are written only to the member logs")
@@ -1316,7 +1365,8 @@ def plan_jobs(args: argparse.Namespace) -> tuple[list[dict], list[tuple[dict, di
     jobs, skipped = [], []
     picked = []
     planned = [(algo, fold, arm, seeds_of) for algo, fold, arm in product(algos, _csv(args.folds), arms)
-               for seeds_of in job_seeds(algo, arm, policy, **seed_kw)]
+               for seeds_of in job_seeds(algo, arm, policy, **seed_kw,
+                                         **({"per_run": True} if per_run_mode and C.is_synthetic(fold) else {}))]
     for algo, fold, arm, seeds_of in planned:
         job = {
             "algo": algo, "fold": fold, **seeds_of, "arm": arm, "n_samples": n_samples,
@@ -1324,12 +1374,13 @@ def plan_jobs(args: argparse.Namespace) -> tuple[list[dict], list[tuple[dict, di
             "calibration_seed": C.CALIBRATION_SEED if policy == "split" else None,
             "h": args.h, "e_size": args.e_size, "e_test": args.e_test, "p_reset": args.p_reset,
             "half_life_frac": args.half_life_frac, "lam": args.lam,
-            "runtime_factor": None if args.no_runtime_gate else args.runtime_factor,
+            "runtime_factor": _runtime_factor(args),
             "max_memory_mb": args.max_memory_mb, "max_micro_clusters": args.max_micro_clusters,
             "freeze_after_window": args.freeze_after_window, "member_log": None,
             "config_id": None, "unit_override": None, "params_override": None,
             "log_signals": signals, "tie_break": args.tie_break, "cmm": not args.no_cmm,
-            "data_seed": args.data_seed, "signal_noise": args.signal_noise,
+            "data_seed": C.data_seed_of(fold, seeds_of["seed"] if per_run_mode else None, data_mode),
+            "data_seed_mode": data_mode, "signal_noise": args.signal_noise,
         }
         if shadow_size:
             job["shadow_size"] = shadow_size
@@ -1414,7 +1465,7 @@ def operational_limits(args: argparse.Namespace) -> dict:
     refuses it), beside the per-member caps that are."""
     return {"timeout_s": int(args.timeout), "memory_limit_bytes": int(C.MEMORY_LIMIT_BYTES),
             "max_memory_mb": float(args.max_memory_mb), "max_micro_clusters": int(args.max_micro_clusters),
-            "runtime_factor": None if args.no_runtime_gate else float(args.runtime_factor)}
+            "runtime_factor": _runtime_factor(args)}
 
 
 def main(argv=None) -> None:

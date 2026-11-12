@@ -90,7 +90,7 @@ def test_the_commands_pass_the_protocol_and_never_a_bypass_flag(cfg, tmp_path):
         argv = K.run_argv(cfg, g, tmp_path, 8)
         assert not set(argv) & {"--force", "--allow-code-change", "--adopt-legacy", "--retry-failed"}
         a = R.build_parser().parse_args(argv)
-        assert a.no_runtime_gate and a.log_members and a.signals == "stability" and a.tie_break == "micro_clusters"
+        assert not a.runtime_gate and a.log_members and a.signals == "stability" and a.tie_break == "micro_clusters"
         assert (a.h, a.e_size, a.e_test, a.freeze_after_window, a.n_samples, a.timeout) == (1000, 20, 10, 20, 100000, 43200)
         assert a.seed_policy == "split" and a.model_seed == 201 and a.fixed_model_seeds == "201" and a.data_seed == 42
         assert a.workers == 8

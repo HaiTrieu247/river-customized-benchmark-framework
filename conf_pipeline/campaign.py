@@ -262,8 +262,8 @@ def run_argv(cfg: dict, group: dict, out_dir: Path, workers: int, dry_run: bool 
         argv += ["--lam", repr(float(p["lam"]))]
     if p.get("scaling_window") is not None:
         argv += ["--scaling-window", str(int(p["scaling_window"]))]
-    if not p["runtime_gate"]:
-        argv.append("--no-runtime-gate")
+    if p["runtime_gate"]:
+        argv.append("--runtime-gate")
     if p["log_members"]:
         argv.append("--log-members")
     if p["signals"]:

@@ -17,7 +17,7 @@ def test_the_campaign_runs_every_branch_under_the_snapshot_rule_and_gate_free():
     cfg = CP.load_config(CONFIG)
     assert {"frozen_prefix", "frozen_ensemble", "portfolio_renewal", "random_after_prefix", "confstream"} <= set(cfg["arms"])
     argv = CP.run_argv(cfg, cfg["groups"][0], CP.C.REPO_ROOT / "x", 1, dry_run=True)
-    assert argv[argv.index("--score-partition") + 1] == "snapshot" and "--no-runtime-gate" in argv
+    assert argv[argv.index("--score-partition") + 1] == "snapshot" and "--runtime-gate" not in argv
 
 
 def test_within_window_labelling_issues_do_not_limit_a_snapshot_campaign_but_still_limit_a_sequential_one():
@@ -60,4 +60,4 @@ def test_the_notebook_runs_gate_free_unless_asked():
     nb = json.loads((CP.C.REPO_ROOT / "otb_benchmark.ipynb").read_text(encoding="utf-8"))
     code = "".join("".join(c["source"]) for c in nb["cells"] if c["cell_type"] == "code")
     assert 'RUNTIME_GATE = os.environ.get("OTB_RUNTIME_GATE", "0") == "1"' in code
-    assert 'COMMON_ARGS += [] if RUNTIME_GATE else ["--no-runtime-gate"]' in code
+    assert 'COMMON_ARGS += ["--runtime-gate"] if RUNTIME_GATE else []' in code

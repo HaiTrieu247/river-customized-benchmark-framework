@@ -181,3 +181,86 @@ def test_the_twins_stay_out_of_every_main_table_and_are_read_apart(tmp_path):
     assert c["param_drift_scaled_mean"] == pytest.approx(0.2) and c["drift_minus_real_scaled"] == pytest.approx(0.1)
     paths = report.write_scaling_sensitivity(tmp_path)
     assert (tmp_path / "report" / "scaling_sensitivity" / "scaling_sensitivity.md") in paths
+
+
+def test_the_protocol_reads_the_unscaled_twins_raw_one_per_real_source_block():
+    from conf_pipeline import _common as C
+
+    assert C.UNSCALED_TWIN_FOLDS == ("covtype_raw", "kdd99_raw", "insects_abrupt_balanced_raw", "electricity_raw",
+                                     "shuttle_raw", "rialto_raw", "sensor_raw")
+    blocks = [C.source_block(f) for f in C.UNSCALED_TWIN_FOLDS]
+    assert len(set(blocks)) == len(blocks)
+    assert set(blocks) == {C.source_block(f) for f in C.REAL_FOLDS + C.NATURAL_DRIFT_FOLDS}
+    for f in C.UNSCALED_TWIN_FOLDS:
+        base = C.twin_base(f)
+        assert C.stream_scaling_of(f) == "none" and C.stream_scaling_of(base) == "rolling_standard"
+        assert C.stream_scaling_of(f, "rolling_standard") == "rolling_standard"
+        assert C.stream_group(f) == C.UNSCALED_SENSITIVITY_GROUP and C.source_block(f) == C.source_block(base)
+        assert C.fold_source(f) == {**C.fold_source(base), "unscaled_twin_of": base}
+        assert f in C.TWIN_FOLDS and not C.is_synthetic(f)
+    assert set(C.TWIN_FOLDS) == set(C.SCALED_TWIN_FOLDS) | set(C.UNSCALED_TWIN_FOLDS)
+
+
+def test_an_unscaled_twin_is_its_stream_point_for_point():
+    from conf_pipeline import _common as C
+
+    a = [x for x, _ in C.load_fold("electricity", n_samples=50)][:50]
+    b = [x for x, _ in C.load_fold("electricity_raw", n_samples=50)][:50]
+    assert a == b
+
+
+def _twin_runs(tmp_path, rows):
+    import json
+
+    (tmp_path / "runs.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+
+
+def _run_row(algo, fold, arm, v, scaling):
+    return {"kind": "run", "algo": algo, "fold": fold, "seed": 1, "arm": arm, "status": "ok",
+            "ari_basis": "snapshot_pre", "lag_ari_win_tail_mean": v, "stream_scaling": scaling}
+
+
+def test_the_unscaled_twins_stay_out_of_every_main_table(tmp_path):
+    from conf_pipeline import analysis_support as AS
+    from conf_pipeline import report
+
+    _twin_runs(tmp_path, [_run_row("DBSTREAM", "covtype", "default", 0.1, "rolling_standard"),
+                          _run_row("DBSTREAM", "covtype_raw", "default", 0.3, "none")])
+    assert set(report.current_runs(tmp_path)["fold"]) == {"covtype"}
+    assert set(report.current_runs(tmp_path, twins=True)["fold"]) == {"covtype", "covtype_raw"}
+    assert set(AS.run_table(tmp_path)["fold"]) == {"covtype"}
+
+
+def test_the_unscaled_check_sets_the_main_readings_beside_the_same_readings_without_the_scaler(tmp_path):
+    from conf_pipeline import report
+
+    # covtype, scaled: the arms agree (same order, same winner A); unscaled: the online arm reverses the order
+    vals = {("covtype", "default"): {"A": 0.5, "B": 0.4, "C": 0.3},
+            ("covtype", "confstream"): {"A": 0.6, "B": 0.5, "C": 0.4},
+            ("covtype_raw", "default"): {"A": 0.5, "B": 0.4, "C": 0.3},
+            ("covtype_raw", "confstream"): {"A": 0.3, "B": 0.4, "C": 0.5}}
+    rows = [_run_row(a, f, arm, v, "none" if f.endswith("_raw") else "rolling_standard")
+            for (f, arm), d in vals.items() for a, v in d.items()]
+    rows.append(_run_row("A", "kdd99", "default", 0.9, "rolling_standard"))   # no twin read: no cell
+    _twin_runs(tmp_path, rows)
+    t = report.scaling_sensitivity(tmp_path)
+    arms = t["real_arms"].set_index("arm")
+    assert arms.loc["confstream", "n_cells"] == 3
+    assert arms.loc["confstream", "scaled"] == pytest.approx(0.5) and arms.loc["confstream", "unscaled"] == pytest.approx(0.4)
+    c = t["real_contrasts"].set_index("contrast").loc["confstream-default"]
+    assert c["scaled_mean"] == pytest.approx(0.1) and c["unscaled_mean"] == pytest.approx(0.0) and c["n_cells"] == 3
+    r = t["real_rankings"].set_index("arms").loc["default vs confstream"]
+    assert r["scaled_tau"] == pytest.approx(1.0) and r["unscaled_tau"] == pytest.approx(-1.0)
+    assert r["scaled_same_winner_share"] == 1.0 and r["unscaled_same_winner_share"] == 0.0 and r["n_streams"] == 1
+    paths = report.write_scaling_sensitivity(tmp_path)
+    md = (tmp_path / "report" / "scaling_sensitivity" / "scaling_sensitivity.md").read_text()
+    assert "with and without the scaler" in md and any(p.name == "real_rankings.csv" for p in paths)
+
+
+def test_an_out_dir_with_one_scaling_has_no_reading_of_the_other(tmp_path):
+    from conf_pipeline import report
+
+    _twin_runs(tmp_path, [_run_row("A", "covtype", arm, v, "none") for arm, v in (("default", 0.1), ("confstream", 0.2))]
+               + [_run_row("A", "covtype_raw", arm, v, "none") for arm, v in (("default", 0.1), ("confstream", 0.2))])
+    t = report.scaling_sensitivity(tmp_path)
+    assert t["real_arms"].empty and t["real_contrasts"].set_index("contrast").loc["confstream-default", "n_cells"] == 0

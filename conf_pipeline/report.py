@@ -131,9 +131,9 @@ def _headroom_cols(arms=HEADROOM_ARMS) -> list[str]:
 def current_runs(out_dir: Path, diagnostic: bool = False, twins: bool = False) -> pd.DataFrame:
     """``runs.jsonl`` without the rows a later result made obsolete.
 
-    The scaled twins of the parameter-drift folds (``_common.SCALED_TWIN_FOLDS``) are left out unless
-    ``twins``: they are a sensitivity check, read by ``scaling_sensitivity``, never a stream of a main
-    table, ranking or pool.
+    The scaling-sensitivity twins (``_common.TWIN_FOLDS``: the scaled twins of the parameter-drift folds
+    and the unscaled twins of the real ones) are left out unless ``twins``: they are a sensitivity check,
+    read by ``scaling_sensitivity``, never a stream of a main table, ranking or pool.
 
     Rows of the diagnostic arms (``_common.DIAGNOSTIC_ARMS``, a tuner selecting by labels) are
     left out unless ``diagnostic``: every default table, ranking and normalisation reads the
@@ -148,7 +148,7 @@ def current_runs(out_dir: Path, diagnostic: bool = False, twins: bool = False) -
     """
     rows = [r for r in C.read_jsonl(Path(out_dir) / "runs.jsonl")
             if (diagnostic or r.get("arm") not in C.DIAGNOSTIC_ARMS)
-            and (twins or r.get("fold") not in C.SCALED_TWIN_FOLDS)]
+            and (twins or r.get("fold") not in C.TWIN_FOLDS)]
     oracle = _read_oracle(out_dir)
     rows = [r for r in rows if _is_current(r, oracle)]
     ok = {_job(r) for r in rows if r.get("status") == "ok"}
@@ -243,6 +243,9 @@ def replicate_view(values: pd.DataFrame, value_cols=("value",), split: bool = Tr
     if not split or out.empty:
         return out
     fixed = out["arm"].isin(list(C.FIXED_ARMS))
+    if "realisation" in out.columns:
+        # --data-seed per_run: a fixed run of a realisation pairs with the online run of that realisation
+        fixed &= out["realisation"].isna()
     online = out[~fixed]
     pair_seeds = {k: sorted({int(s) for s in g["seed"].dropna()}) for k, g in online.groupby(list(keys))}
     dir_seeds = sorted({int(s) for s in online["seed"].dropna()})
@@ -258,11 +261,11 @@ def replicate_view(values: pd.DataFrame, value_cols=("value",), split: bool = Tr
 
 
 def load_windows(out_dir: Path, diagnostic: bool = False, twins: bool = False) -> pd.DataFrame:
-    """``windows.jsonl``; the diagnostic arms' rows only with ``diagnostic``, the scaled twins only with
-    ``twins`` (see ``current_runs``)."""
+    """``windows.jsonl``; the diagnostic arms' rows only with ``diagnostic``, the scaling-sensitivity
+    twins only with ``twins`` (see ``current_runs``)."""
     rows = [r for r in C.read_jsonl(Path(out_dir) / "windows.jsonl")
             if (diagnostic or r.get("arm") not in C.DIAGNOSTIC_ARMS)
-            and (twins or r.get("fold") not in C.SCALED_TWIN_FOLDS)]
+            and (twins or r.get("fold") not in C.TWIN_FOLDS)]
     if not rows:
         return pd.DataFrame(columns=["algo", "fold", "seed", "arm", "window"])
     return pd.DataFrame(rows)
@@ -1742,9 +1745,20 @@ SENSITIVITY_CONTRASTS: tuple[tuple[str, str], ...] = (
 )
 
 
+#: The pairs of arms whose rankings the unscaled check sets side by side, under both scalings of the
+#: real streams (the agreement the main tables report as Kendall's tau).
+RANKING_PAIRS: tuple[tuple[str, str], ...] = (
+    ("default", "confstream"), ("default", "frozen_prefix"), ("default", "oracle_static"),
+    ("confstream", "oracle_static"),
+)
+_SENSITIVITY_KEYS = ("cells", "arms", "contrasts", "real_cells", "real_arms", "real_contrasts", "real_rankings")
+
+
 def scaling_sensitivity(out_dir: Path, metric: str = TAIL) -> dict[str, pd.DataFrame]:
-    """The parameter-drift streams read in their coordinates (the protocol) beside their scaled twins
-    (``_common.SCALED_TWIN_FOLDS``, standardised as the real streams are), on ``metric``:
+    """Both scaling checks of the protocol, on ``metric``.
+
+    The parameter-drift streams read in their coordinates (the protocol) beside their scaled twins
+    (``_common.SCALED_TWIN_FOLDS``, standardised as the real streams are):
 
     - ``cells``: per (algorithm, stream, arm), the mean over seeds under each scaling and the difference;
     - ``arms``: per arm, the mean over the (algorithm, stream) cells read under both scalings;
@@ -1752,10 +1766,20 @@ def scaling_sensitivity(out_dir: Path, metric: str = TAIL) -> dict[str, pd.DataF
       streams, of the parameter-drift streams in their coordinates and of their scaled twins, on the
       (algorithm, stream) cells both arms read: how much of the gap between the drift streams and the real
       ones is left once both are preprocessed alike.
+
+    The real streams that have an unscaled twin (``_common.UNSCALED_TWIN_FOLDS``), read standardised (the
+    protocol) and in their supplied coordinates; a run's scaling is the one it records (``stream_scaling``):
+
+    - ``real_cells``, ``real_arms``: as ``cells`` and ``arms``, ``unscaled_minus_scaled``;
+    - ``real_contrasts``: per ``SENSITIVITY_CONTRASTS`` pair, the mean difference under each scaling over the
+      (algorithm, stream) cells both arms read under both;
+    - ``real_rankings``: per ``RANKING_PAIRS`` pair and scaling, the mean over streams of Kendall's tau-b
+      between the two arms' rankings of the algorithms both read (``analyze.kendall_matrix``,
+      ``complete_only``), and the share of streams on which both arms rank the same algorithm first.
     Implementation variants are left out, as in every main table."""
     runs = current_runs(out_dir, twins=True)
     if runs.empty or metric not in runs:
-        return {"cells": pd.DataFrame(), "arms": pd.DataFrame(), "contrasts": pd.DataFrame()}
+        return {k: pd.DataFrame() for k in _SENSITIVITY_KEYS}
     ok = runs[(runs["status"] == "ok") & ~runs["algo"].isin(list(C.IMPL_VARIANTS))].copy()
     ok[metric] = pd.to_numeric(ok[metric], errors="coerce")
     ok["base"] = [C.twin_base(f) for f in ok["fold"]]
@@ -1787,7 +1811,68 @@ def scaling_sensitivity(out_dir: Path, metric: str = TAIL) -> dict[str, pd.DataF
         row["drift_minus_real_raw"] = row["param_drift_raw_mean"] - row["real_mean"]
         row["drift_minus_real_scaled"] = row["param_drift_scaled_mean"] - row["real_mean"]
         rows.append(row)
-    return {"cells": cell, "arms": arms, "contrasts": pd.DataFrame(rows)}
+    return {"cells": cell, "arms": arms, "contrasts": pd.DataFrame(rows), **_unscaled_check(ok, metric)}
+
+
+def _unscaled_check(ok: pd.DataFrame, metric: str) -> dict[str, pd.DataFrame]:
+    """The real-stream part of ``scaling_sensitivity``: each real stream with an unscaled twin, read under
+    the scaling its runs record, standardised or not."""
+    from conf_pipeline import analyze
+
+    empty = {k: pd.DataFrame() for k in ("real_cells", "real_arms", "real_contrasts", "real_rankings")}
+    bases = {C.twin_base(f) for f in C.UNSCALED_TWIN_FOLDS}
+    sub = ok[[C.twin_base(f) in bases for f in ok["fold"]]].copy()
+    if sub.empty:
+        return empty
+    sub["base"] = [C.twin_base(f) for f in sub["fold"]]
+    scaling = sub["stream_scaling"] if "stream_scaling" in sub else pd.Series([None] * len(sub), index=sub.index)
+    sub["version"] = ["unscaled" if (v is None or (isinstance(v, float) and np.isnan(v)) or v == "none")
+                      else "scaled" for v in scaling]
+    cell = sub.groupby(["algo", "base", "arm", "version"])[metric].mean().unstack("version")
+    for v in ("scaled", "unscaled"):
+        if v not in cell:
+            cell[v] = np.nan
+    cell = cell[["scaled", "unscaled"]].reset_index()
+    cell["unscaled_minus_scaled"] = cell["unscaled"] - cell["scaled"]
+    both = cell.dropna(subset=["scaled", "unscaled"])
+    arms = both.groupby("arm").agg(n_cells=("scaled", "size"), scaled=("scaled", "mean"),
+                                   unscaled=("unscaled", "mean"),
+                                   unscaled_minus_scaled=("unscaled_minus_scaled", "mean")).reset_index()
+    wide = {v: both.pivot_table(index=["algo", "base"], columns="arm", values=v) for v in ("scaled", "unscaled")}
+    rows = []
+    for a, b in SENSITIVITY_CONTRASTS:
+        row = {"contrast": f"{a}-{b}"}
+        if all(a in w and b in w for w in wide.values()):
+            keep = (wide["scaled"][[a, b]].notna().all(axis=1) & wide["unscaled"][[a, b]].notna().all(axis=1))
+            for v, w in wide.items():
+                d = (w[a] - w[b])[keep]
+                row[f"{v}_mean"] = float(d.mean()) if len(d) else np.nan
+            row["n_cells"] = int(keep.sum())
+        else:
+            row.update({"scaled_mean": np.nan, "unscaled_mean": np.nan, "n_cells": 0})
+        row["unscaled_minus_scaled"] = row["unscaled_mean"] - row["scaled_mean"]
+        rows.append(row)
+    rank_rows = []
+    streams = sorted(set(both["base"]))
+    for a, b in RANKING_PAIRS:
+        row = {"arms": f"{a} vs {b}", "n_streams": len(streams)}
+        for v in ("scaled", "unscaled"):
+            summ = both[["algo", "base", "arm", v]].rename(columns={"base": "fold", v: metric})
+            if {a, b} <= set(summ["arm"]):
+                row[f"{v}_tau"] = float(analyze.kendall_matrix(summ, [a, b], metric, complete_only=True).loc[a, b])
+                same = []
+                for f in streams:
+                    x = summ[(summ["fold"] == f) & (summ["arm"] == a)].set_index("algo")[metric]
+                    y = summ[(summ["fold"] == f) & (summ["arm"] == b)].set_index("algo")[metric]
+                    common = x.index.intersection(y.index)
+                    if len(common) >= 2:
+                        same.append(x[common].idxmax() == y[common].idxmax())
+                row[f"{v}_same_winner_share"] = float(np.mean(same)) if same else np.nan
+            else:
+                row[f"{v}_tau"] = row[f"{v}_same_winner_share"] = np.nan
+        rank_rows.append(row)
+    return {"real_cells": cell, "real_arms": arms, "real_contrasts": pd.DataFrame(rows),
+            "real_rankings": pd.DataFrame(rank_rows)}
 
 
 def write_scaling_sensitivity(out_dir: Path) -> list[Path]:
@@ -1801,7 +1886,7 @@ def write_scaling_sensitivity(out_dir: Path) -> list[Path]:
         path = rep / f"{name}.csv"
         df.to_csv(path, index=False)
         paths.append(path)
-    lines = ["# Scaling sensitivity of the parameter-drift streams", "",
+    lines = ["# Scaling sensitivity", "", "## The parameter-drift streams and their scaled twins", "",
              "The protocol reads the parameter-drift streams in their supplied coordinates: they are built to change "
              "the best parameters (the coordinate scale, the cluster radius, the cluster count), and a rolling "
              "standardisation would undo the change. Their scaled twins (`" + "`, `".join(C.SCALED_TWIN_FOLDS) + "`) "
@@ -1814,7 +1899,23 @@ def write_scaling_sensitivity(out_dir: Path) -> list[Path]:
              "drift streams in their coordinates with the real streams, as the main tables do; "
              "`drift_minus_real_scaled` compares them once both are standardised alike, the part of the gap a "
              "difference of preprocessing cannot explain.", "", _md_table(t["contrasts"], list(t["contrasts"].columns), 4), "",
-             "## Per algorithm, stream and arm", "", _md_table(t["cells"], list(t["cells"].columns), 4), ""]
+             "## Per algorithm, stream and arm", "", _md_table(t["cells"], list(t["cells"].columns), 4), "",
+             "# The real streams with and without the scaler", "",
+             "The protocol standardises the real streams. Their unscaled twins (`" + "`, `".join(C.UNSCALED_TWIN_FOLDS)
+             + "`, one per source block) read the same streams in their supplied coordinates, so that the main "
+             "readings can be set beside the same readings without the scaler: if the agreement of two arms' "
+             "rankings, an arm contrast or the winner moves with the scaling, the main tables' reading depends on "
+             "the preprocessing. A run's scaling is the one it records (`stream_scaling`); an out dir run with one "
+             "scaling for every stream has no reading of the other.", "",
+             "## Per arm, over the cells read under both scalings", "",
+             _md_table(t["real_arms"], list(t["real_arms"].columns), 4), "",
+             "## Arm contrasts under each scaling", "",
+             _md_table(t["real_contrasts"], list(t["real_contrasts"].columns), 4), "",
+             "## Agreement of two arms' rankings under each scaling", "",
+             "Mean over the streams of Kendall's tau-b between the two arms' rankings of the algorithms both read, "
+             "and the share of streams on which both rank the same algorithm first.", "",
+             _md_table(t["real_rankings"], list(t["real_rankings"].columns), 4), "",
+             "## Per algorithm, real stream and arm", "", _md_table(t["real_cells"], list(t["real_cells"].columns), 4), ""]
     md = rep / "scaling_sensitivity.md"
     md.write_text("\n".join(lines), encoding="utf-8")
     return paths + [md]
@@ -1827,7 +1928,8 @@ def main(argv=None) -> None:
                         help="write the mechanism campaign's paired contrasts (E1, E2, E5) into <out-dir>/report/contrasts/ "
                              "instead of the report")
     parser.add_argument("--scaling-sensitivity", action="store_true",
-                        help="write the parameter-drift streams beside their scaled twins into "
+                        help="write both scaling checks (the parameter-drift streams beside their scaled twins, "
+                             "the real streams beside their unscaled twins) into "
                              "<out-dir>/report/scaling_sensitivity/ instead of the report")
     parser.add_argument("--threshold", type=float, default=C.MIN_CEILING_GAIN,
                         help="with --contrasts: the practical-effect threshold (default the pre-declared 0.05)")

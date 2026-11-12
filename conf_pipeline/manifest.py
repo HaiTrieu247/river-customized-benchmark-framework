@@ -217,7 +217,9 @@ def build(jobs: list[dict], provenance: dict | None = None, sweep: dict | None =
     this process's code; ``sweep`` is the Sobol design (``{"sobol_seed": ...}``)."""
     if not jobs:
         raise ValueError("no jobs to describe")
-    protocol = {k: _shared(jobs, k) for k in PROTOCOL_KEYS}
+    per_run = any(j.get("data_seed_mode") == C.DATA_SEED_PER_RUN for j in jobs)
+    protocol = {k: (_shared(jobs, "data_seed_mode") if k == "data_seed" and per_run else _shared(jobs, k))
+                for k in PROTOCOL_KEYS}
     for k in OPTIONAL_PROTOCOL_KEYS:
         value = _shared(jobs, k)
         if value not in (None, "none"):
@@ -238,9 +240,9 @@ def build(jobs: list[dict], provenance: dict | None = None, sweep: dict | None =
                 # ``run --pin``: a constructor value set on every member, part of what the algorithm is here
                 spec["pins"] = _plain(j["pins"])
             m["algorithms"][j["algo"]] = spec
-        key = stream_key(j["fold"], protocol["data_seed"])
+        key = stream_key(j["fold"], job_data_seed(j, protocol))
         if key not in m["streams"]:
-            m["streams"][key] = stream_spec(j["fold"], protocol["n_samples"], protocol["data_seed"])
+            m["streams"][key] = stream_spec(j["fold"], protocol["n_samples"], job_data_seed(j, protocol))
             if j.get("stream_scaling") not in (None, "none"):
                 # the scaling this stream is read under (``_common.stream_scaling_of``), part of what it is
                 m["streams"][key]["stream_scaling"] = j["stream_scaling"]
@@ -251,9 +253,14 @@ def build(jobs: list[dict], provenance: dict | None = None, sweep: dict | None =
     return m
 
 
+def job_data_seed(job: dict, protocol: dict):
+    """The data seed of ``job``'s stream: its own under per_run (one realisation per run), the dir's otherwise."""
+    return job.get("data_seed") if protocol["data_seed"] == C.DATA_SEED_PER_RUN else protocol["data_seed"]
+
+
 def job_fingerprint(m: dict, job: dict) -> str:
     """The fingerprint of the protocol ``job`` ran under: the dir's, plus its arm, algorithm and stream."""
-    key = stream_key(job["fold"], m["protocol"]["data_seed"])
+    key = stream_key(job["fold"], job_data_seed(job, m["protocol"]))
     stream = {k: v for k, v in m["streams"][key].items() if k != "content_sha256"}
     return fingerprint({
         "protocol": m["protocol"], "constants": m["constants"], "arm": m["arms"][job["arm"]],
@@ -402,12 +409,13 @@ def describe(event: str, m: dict) -> str:
     return f"manifest: {event}" + (f" (extends {', '.join(added)})" if added else "")
 
 
-def record_stream(m: dict, fold: str, sha: str | None) -> bool:
+def record_stream(m: dict, fold: str, sha: str | None, data_seed=None) -> bool:
     """Record a run's stream content hash; True when the manifest changed. Raises
     ``SystemExit`` when the stream already has another hash on file."""
     if sha is None:
         return False
-    entry = m["streams"][stream_key(fold, m["protocol"]["data_seed"])]
+    per_run = m["protocol"]["data_seed"] == C.DATA_SEED_PER_RUN
+    entry = m["streams"][stream_key(fold, data_seed if per_run else m["protocol"]["data_seed"])]
     if entry.get("content_sha256") is None:
         entry["content_sha256"] = sha
         return True
@@ -441,7 +449,8 @@ class Session:
                 f"arm {job['arm']} ran code {ran}, the command started with {started}. Its row is not written; "
                 "finish the edit, then resume (with --allow-code-change) or write into a new --out-dir."
             )
-        if summary.get("status") == "ok" and record_stream(self.m, job["fold"], summary.get("stream_sha256")):
+        if summary.get("status") == "ok" and record_stream(self.m, job["fold"], summary.get("stream_sha256"),
+                                                              job.get("data_seed")):
             write(self.out_dir, self.m)
         self.stamp(job, summary)
 

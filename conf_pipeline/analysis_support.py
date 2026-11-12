@@ -115,7 +115,7 @@ def run_table(out_dir: Path, arms=None, diagnostic: bool = False) -> pd.DataFram
             continue
         if r.get("algo") in C.IMPL_VARIANTS:
             continue
-        if r.get("fold") in C.SCALED_TWIN_FOLDS:
+        if r.get("fold") in C.TWIN_FOLDS:
             continue  # the scaling-sensitivity twins are read apart (report --scaling-sensitivity)
         rows.append({**r, **dict(zip(IDENTITY, key))})
     if not rows:
@@ -210,7 +210,12 @@ def arm_windows(tw: pd.DataFrame, arm: str, metric: str) -> pd.DataFrame:
     if sub.empty:
         return pd.DataFrame(columns=cols)
     sub = sub.assign(support=_column(sub, SUPPORT_COLS.get(metric)), window_id=_window_ids(sub))
-    if arm in C.FIXED_ARMS:
+    # --data-seed per_run: a fixed arm runs once per realisation, and each run is a replicate of its own,
+    # paired with the online run of the same realisation (spec 2026-11-12, section 3.2)
+    realised = sub["realisation"].notna() if "realisation" in sub.columns else pd.Series(False, index=sub.index)
+    if realised.any() and not realised.all():
+        raise ValueError(f"{arm}: runs with and without a realisation in one table")
+    if arm in C.FIXED_ARMS and not realised.any():
         g = sub.groupby(["algo", "fold", "window"], sort=True)
         out = pd.DataFrame({"value": g[metric].mean(), "n_runs": g.size(), "support": g["support"].agg(_agree),
                             "window_id": g["window_id"].agg(_agree)}).reset_index()

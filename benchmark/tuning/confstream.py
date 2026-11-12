@@ -269,6 +269,9 @@ class WindowOutcome:
     n_fallback: int = 0
     window_metrics: dict = field(default_factory=dict)
     n_true_classes: int | None = None
+    #: ARI of the partition ``window_metrics`` read on every labelled point of the window, whatever the
+    #: number of true classes (``ari_all``): the reading that keeps single-class windows.
+    ari_all: float | None = None
     majority_class_share: float | None = None
     error: str | None = None
     feasible: bool = True
@@ -626,6 +629,19 @@ def score_status(o: WindowOutcome) -> str:
     return "valid"
 
 
+def ari_all(ys, labels) -> float | None:
+    """ARI of one labelling of a window on its labelled points, whatever the number of true classes: the
+    sensitivity reading beside ``ari``, which is None on a window with one class. sklearn's conventions:
+    1 when both partitions are trivial, 0 when one true class is split. None without a labelled point."""
+    from sklearn.metrics import adjusted_rand_score
+
+    pairs = [(y, p) for y, p in zip(ys, labels) if y is not None and p is not None]
+    if not pairs:
+        return None
+    ids: dict = {}
+    return float(adjusted_rand_score([y for y, _ in pairs], [ids.setdefault(v, len(ids)) for _, v in pairs]))
+
+
 def _snapshot_external(ys, labels, metrics, min_true_classes: int) -> dict:
     """ARI, NMI and purity of one labelling of a window against its true classes, over the points
     with both (None on a window with fewer than ``min_true_classes`` classes; CMM is scored apart)."""
@@ -844,12 +860,14 @@ class ConfStreamEnsemble:
             **base,
         )
         primary = preds
+        outcome.ari_all = ari_all(buffer.ys, preds)
         if snap is not None:
             outcome.seq_silhouette = seq_sil.score if seq_sil.defined else None
             outcome.seq_silhouette_reason = seq_sil.reason
             outcome.snapshot = self._snapshot_readings(preds, snap, buffer)
         if pre is not None:
             primary = pre
+            outcome.ari_all = ari_all(buffer.ys, pre)
             outcome.seq_window_metrics = dict(outcome.window_metrics)
             outcome.window_metrics = _snapshot_external(buffer.ys, pre, self.cfg.external_metrics,
                                                         self.cfg.min_true_classes)

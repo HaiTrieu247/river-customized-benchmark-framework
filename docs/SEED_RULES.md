@@ -28,7 +28,7 @@ schema 2), và từ chối mọi lệnh khác chính sách.
 | model seed của lượt quét | `sweep --model-seeds` | bằng `--model-seed` | các lần chạy lặp của mỗi điểm quét ở 3 thuật toán nhận seed | |
 | calibration seed | hằng `_common.CALIBRATION_SEED` | 0 | lấy mẫu con khi ước lượng s; giống nhau ở mọi arm và mọi seed | |
 | seed Sobol | `sweep --sobol-seed` | 1 | các điểm của thiết kế quét | lần chạy của từng điểm |
-| data seed | `--data-seed`, một giá trị cho mỗi out dir | 42 | nội dung luồng tổng hợp | luồng thật; mọi thứ khác |
+| data seed | `--data-seed`: một số nguyên cho cả out dir, hoặc `per_run` | 42 | nội dung luồng tổng hợp | luồng thật; mọi thứ khác |
 | seed phân tích | `robustness --boot-seed`; `label_reach` | 0 | bootstrap; chẩn đoán | mọi run |
 
 Chú thích về độc lập: model seed không rút từ dòng số của bộ tune, nên cùng tuner seed thì quần thể ban đầu
@@ -159,3 +159,18 @@ Các câu hỏi:
    (thuật toán, luồng, seed, arm) của báo cáo sẽ trùng.
 3. **Data seed mới cho luồng tổng hợp:** dùng để xác nhận sau khi chốt phương án.
 4. **Luồng thật:** không có data seed. Xáo thứ tự phá drift; cắt đoạn khác thì đổi cả mức drift.
+
+## 11. Chế độ `--data-seed per_run` (12/11/2026)
+
+Spec: `docs/superpowers/specs/2026-11-12-full-run-v2-design.md`, mục 3.2. Test: `tests/test_v2_realisations.py`.
+
+- Trên luồng do generator sinh ra, mỗi lần chạy sinh bản dữ liệu riêng: data seed = tuner seed + 900
+  (`_common.data_seed_of`). Tuner seed 101–110 cho data seed 1001–1010. Data seed 1000 dành cho bản mà
+  static reference được chọn trên đó (`_common.SELECTION_DATA_SEED`).
+- Trên luồng sinh, mọi arm chạy một lần cho mỗi bản sinh, kể cả arm cấu hình cố định của thuật toán tất định.
+  Cột `seed` của dòng kết quả là tuner seed của bản sinh, nên mọi arm của cùng bản có cùng khoá.
+- Luồng thật không có data seed (`null`) và giữ quy tắc của `split`.
+- Điều kiện: chính sách `split`, tuner seed liên tiếp từ 101, đúng một model seed cố định. Code từ chối các
+  trường hợp khác.
+- Manifest ghi `protocol.data_seed = "per_run"` và một mục cho mỗi cặp (luồng, data seed).
+- Một số nguyên giữ nghĩa cũ: một data seed cho cả thư mục.
