@@ -14,13 +14,19 @@ Spec: `docs/superpowers/specs/2026-11-12-full-run-v2-design.md`. Mọi thứ ch�
 
     PYTHONHASHSEED=0 python -m conf_pipeline.runall --plan conf_pipeline/campaigns/v2_all.json
 
-In 53 bước (11 bước preflight, 22 bước chạy, 9 phép đọc, 10 bước báo cáo và bước cuối là gói phát hành), bước nào đã xong và số job của từng giai đoạn. Không chạy gì.
+In 52 bước (11 bước preflight, 21 bước chạy, 9 phép đọc, 10 bước báo cáo và bước cuối là gói phát hành), bước nào đã xong và số job của từng giai đoạn. Không chạy gì.
 (Lệnh này ghi các config dẫn xuất vào `conf_pipeline/out/_runall/v2_all/configs/`.)
 
 Số job (12/11/2026): `full_v2` 5 860, cộng sweep 9 207 điểm thiết kế và tối đa khoảng 7 560 incumbent, cộng
 1 170 lần chạy lại reference; `e3_mechanism_v2` 7 290; `full_v2_prefix` 1 378; `fidelity_v2_birch_global5/20`
-13 mỗi cái (chỉ arm default); `fidelity_v2_hpstream_init2000` 78; `signals_v2` 2 925; sáu ngân sách
+13 mỗi cái (chỉ arm default); `fidelity_v2_hpstream_init2000` 78; `signals_v2` 2 925; năm ngân sách
 `budgets_v2_*` 3 645 mỗi cái; `e8_factorial` 15 120.
+
+Ngân sách thứ sáu, đúng ngân sách của giao thức (20 thành viên, 10 challenger), không được chạy lại: trên ba arm
+của campaign ngân sách (online, frozen prefix, frozen prefix khớp ngân sách), các job của nó trùng hoàn toàn với
+job của `e3_mechanism_v2`, cùng giao thức, seed và luồng. Phép đọc chất lượng theo chi phí lấy điểm đó từ thư
+mục `e3_mechanism_v2`; `tests/test_v2_campaign_files.py` kiểm hai danh sách job vẫn trùng. Vì trục chi phí là
+giờ tiến trình, `e3_mechanism_v2` và năm campaign ngân sách phải chạy trên cùng một loại máy.
 
 Giờ chạy được ước bằng `python -m conf_pipeline.cost --campaign CONFIG --from THƯ_MỤC_ĐÃ_ĐO` sau khi mẫu lặp
 lại có số đo trên giao thức v2.
@@ -70,7 +76,6 @@ chạy (thứ tự challenger, danh tính cụm); sweep; chạy lại reference;
   điểm), nên một arm online 20 thành viên không chạy xong trong timeout.
 - Các campaign kèm theo không có static reference riêng: `sweep` chưa nhận prefix scaling và pin, và các so sánh
   của chúng không dùng reference.
-- Mục Evidence Locations của supplementary chưa được viết lại theo đường dẫn trong gói phát hành (kế hoạch 6).
 - Ngưỡng tương đương 0,05 được truyền cho bước `full_v2 equivalence` như một đối số; nó chưa được ghi vào
   manifest của campaign.
 
@@ -94,7 +99,8 @@ Bảng kết quả nằm ở `<thư mục kết quả>/report/followup/…` và 
 Mười bước tiếp theo dựng các bảng và hình mà bài đọc: `report` (bảng chính, contrast, độ nhạy theo scaling),
 `analyze`, `robustness`, `selection` (cả chọn trên khối nguồn giữ riêng), dữ liệu hình 1 (`followup figure`),
 contrast của campaign cơ chế, và đường chất lượng theo chi phí của sáu ngân sách
-(`readings_v2 budgets`, bảng và hình ở `conf_pipeline/out/budgets_v2_ec20_10/report/readings_v2/budgets/`).
+(`readings_v2 budgets`; ngân sách của giao thức đọc từ `e3_mechanism_v2`, bảng và hình ở
+`conf_pipeline/out/e3_mechanism_v2/report/readings_v2/budgets/`).
 
 Bước cuối ghi gói phát hành vào `conf_pipeline/out/release_v2/`:
 

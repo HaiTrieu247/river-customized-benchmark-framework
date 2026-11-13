@@ -122,6 +122,15 @@ def test_a_budget_reads_quality_and_hours_per_arm_and_stream_group():
     assert ("frozen_prefix", "param_drift") not in t.index                           # no run: no row, no zero
 
 
+def test_a_budget_read_from_e3s_dir_ignores_its_other_arms():
+    rows = [("A", "covtype", 101, arm, 20, 10, ari, 3600.0)
+            for arm, ari in (("confstream", 0.5), ("frozen_prefix", 0.3), ("frozen_prefix_matched", 0.4),
+                             ("frozen_ensemble", 0.9), ("portfolio_renewal", 0.9), ("random_after_prefix", 0.9))]
+    t = RV.budget_table({"ec20_10": _budget_runs(rows)})
+    assert sorted(t["arm"]) == sorted(RV.BUDGET_ARMS) and t["hours_total"].tolist() == [1.0, 1.0, 1.0]
+    assert t.set_index("arm").loc["confstream", "ari"] == pytest.approx(0.5)
+
+
 def test_the_budget_figure_is_written(tmp_path):
     rows = [("A", "covtype", 101, arm, e, c, 0.3 + 0.01 * e, 600.0 * e) for arm in ("confstream", "frozen_prefix")
             for e, c in ((5, 2), (20, 10))]

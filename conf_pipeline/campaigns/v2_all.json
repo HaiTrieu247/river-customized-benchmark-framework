@@ -604,20 +604,6 @@
       "stage": "runs"
     },
     {
-      "name": "budgets_v2 ec20_10",
-      "campaign": "conf_pipeline/campaigns/budgets_v2.json",
-      "stage": "runs",
-      "config_name": "budgets_v2_ec20_10",
-      "override": {
-        "name": "budgets_v2_ec20_10",
-        "out_dir": "conf_pipeline/out/budgets_v2_ec20_10",
-        "protocol": {
-          "e_size": 20,
-          "e_test": 10
-        }
-      }
-    },
-    {
       "name": "budgets_v2 ec15_7",
       "campaign": "conf_pipeline/campaigns/budgets_v2.json",
       "stage": "runs",
@@ -882,14 +868,14 @@
       "args": [
         "budgets",
         "--dirs",
-        "ec20_10=conf_pipeline/out/budgets_v2_ec20_10",
+        "ec20_10=conf_pipeline/out/e3_mechanism_v2",
         "ec15_7=conf_pipeline/out/budgets_v2_ec15_7",
         "ec10_5=conf_pipeline/out/budgets_v2_ec10_5",
         "ec5_2=conf_pipeline/out/budgets_v2_ec5_2",
         "ec20_5=conf_pipeline/out/budgets_v2_ec20_5",
         "ec20_2=conf_pipeline/out/budgets_v2_ec20_2",
         "--out",
-        "conf_pipeline/out/budgets_v2_ec20_10"
+        "conf_pipeline/out/e3_mechanism_v2"
       ]
     },
     {

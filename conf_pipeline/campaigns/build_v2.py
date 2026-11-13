@@ -42,6 +42,18 @@ OPERATIONAL = {"timeout_s": 172800, "workers": 16,
                "timeout_source": "48 h, twice e3_mechanism.json's projection for its longest job; to be replaced by "
                                  "the measurement of the pre-lock smoke (spec 2026-11-12, section 6.3)"}
 REFERENCE = {"n_points": C.SWEEP_N_POINTS, "sobol_seed": 1, "model_seeds": [301], "incumbents": True}
+#: The protocol's own budget (20 members, 10 challengers) is not run again as a budget: on the budget arms
+#: (online, frozen prefix, budget-matched frozen prefix) its jobs are exactly e3_mechanism_v2's, under the same
+#: protocol, seeds and streams, so the quality-cost reading takes that point from e3's dir. The two must then
+#: run on one kind of machine, as the cost axis is process time. tests/test_v2_campaign_files.py checks that
+#: the jobs still match.
+BASE_BUDGET = "ec20_10"
+RUN_BUDGETS = [t for t in V.EC_GRID if t != BASE_BUDGET]
+
+
+def budget_dir(tag: str) -> str:
+    """Where the runs of one budget of ``variants.EC_GRID`` are read from."""
+    return f"{OUT}/e3_mechanism_v2" if tag == BASE_BUDGET else f"{OUT}/budgets_v2_{tag}"
 
 
 def _groups(real, synth, algos=ALGOS):
@@ -94,7 +106,8 @@ def campaigns() -> dict[str, dict]:
         [], e8_folds(), ["default", "confstream", "frozen_prefix"])
     out["budgets_v2"] = _campaign(
         "budgets_v2", "Review point 10: quality against cost under the ensemble sizes of variants.EC_GRID; runall "
-        "overrides e_size, e_test and out_dir per budget.", REAL, SYNTH,
+        "overrides e_size, e_test and out_dir per budget. The protocol's own budget (ec20_10) is not run here: "
+        "its jobs are e3_mechanism_v2's on these three arms, and the reading takes them from there.", REAL, SYNTH,
         ["confstream", "frozen_prefix", "frozen_prefix_matched"])
     for tag, algo, pin in (("birch_global5", "BIRCH", "BIRCH.n_macro_clusters=5"),
                            ("birch_global20", "BIRCH", "BIRCH.n_macro_clusters=20"),
@@ -163,11 +176,11 @@ def plan() -> dict:
     for name in ("e3_mechanism_v2", "full_v2_prefix", "fidelity_v2_birch_global5", "fidelity_v2_birch_global20",
                  "fidelity_v2_hpstream_init2000", "signals_v2"):
         steps.append({"name": f"{name} runs", "campaign": cfg(name), "stage": "runs"})
-    for tag, sizes in V.EC_GRID.items():
+    for tag in RUN_BUDGETS:
         steps.append({"name": f"budgets_v2 {tag}", "campaign": cfg("budgets_v2"), "stage": "runs",
                       "config_name": f"budgets_v2_{tag}",
                       "override": {"name": f"budgets_v2_{tag}", "out_dir": f"{OUT}/budgets_v2_{tag}",
-                                   "protocol": dict(sizes)}})
+                                   "protocol": dict(V.EC_GRID[tag])}})
     steps.append({"name": "e8_factorial runs", "campaign": cfg("e8_factorial"), "stage": "runs"})
     # readings of the finished runs that the framework already has; none blocks, each can be rerun
     for sub, extra in (("survivors", []), ("lagged-validity", []),
@@ -201,8 +214,8 @@ def plan() -> dict:
             ("full_v2 figure data", "conf_pipeline.followup", ["figure", "--out-dir", full]),
             ("e3 contrasts", "conf_pipeline.report", ["--out-dir", f"{OUT}/e3_mechanism_v2", "--contrasts"]),
             ("quality against cost", "conf_pipeline.readings_v2",
-             ["budgets", "--dirs", *[f"{tag}={OUT}/budgets_v2_{tag}" for tag in V.EC_GRID],
-              "--out", f"{OUT}/budgets_v2_ec20_10"])):
+             ["budgets", "--dirs", *[f"{tag}={budget_dir(tag)}" for tag in V.EC_GRID],
+              "--out", f"{OUT}/e3_mechanism_v2"])):
         steps.append({"name": name, "module": module, "blocking": False, "args": args})
     # last: the immutable release of every out dir above (refused on a tree with uncommitted changes)
     steps.append({"name": "release", "module": "conf_pipeline.release", "blocking": False,

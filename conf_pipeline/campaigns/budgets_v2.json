@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "name": "budgets_v2",
-  "description": "Review point 10: quality against cost under the ensemble sizes of variants.EC_GRID; runall overrides e_size, e_test and out_dir per budget.",
+  "description": "Review point 10: quality against cost under the ensemble sizes of variants.EC_GRID; runall overrides e_size, e_test and out_dir per budget. The protocol's own budget (ec20_10) is not run here: its jobs are e3_mechanism_v2's on these three arms, and the reading takes them from there.",
   "out_dir": "conf_pipeline/out/budgets_v2",
   "folds": [
     "covtype",
