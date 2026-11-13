@@ -14,7 +14,7 @@ Spec: `docs/superpowers/specs/2026-11-12-full-run-v2-design.md`. Mọi thứ ch�
 
     PYTHONHASHSEED=0 python -m conf_pipeline.runall --plan conf_pipeline/campaigns/v2_all.json
 
-In 51 bước (11 bước preflight, 22 bước chạy, 7 phép đọc, 10 bước báo cáo và bước cuối là gói phát hành), bước nào đã xong và số job của từng giai đoạn. Không chạy gì.
+In 53 bước (11 bước preflight, 22 bước chạy, 9 phép đọc, 10 bước báo cáo và bước cuối là gói phát hành), bước nào đã xong và số job của từng giai đoạn. Không chạy gì.
 (Lệnh này ghi các config dẫn xuất vào `conf_pipeline/out/_runall/v2_all/configs/`.)
 
 Số job (12/11/2026): `full_v2` 5 860, cộng sweep 9 207 điểm thiết kế và tối đa khoảng 7 560 incumbent, cộng
@@ -76,9 +76,10 @@ chạy (thứ tự challenger, danh tính cụm); sweep; chạy lại reference;
 
 ## 6. Các phép đọc ở cuối kế hoạch
 
-Bảy bước đọc sau các campaign chỉ đọc kết quả, không chặn, và chạy lại được:
+Chín bước đọc sau các campaign chỉ đọc kết quả, không chặn, và chạy lại được:
 
-- `followup survivors`, `lagged-validity`, `equivalence --margin 0.05` trên `full_v2`;
+- `followup survivors`, `lagged-validity`, `equivalence --margin 0.05` và `recovery` trên `full_v2`;
+- `followup prefix-identity` trên `e3_mechanism_v2`: các nhánh có thật sự chung prefix với arm online không;
 - `readings_v2 replay`: online, phát lại bằng nhãn và static reference trên cùng tập cửa sổ; `shadow_gain` là
   phần phát lại được thêm khi tập ứng viên gồm cả các thành viên đã bị loại;
 - `readings_v2 scaling`: mỗi nguồn thật đọc theo ba cách (không scale, thống kê của cửa sổ đầu, scaler theo

@@ -174,6 +174,12 @@ def plan() -> dict:
                        ("equivalence", ["--margin", str(PROTOCOL["equivalence_margin"])])):
         steps.append({"name": f"full_v2 {sub}", "module": "conf_pipeline.followup", "blocking": False,
                       "args": [sub, "--out-dir", f"{OUT}/full_v2", *extra]})
+    # E8's recovery after drift (needs the static reference: the drift streams of full_v2 have one) and E3's
+    # check that the branches share the online arm's prefix
+    steps.append({"name": "full_v2 recovery", "module": "conf_pipeline.followup", "blocking": False,
+                  "args": ["recovery", "--out-dir", f"{OUT}/full_v2"]})
+    steps.append({"name": "e3 prefix identity", "module": "conf_pipeline.followup", "blocking": False,
+                  "args": ["prefix-identity", "--out-dir", f"{OUT}/e3_mechanism_v2"]})
     # the readings written for the review's open points (conf_pipeline.readings_v2)
     for name, args in (("replay on common windows", ["replay", "--out-dir", f"{OUT}/full_v2"]),
                        ("three scalings", ["scaling", "--rolling", f"{OUT}/full_v2", "--prefix", f"{OUT}/full_v2_prefix"]),

@@ -79,3 +79,10 @@ def test_the_plan_ends_with_the_reports_and_the_release():
         assert names.index("e8_factorial runs") < names.index(n) < names.index("release")
     budgets = next(s for s in plan["steps"] if s["name"] == "quality against cost")["args"]
     assert sum(a.startswith("ec") and "=" in a for a in budgets) == 6
+
+
+def test_the_plan_reads_recovery_and_prefix_identity():
+    plan = runall.load_plan(DIR / "v2_all.json")
+    steps = {s["name"]: s for s in plan["steps"]}
+    assert steps["full_v2 recovery"]["args"][:1] == ["recovery"]
+    assert steps["e3 prefix identity"]["args"] == ["prefix-identity", "--out-dir", "conf_pipeline/out/e3_mechanism_v2"]

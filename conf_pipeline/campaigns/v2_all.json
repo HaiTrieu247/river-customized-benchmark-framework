@@ -725,6 +725,26 @@
       ]
     },
     {
+      "name": "full_v2 recovery",
+      "module": "conf_pipeline.followup",
+      "blocking": false,
+      "args": [
+        "recovery",
+        "--out-dir",
+        "conf_pipeline/out/full_v2"
+      ]
+    },
+    {
+      "name": "e3 prefix identity",
+      "module": "conf_pipeline.followup",
+      "blocking": false,
+      "args": [
+        "prefix-identity",
+        "--out-dir",
+        "conf_pipeline/out/e3_mechanism_v2"
+      ]
+    },
+    {
       "name": "replay on common windows",
       "module": "conf_pipeline.readings_v2",
       "blocking": false,
