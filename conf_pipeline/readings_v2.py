@@ -4,6 +4,7 @@
     python -m conf_pipeline.readings_v2 scaling   --rolling .../full_v2 --prefix .../full_v2_prefix
     python -m conf_pipeline.readings_v2 criterion --silhouette .../full_v2 --signals .../signals_v2
     python -m conf_pipeline.readings_v2 factors   --out-dir conf_pipeline/out/e8_factorial
+    python -m conf_pipeline.readings_v2 budgets   --dirs ec20_10=.../budgets_v2_ec20_10 ... --out DIR
 
 Each writes CSV tables and a short markdown under ``<out-dir>/report/readings_v2/<name>/`` and reads only
 ``runs.jsonl``, ``windows.jsonl`` and the member and shadow logs. The functions take data frames, so the
@@ -252,6 +253,86 @@ def stationary_controls(runs: pd.DataFrame, n_boot: int = 2000) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
+# --- quality against cost under the ensemble budgets (point 10) ----------------------------------------
+
+BUDGET_ARMS = (ONLINE, FROZEN, "frozen_prefix_matched")
+
+
+def latest_runs(out_dir: Path) -> pd.DataFrame:
+    """The latest attempt of every run of ``out_dir``, whatever its status (a failed run still cost its time)."""
+    r = _frame(Path(out_dir) / "runs.jsonl")
+    if r.empty:
+        return r
+    r = r[r["kind"] == "run"] if "kind" in r else r
+    return r.drop_duplicates(["algo", "fold", "arm", "seed", "model_seed", "config_id"], keep="last").reset_index(drop=True)
+
+
+def budget_table(budgets: dict[str, pd.DataFrame], metric: str = METRIC) -> pd.DataFrame:
+    """``budgets``: budget name -> its runs (``latest_runs``; rows without ``status`` read as ok). Per (budget,
+    arm, stream group): the tail ARI over the (algo, fold, seed) runs that are ok under EVERY budget with that
+    arm (seeds averaged within an (algo, fold) cell, then cells), so a run failing under one budget does not move
+    another's point; the process hours of all the arm's runs in the group, failed ones included (``wall_s``),
+    in total and per run; the runs and the failed ones. The twins and the implementation variants are left
+    out; a budget with no run, and a group an arm has no run in, have no row."""
+    cols = ["budget", "e_size", "e_test", "arm", "group", "ari", "hours_total", "hours_per_run", "n_runs",
+            "n_failed", "n_cells"]
+    frames = {}
+    for name, runs in budgets.items():
+        if runs.empty or "arm" not in runs:
+            continue
+        r = runs[runs["arm"].isin(BUDGET_ARMS) & ~runs["fold"].isin(C.TWIN_FOLDS)
+                 & ~runs["algo"].isin(list(C.IMPL_VARIANTS))].copy()
+        if r.empty:
+            continue
+        r["ok"] = r["status"].eq("ok") if "status" in r else True
+        r["ok"] &= r[metric].notna()
+        r["group"] = r["fold"].map(C.stream_group)
+        frames[name] = r
+    common = {}
+    for arm in BUDGET_ARMS:
+        sets = [set(map(tuple, f.loc[f["ok"] & (f["arm"] == arm), KEY].astype(str).values))
+                for f in frames.values() if (f["arm"] == arm).any()]
+        common[arm] = set.intersection(*sets) if sets else set()
+    rows = []
+    for name, r in sorted(frames.items()):
+        for (arm, group), g in r.groupby(["arm", "group"], sort=True):
+            keep = g["ok"] & pd.Series([k in common[arm] for k in map(tuple, g[KEY].astype(str).values)],
+                                       index=g.index)
+            cells = g[keep].groupby(["algo", "fold"])[metric].mean()
+            hours = pd.to_numeric(g["wall_s"], errors="coerce").fillna(0.0).sum() / 3600.0
+            rows.append({"budget": name, "e_size": int(g["e_size"].iloc[0]), "e_test": int(g["e_test"].iloc[0]),
+                         "arm": arm, "group": group, "ari": float(cells.mean()) if len(cells) else np.nan,
+                         "hours_total": float(hours), "hours_per_run": float(hours / len(g)), "n_runs": int(len(g)),
+                         "n_failed": int((~g["ok"]).sum()), "n_cells": int(len(cells))})
+    return pd.DataFrame(rows, columns=cols)
+
+
+def budget_figure(table: pd.DataFrame, out: Path) -> list[Path]:
+    """One figure per stream group: tail ARI against process hours, a line per arm through its budgets."""
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    paths = []
+    for group, g in table.dropna(subset=["ari"]).groupby("group", sort=True):
+        fig, ax = plt.subplots(figsize=(5, 3.4))
+        for arm, a in g.groupby("arm", sort=True):
+            a = a.sort_values("hours_total")
+            ax.plot(a["hours_total"], a["ari"], marker="o", label=arm)
+            for _, row in a.iterrows():
+                ax.annotate(f"E{row['e_size']}C{row['e_test']}", (row["hours_total"], row["ari"]), fontsize=6,
+                            xytext=(3, 3), textcoords="offset points")
+        ax.set_xlabel("process hours"), ax.set_ylabel("tail ARI"), ax.set_title(f"{group} streams")
+        ax.legend(fontsize=7)
+        fig.tight_layout()
+        path = Path(out) / f"quality_cost_{group}.png"
+        fig.savefig(path, dpi=150)
+        plt.close(fig)
+        paths.append(path)
+    return paths
+
+
 # --- CLI ----------------------------------------------------------------------------------------------
 
 def _markdown(df: pd.DataFrame) -> str:
@@ -287,6 +368,9 @@ def main(argv=None) -> None:
     sp.add_argument("--silhouette", type=Path, required=True)
     sp.add_argument("--signals", type=Path, required=True)
     sub.add_parser("factors").add_argument("--out-dir", type=Path, required=True)
+    sp = sub.add_parser("budgets")
+    sp.add_argument("--dirs", nargs="+", required=True, metavar="NAME=DIR", help="one out dir per budget")
+    sp.add_argument("--out", type=Path, required=True, help="where the table and figures go")
     a = ap.parse_args(argv)
     if a.command == "replay":
         rep = _save(a.out_dir, "replay", cmd_replay(a.out_dir), [
@@ -306,6 +390,15 @@ def main(argv=None) -> None:
         rep = _save(a.signals, "criterion", {"choice": criterion_choice(cells)}, [
             "The criterion chosen on the other source blocks, read on the block held out; `delta` is against the "
             "silhouette."])
+    elif a.command == "budgets":
+        dirs = dict(d.split("=", 1) for d in a.dirs)
+        table = budget_table({name: latest_runs(Path(d)) for name, d in dirs.items()})
+        rep = a.out / C.REPORT_DIR.name / "readings_v2" / "budgets"
+        rep.mkdir(parents=True, exist_ok=True)
+        _save(a.out, "budgets", {"quality_cost": table}, [
+            "Tail ARI against process hours under each ensemble budget (E members, C challengers), per arm and "
+            "stream group; the figures are `quality_cost_<group>.png` beside this file."])
+        budget_figure(table, rep)
     else:
         runs = ok_runs(a.out_dir)
         rep = _save(a.out_dir, "factors", {"effects": factor_effects(paired_gain(runs)),

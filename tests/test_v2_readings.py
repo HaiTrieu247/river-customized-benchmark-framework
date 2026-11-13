@@ -101,3 +101,46 @@ def test_one_block_alone_chooses_nothing_and_the_tables_are_written_without_extr
                                    "empty": pd.DataFrame()}, ["note"])
     md = (rep / "t.md").read_text()
     assert "| a | b |" in md and "| 1.2346 | u |" in md and "(no rows)" in md
+
+
+def _budget_runs(rows):
+    return pd.DataFrame(rows, columns=["algo", "fold", "seed", "arm", "e_size", "e_test", RV.METRIC, "wall_s"])
+
+
+def test_a_budget_reads_quality_and_hours_per_arm_and_stream_group():
+    rows = [("A", "covtype", s, "confstream", 20, 10, 0.4 + 0.1 * (s - 101), 3600.0) for s in (101, 102)]
+    rows += [("A", "covtype", s, "frozen_prefix", 20, 10, 0.3, 1800.0) for s in (101, 102)]
+    rows += [("A", "covtype_raw", 101, "confstream", 20, 10, 0.9, 3600.0)]            # a twin: no pooled figure
+    rows += [("A", "scale_drift", 101, "confstream", 20, 10, 0.8, 7200.0)]
+    t = RV.budget_table({"ec20_10": _budget_runs(rows)}).set_index(["arm", "group"])
+    on = t.loc[("confstream", "real")]
+    assert (on["e_size"], on["e_test"], on["n_runs"]) == (20, 10, 2)
+    assert on["ari"] == pytest.approx(0.45) and on["hours_total"] == pytest.approx(2.0)
+    assert on["hours_per_run"] == pytest.approx(1.0)
+    assert t.loc[("frozen_prefix", "real"), "hours_total"] == pytest.approx(1.0)
+    assert t.loc[("confstream", "param_drift"), "ari"] == pytest.approx(0.8)
+    assert ("frozen_prefix", "param_drift") not in t.index                           # no run: no row, no zero
+
+
+def test_the_budget_figure_is_written(tmp_path):
+    rows = [("A", "covtype", 101, arm, e, c, 0.3 + 0.01 * e, 600.0 * e) for arm in ("confstream", "frozen_prefix")
+            for e, c in ((5, 2), (20, 10))]
+    table = RV.budget_table({f"ec{e}_{c}": _budget_runs([r for r in rows if r[4] == e]) for e, c in ((5, 2), (20, 10))})
+    paths = RV.budget_figure(table, tmp_path)
+    assert [p.name for p in paths] == ["quality_cost_real.png"] and paths[0].stat().st_size > 0
+
+
+def test_a_budget_reads_only_the_cells_every_budget_has_and_counts_the_hours_of_every_run():
+    def runs(rows):
+        return pd.DataFrame(rows, columns=["algo", "fold", "seed", "arm", "e_size", "e_test", RV.METRIC, "wall_s",
+                                           "status"])
+    small = runs([("A", "covtype", 101, "confstream", 5, 2, 0.4, 600.0, "ok"),
+                  ("B", "covtype", 101, "confstream", 5, 2, 0.9, 600.0, "ok"),
+                  ("DenStreamPatchedFast", "covtype", 101, "confstream", 5, 2, 0.9, 600.0, "ok")])
+    big = runs([("A", "covtype", 101, "confstream", 20, 10, 0.5, 3600.0, "ok"),
+                ("B", "covtype", 101, "confstream", 20, 10, None, 7200.0, "timeout")])
+    t = RV.budget_table({"ec5_2": small, "ec20_10": big}).set_index("budget")
+    assert t.loc["ec5_2", "ari"] == pytest.approx(0.4) and t.loc["ec20_10", "ari"] == pytest.approx(0.5)
+    assert t.loc["ec20_10", "hours_total"] == pytest.approx(3.0) and t.loc["ec20_10", "n_failed"] == 1
+    assert t.loc["ec5_2", "n_cells"] == 1 == t.loc["ec20_10", "n_cells"]
+    assert RV.budget_table({"empty": pd.DataFrame(), "ec5_2": small}).set_index("budget").index.tolist() == ["ec5_2"]

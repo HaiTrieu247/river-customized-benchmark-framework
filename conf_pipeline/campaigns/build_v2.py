@@ -181,6 +181,26 @@ def plan() -> dict:
                                              "--signals", f"{OUT}/signals_v2"]),
                        ("factor effects", ["factors", "--out-dir", f"{OUT}/e8_factorial"])):
         steps.append({"name": name, "module": "conf_pipeline.readings_v2", "blocking": False, "args": args})
+    # the reports the paper's tables and figures are read from; none blocks, each can be rerun
+    full = f"{OUT}/full_v2"
+    for name, module, args in (
+            ("full_v2 report", "conf_pipeline.report", ["--out-dir", full]),
+            ("full_v2 contrasts", "conf_pipeline.report", ["--out-dir", full, "--contrasts"]),
+            ("full_v2 scaling sensitivity", "conf_pipeline.report", ["--out-dir", full, "--scaling-sensitivity"]),
+            ("full_v2 analysis", "conf_pipeline.analyze", ["--out-dir", full]),
+            ("full_v2 robustness", "conf_pipeline.robustness", ["--out-dir", full]),
+            ("full_v2 selection", "conf_pipeline.selection", ["--out-dir", full]),
+            ("full_v2 held-out choice", "conf_pipeline.selection", ["--out-dir", full, "--lobo",
+                                                                    "--lobo-frozen-selector"]),
+            ("full_v2 figure data", "conf_pipeline.followup", ["figure", "--out-dir", full]),
+            ("e3 contrasts", "conf_pipeline.report", ["--out-dir", f"{OUT}/e3_mechanism_v2", "--contrasts"]),
+            ("quality against cost", "conf_pipeline.readings_v2",
+             ["budgets", "--dirs", *[f"{tag}={OUT}/budgets_v2_{tag}" for tag in V.EC_GRID],
+              "--out", f"{OUT}/budgets_v2_ec20_10"])):
+        steps.append({"name": name, "module": module, "blocking": False, "args": args})
+    # last: the immutable release of every out dir above (refused on a tree with uncommitted changes)
+    steps.append({"name": "release", "module": "conf_pipeline.release", "blocking": False,
+                  "args": ["--plan", "conf_pipeline/campaigns/v2_all.json", "--into", f"{OUT}/release_v2"]})
     return {"name": "v2_all", "state_dir": f"{OUT}/_runall/v2_all", "steps": steps}
 
 

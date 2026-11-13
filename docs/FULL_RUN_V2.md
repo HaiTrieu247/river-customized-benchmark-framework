@@ -14,7 +14,7 @@ Spec: `docs/superpowers/specs/2026-11-12-full-run-v2-design.md`. Mọi thứ ch�
 
     PYTHONHASHSEED=0 python -m conf_pipeline.runall --plan conf_pipeline/campaigns/v2_all.json
 
-In 40 bước (11 bước preflight, 22 bước chạy, 7 phép đọc), bước nào đã xong và số job của từng giai đoạn. Không chạy gì.
+In 51 bước (11 bước preflight, 22 bước chạy, 7 phép đọc, 10 bước báo cáo và bước cuối là gói phát hành), bước nào đã xong và số job của từng giai đoạn. Không chạy gì.
 (Lệnh này ghi các config dẫn xuất vào `conf_pipeline/out/_runall/v2_all/configs/`.)
 
 Số job (12/11/2026): `full_v2` 5 860, cộng sweep 9 207 điểm thiết kế và tối đa khoảng 7 560 incumbent, cộng
@@ -68,14 +68,15 @@ chạy (thứ tự challenger, danh tính cụm); sweep; chạy lại reference;
 - Lịch lấy mẫu không phụ thuộc horizon (`lam` cố định): chưa có giá trị `lam` được chốt.
 - BIRCH có pha toàn cục chỉ chạy arm default: pha này phân cụm lại ở mỗi lần dự đoán (khoảng 0,25 giây mỗi
   điểm), nên một arm online 20 thành viên không chạy xong trong timeout.
-- Audit thứ tự challenger chưa chặn được giai đoạn sweep (lệnh audit chưa có mã thoát nghiêm ngặt).
-- Gói phát hành và việc viết lại mục Evidence Locations của supplementary: chưa làm.
+- Các campaign kèm theo không có static reference riêng: `sweep` chưa nhận prefix scaling và pin, và các so sánh
+  của chúng không dùng reference.
+- Mục Evidence Locations của supplementary chưa được viết lại theo đường dẫn trong gói phát hành (kế hoạch 6).
 - Ngưỡng tương đương 0,05 được truyền cho bước `full_v2 equivalence` như một đối số; nó chưa được ghi vào
   manifest của campaign.
 
 ## 6. Các phép đọc ở cuối kế hoạch
 
-Bảy bước cuối của `v2_all.json` chỉ đọc kết quả, không chặn, và chạy lại được:
+Bảy bước đọc sau các campaign chỉ đọc kết quả, không chặn, và chạy lại được:
 
 - `followup survivors`, `lagged-validity`, `equivalence --margin 0.05` trên `full_v2`;
 - `readings_v2 replay`: online, phát lại bằng nhãn và static reference trên cùng tập cửa sổ; `shadow_gain` là
@@ -86,5 +87,39 @@ Bảy bước cuối của `v2_all.json` chỉ đọc kết quả, không chặn
 - `readings_v2 factors`: mức tăng online so với frozen ở từng mức của từng yếu tố thiết kế, và trên đối chứng tĩnh.
 
 Bảng kết quả nằm ở `<thư mục kết quả>/report/followup/…` và `…/report/readings_v2/…`.
-- Các campaign kèm theo không có static reference riêng: `sweep` chưa nhận prefix scaling và pin, và các so sánh
-  của chúng không dùng reference.
+
+## 7. Các bước báo cáo và gói phát hành
+
+Mười bước tiếp theo dựng các bảng và hình mà bài đọc: `report` (bảng chính, contrast, độ nhạy theo scaling),
+`analyze`, `robustness`, `selection` (cả chọn trên khối nguồn giữ riêng), dữ liệu hình 1 (`followup figure`),
+contrast của campaign cơ chế, và đường chất lượng theo chi phí của sáu ngân sách
+(`readings_v2 budgets`, bảng và hình ở `conf_pipeline/out/budgets_v2_ec20_10/report/readings_v2/budgets/`).
+
+Bước cuối ghi gói phát hành vào `conf_pipeline/out/release_v2/`:
+
+    python -m conf_pipeline.release --plan conf_pipeline/campaigns/v2_all.json --into conf_pipeline/out/release_v2
+
+- Gói gồm `MANIFEST.json` (mọi file với kích thước và SHA-256, commit của framework và River), danh sách gói
+  Python, mã nguồn của cả hai repo (`git archive HEAD`), mọi file config (cả config gốc lẫn config dẫn xuất),
+  kết quả và log của mọi thư mục của kế hoạch, mã băm dữ liệu, nhật ký của `runall`, `rebuild.sh` và `README.md`.
+  Kết quả nằm ở `results/<đường dẫn dưới conf_pipeline/out>/`, nên bản preflight (`results/_preflight/full_v2/`)
+  và bản thật (`results/full_v2/`) không đè nhau; thư mục của bước kiểm tra dữ liệu cũng có mặt nếu nó đã được ghi.
+- Gói được ghi vào một thư mục ẩn cạnh đích rồi đổi tên ở cuối: lỗi giữa chừng không để lại gói dở. Gói chỉ ghi
+  một lần, vào thư mục mới, mọi file chỉ đọc.
+- Mã băm của `MANIFEST.json` được ghi ra ngoài gói, ở `conf_pipeline/out/release_v2.MANIFEST.sha256`, và in ra
+  khi dựng xong. Giữ hoặc công bố mã băm đó riêng: chỉ nó bắt được trường hợp một file bị sửa cùng với manifest.
+  Kiểm lại: `python -m conf_pipeline.release --verify conf_pipeline/out/release_v2` (hoặc thêm
+  `--manifest-sha256 <mã băm đã công bố>`).
+- Gói bị từ chối khi cây của framework hoặc của River có thay đổi chưa commit, hoặc khi một trong hai không phải
+  repo git. Vì vậy phải commit trước lượt 2 (mục 3). Phạm vi kiểm của framework là `benchmark/` và
+  `conf_pipeline/`.
+- Mỗi thư mục trong gói ghi `code_matches_release`: các lần chạy của nó có dùng đúng code của gói hay không. Các
+  thư mục của lượt 1 (preflight, mẫu lặp lại) sẽ ghi `false` nếu bạn commit lại sau lượt 1, ví dụ khi đổi
+  timeout; điều đó được ghi lại chứ không chặn.
+- Gói có cả log thành viên nên lớn bằng các thư mục kết quả cộng lại. Muốn bỏ log: `--logs none` (khi đó các
+  bước đọc log thành viên trong `rebuild.sh` sẽ hỏng).
+- `rebuild.sh` chép kết quả sang một thư mục làm việc cạnh gói (`<gói>.rebuilt/`) rồi chạy lại mọi bước đọc;
+  bước nào hỏng được liệt kê ở cuối, các bước khác vẫn chạy. Không có gì được ghi vào trong gói. Cách giải nén mã
+  nguồn và dựng River nằm trong `README.md` của gói.
+- Đã thử ngày 13/11/2026 bằng `--out-dirs` trên các thư mục preflight: dựng, `--verify`, chạy `rebuild.sh` rồi
+  `--verify` lại đều khớp. Chế độ `--plan` được kiểm bằng test, trên một kế hoạch có cả preflight lẫn bản thật.

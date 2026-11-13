@@ -69,3 +69,13 @@ def test_the_plan_opens_with_a_preflight_of_every_campaign_that_requires_every_j
 def test_the_birch_global_phase_is_compared_on_the_default_arm_only():
     for n in ("fidelity_v2_birch_global5", "fidelity_v2_birch_global20"):
         assert K.load_config(DIR / f"{n}.json")["arms"] == ["default"]
+
+
+def test_the_plan_ends_with_the_reports_and_the_release():
+    plan = runall.load_plan(DIR / "v2_all.json")
+    names = [s["name"] for s in plan["steps"]]
+    assert names[-1] == "release" and plan["steps"][-1]["module"] == "conf_pipeline.release"
+    for n in ("full_v2 report", "full_v2 robustness", "full_v2 held-out choice", "quality against cost"):
+        assert names.index("e8_factorial runs") < names.index(n) < names.index("release")
+    budgets = next(s for s in plan["steps"] if s["name"] == "quality against cost")["args"]
+    assert sum(a.startswith("ec") and "=" in a for a in budgets) == 6

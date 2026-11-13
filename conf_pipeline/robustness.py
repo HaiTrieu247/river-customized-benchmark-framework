@@ -1895,7 +1895,8 @@ CONSTRUCTIONS: tuple[str, ...] = ("current", "interleaved", "interleaved_sobol_o
 
 
 def _seed_list(seeds) -> str | None:
-    seeds = sorted({int(s) for s in seeds})
+    # a deterministic algorithm's fixed configuration runs once under the split policy, with no seed
+    seeds = sorted({int(s) for s in seeds if s is not None and not (isinstance(s, float) and s != s)})
     return ",".join(map(str, seeds)) if seeds else None
 
 
@@ -1917,8 +1918,8 @@ def load_reference(ref_dir: Path) -> pd.DataFrame:
     rows = []
     for (algo, fold), g in reruns.groupby(["algo", "fold"], sort=True):
         entry = report._oracle_entry(oracle, algo, fold) or {}
-        picked = {int(s) for s in (entry.get("select_seeds") or [])}
-        g = g[~g["seed"].astype(int).isin(picked)]
+        picked = {int(s) for s in (entry.get("select_seeds") or []) if s is not None}
+        g = g[~pd.to_numeric(g["seed"], errors="coerce").isin(picked)]
         vals = pd.to_numeric(g[TAIL], errors="coerce").dropna() if TAIL in g else pd.Series(dtype=float)
         if vals.empty:
             continue

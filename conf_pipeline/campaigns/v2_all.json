@@ -767,6 +767,121 @@
         "--out-dir",
         "conf_pipeline/out/e8_factorial"
       ]
+    },
+    {
+      "name": "full_v2 report",
+      "module": "conf_pipeline.report",
+      "blocking": false,
+      "args": [
+        "--out-dir",
+        "conf_pipeline/out/full_v2"
+      ]
+    },
+    {
+      "name": "full_v2 contrasts",
+      "module": "conf_pipeline.report",
+      "blocking": false,
+      "args": [
+        "--out-dir",
+        "conf_pipeline/out/full_v2",
+        "--contrasts"
+      ]
+    },
+    {
+      "name": "full_v2 scaling sensitivity",
+      "module": "conf_pipeline.report",
+      "blocking": false,
+      "args": [
+        "--out-dir",
+        "conf_pipeline/out/full_v2",
+        "--scaling-sensitivity"
+      ]
+    },
+    {
+      "name": "full_v2 analysis",
+      "module": "conf_pipeline.analyze",
+      "blocking": false,
+      "args": [
+        "--out-dir",
+        "conf_pipeline/out/full_v2"
+      ]
+    },
+    {
+      "name": "full_v2 robustness",
+      "module": "conf_pipeline.robustness",
+      "blocking": false,
+      "args": [
+        "--out-dir",
+        "conf_pipeline/out/full_v2"
+      ]
+    },
+    {
+      "name": "full_v2 selection",
+      "module": "conf_pipeline.selection",
+      "blocking": false,
+      "args": [
+        "--out-dir",
+        "conf_pipeline/out/full_v2"
+      ]
+    },
+    {
+      "name": "full_v2 held-out choice",
+      "module": "conf_pipeline.selection",
+      "blocking": false,
+      "args": [
+        "--out-dir",
+        "conf_pipeline/out/full_v2",
+        "--lobo",
+        "--lobo-frozen-selector"
+      ]
+    },
+    {
+      "name": "full_v2 figure data",
+      "module": "conf_pipeline.followup",
+      "blocking": false,
+      "args": [
+        "figure",
+        "--out-dir",
+        "conf_pipeline/out/full_v2"
+      ]
+    },
+    {
+      "name": "e3 contrasts",
+      "module": "conf_pipeline.report",
+      "blocking": false,
+      "args": [
+        "--out-dir",
+        "conf_pipeline/out/e3_mechanism_v2",
+        "--contrasts"
+      ]
+    },
+    {
+      "name": "quality against cost",
+      "module": "conf_pipeline.readings_v2",
+      "blocking": false,
+      "args": [
+        "budgets",
+        "--dirs",
+        "ec20_10=conf_pipeline/out/budgets_v2_ec20_10",
+        "ec15_7=conf_pipeline/out/budgets_v2_ec15_7",
+        "ec10_5=conf_pipeline/out/budgets_v2_ec10_5",
+        "ec5_2=conf_pipeline/out/budgets_v2_ec5_2",
+        "ec20_5=conf_pipeline/out/budgets_v2_ec20_5",
+        "ec20_2=conf_pipeline/out/budgets_v2_ec20_2",
+        "--out",
+        "conf_pipeline/out/budgets_v2_ec20_10"
+      ]
+    },
+    {
+      "name": "release",
+      "module": "conf_pipeline.release",
+      "blocking": false,
+      "args": [
+        "--plan",
+        "conf_pipeline/campaigns/v2_all.json",
+        "--into",
+        "conf_pipeline/out/release_v2"
+      ]
     }
   ]
 }
