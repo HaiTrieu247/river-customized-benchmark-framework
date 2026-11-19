@@ -7,6 +7,7 @@ The files are generated so that the stream lists, the seeds and the protocol are
 """
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 
@@ -41,6 +42,37 @@ PROTOCOL = {
 OPERATIONAL = {"timeout_s": 172800, "workers": 16,
                "timeout_source": "48 h, twice e3_mechanism.json's projection for its longest job; to be replaced by "
                                  "the measurement of the pre-lock smoke (spec 2026-11-12, section 6.3)"}
+
+#: The analysis declared before the runs (docs/ECML2027_WEAKNESSES_AND_PLAN.md, work package 1): the primary
+#: contrasts of each family, the equivalence margins, the rule that calls a real source informative, the
+#: headroom rule of the mechanism contrasts and the rule that picks the paper's main axis (``axis_rule``, read
+#: by no code). Every key listed under "placeholders" holds a runnable placeholder,
+#: not a decision: the author replaces it before the lock. The file is written beside the campaigns, every
+#: campaign names it by its hash, and conf_pipeline.declared refuses a reading that departs from it.
+DECLARED = {
+    "schema": 1,
+    "placeholders": ["families", "equivalence.relative", "informative_source", "headroom", "axis_rule"],
+    "families": [
+        {"name": "real", "campaign": "e3_mechanism_v2", "group": "real", "unit": "block", "metric": "ari",
+         "alternative": "two-sided", "alpha": 0.05,
+         "contrasts": [["confstream", "frozen_prefix"], ["confstream", "portfolio_renewal"],
+                       ["frozen_ensemble", "frozen_prefix"]]},
+    ],
+    "equivalence": {"absolute": PROTOCOL["equivalence_margin"], "relative": 0.25},
+    "informative_source": {"method": "kmeans", "min_ari": 0.10},
+    "headroom": {"gap": 0.05, "ceiling": 0.90},
+    # a declaration only: no code reads it
+    "axis_rule": {
+        "statement": "The paper keeps algorithm choice as its main axis only if the held-out choice contrast has "
+                     "the same sign in at least min_blocks_same_sign of the real source blocks; otherwise its main "
+                     "axis is what continued tuning adds over prefix tuning and where the gain comes from.",
+        "min_blocks_same_sign": 6,
+    },
+}
+DECLARED_FILE = "declared_v2.json"
+DECLARED_TEXT = json.dumps(DECLARED, indent=2) + "\n"
+DECLARED_REF = {"file": f"conf_pipeline/campaigns/{DECLARED_FILE}",
+                "sha256": hashlib.sha256(DECLARED_TEXT.encode("utf-8")).hexdigest()}
 REFERENCE = {"n_points": C.SWEEP_N_POINTS, "sobol_seed": 1, "model_seeds": [301], "incumbents": True}
 #: The protocol's own budget (20 members, 10 challengers) is not run again as a budget: on the budget arms
 #: (online, frozen prefix, budget-matched frozen prefix) its jobs are exactly e3_mechanism_v2's, under the same
@@ -56,6 +88,33 @@ def budget_dir(tag: str) -> str:
     return f"{OUT}/e3_mechanism_v2" if tag == BASE_BUDGET else f"{OUT}/budgets_v2_{tag}"
 
 
+#: The last window of each stream at the protocol's cap and h (windows are numbered 1 .. n/h - 1): from the
+#: loaders' sizes where they state one (INSECTS, Rialto), from the runs of conf_pipeline/out/full
+#: (2026-10-20) for covtype, kdd99, electricity and shuttle; Sensor's prefix and every synthetic stream reach
+#: the cap. tests/test_v2_campaign_files.py checks the stated sizes.
+STREAM_WINDOWS: dict[str, int] = {
+    "covtype": 99, "kdd99": 99, "insects_abrupt_balanced": 51, "insects_abrupt_imbalanced": 99,
+    "insects_gradual_balanced": 23, "insects_gradual_imbalanced": 99, "insects_incremental_balanced": 56,
+    "insects_incremental_abrupt_balanced": 78, "insects_incremental_reoccurring_balanced": 78, "electricity": 44,
+    "shuttle": 48, "rialto": 81, "sensor": 99, **{f: 99 for f in C.SYNTH_FOLDS},
+}
+#: Freeze points read beside the protocol's (window 20) as a sensitivity, never to choose it: the protocol's
+#: freeze stays where it was declared. Only the frozen arm is run again, since the online arm does not depend
+#: on the freeze (run.arm_config), and the reading pairs each point with e3_mechanism_v2's online arm.
+FREEZE_POINTS = [10, 40, 60]
+#: A stream is run at a freeze point only if at least this many windows are read after it.
+MIN_FREEZE_TAIL = 10
+
+
+def freeze_folds(k: int) -> list[str]:
+    """The streams with at least ``MIN_FREEZE_TAIL`` windows from ``tail_start(k)`` on, in protocol order."""
+    return [f for f in (*REAL, *SYNTH) if STREAM_WINDOWS[f] - C.tail_start(k) + 1 >= MIN_FREEZE_TAIL]
+
+
+def freeze_dir(k: int) -> str:
+    return f"{OUT}/e3_mechanism_v2" if k == C.FREEZE_AFTER_WINDOW else f"{OUT}/freeze_v2_k{k}"
+
+
 def _groups(real, synth, algos=ALGOS):
     g = []
     if real:
@@ -69,7 +128,7 @@ def _campaign(name, description, real, synth, arms, protocol=None, reference=Non
     cfg = {"schema": 1, "name": name, "description": description, "out_dir": f"{OUT}/{name}",
            "folds": [*real, *synth], "arms": arms, "groups": groups or _groups(real, synth, algos),
            "protocol": {**PROTOCOL, **(protocol or {})}, "locked_to_repo_constants": [],
-           "operational": dict(OPERATIONAL)}
+           "operational": dict(OPERATIONAL), "declared_analysis": dict(DECLARED_REF)}
     if reference:
         cfg["reference"] = dict(reference)
     return cfg
@@ -109,6 +168,11 @@ def campaigns() -> dict[str, dict]:
         "overrides e_size, e_test and out_dir per budget. The protocol's own budget (ec20_10) is not run here: "
         "its jobs are e3_mechanism_v2's on these three arms, and the reading takes them from there.", REAL, SYNTH,
         ["confstream", "frozen_prefix", "frozen_prefix_matched"])
+    out["freeze_v2"] = _campaign(
+        "freeze_v2", "Sensitivity of the frozen regime to its freeze point: the frozen arm at the windows of "
+        "build_v2.FREEZE_POINTS, read beside e3_mechanism_v2's online arm and its frozen arm at the protocol's "
+        "window 20. runall overrides freeze_after_window, the streams long enough (build_v2.freeze_folds) and "
+        "out_dir per point; the protocol's freeze is not chosen from these runs.", REAL, SYNTH, ["frozen_prefix"])
     for tag, algo, pin in (("birch_global5", "BIRCH", "BIRCH.n_macro_clusters=5"),
                            ("birch_global20", "BIRCH", "BIRCH.n_macro_clusters=20"),
                            ("hpstream_init2000", "HPStreamStableLabels", "HPStreamStableLabels.n_samples_init=2000")):
@@ -154,6 +218,12 @@ def plan() -> dict:
             steps.append({"name": f"preflight {name} {stage}", "campaign": cfg(name), "stage": stage,
                           "config_name": f"preflight_{name}", "override": preflight_override(name, c),
                           "require_ok": True})
+        if name == "e3_mechanism_v2":
+            # blocking: the declared reading runs once on the miniature before the lock, so that a crash of it
+            # is found now; the miniature's dir is named after its campaign, which is how the reading matches
+            # the family (readings_declared.families_of)
+            steps.append({"name": "preflight primary contrasts", "module": "conf_pipeline.readings_declared",
+                          "args": ["primary", "--out-dir", f"{OUT}/_preflight/e3_mechanism_v2"]})
     steps += [
         {"name": "label reach of rialto and sensor", "module": "conf_pipeline.label_reach", "blocking": False,
          "args": ["--folds", "rialto,sensor", "--out-dir", f"{OUT}/full_v2_prelock", "--workers", "{workers}"]},
@@ -181,6 +251,13 @@ def plan() -> dict:
                       "config_name": f"budgets_v2_{tag}",
                       "override": {"name": f"budgets_v2_{tag}", "out_dir": f"{OUT}/budgets_v2_{tag}",
                                    "protocol": dict(V.EC_GRID[tag])}})
+    for k in FREEZE_POINTS:
+        folds = freeze_folds(k)
+        steps.append({"name": f"freeze_v2 k{k}", "campaign": cfg("freeze_v2"), "stage": "runs",
+                      "config_name": f"freeze_v2_k{k}",
+                      "override": {"name": f"freeze_v2_k{k}", "out_dir": freeze_dir(k), "folds": folds,
+                                   "groups": _groups([f for f in REAL if f in folds], [f for f in SYNTH if f in folds]),
+                                   "protocol": {"freeze_after_window": k}}})
     steps.append({"name": "e8_factorial runs", "campaign": cfg("e8_factorial"), "stage": "runs"})
     # readings of the finished runs that the framework already has; none blocks, each can be rerun
     for sub, extra in (("survivors", []), ("lagged-validity", []),
@@ -193,12 +270,20 @@ def plan() -> dict:
                   "args": ["recovery", "--out-dir", f"{OUT}/full_v2"]})
     steps.append({"name": "e3 prefix identity", "module": "conf_pipeline.followup", "blocking": False,
                   "args": ["prefix-identity", "--out-dir", f"{OUT}/e3_mechanism_v2"]})
+    # the primary contrasts declared before the runs, one reading per campaign a family names
+    for campaign_name in dict.fromkeys(fam["campaign"] for fam in DECLARED["families"]):
+        steps.append({"name": f"primary contrasts ({campaign_name})", "module": "conf_pipeline.readings_declared",
+                      "blocking": False, "args": ["primary", "--out-dir", f"{OUT}/{campaign_name}"]})
     # the readings written for the review's open points (conf_pipeline.readings_v2)
     for name, args in (("replay on common windows", ["replay", "--out-dir", f"{OUT}/full_v2"]),
                        ("three scalings", ["scaling", "--rolling", f"{OUT}/full_v2", "--prefix", f"{OUT}/full_v2_prefix"]),
                        ("criterion choice", ["criterion", "--silhouette", f"{OUT}/full_v2",
                                              "--signals", f"{OUT}/signals_v2"]),
-                       ("factor effects", ["factors", "--out-dir", f"{OUT}/e8_factorial"])):
+                       ("factor effects", ["factors", "--out-dir", f"{OUT}/e8_factorial"]),
+                       ("freeze points", ["freeze", "--online", f"{OUT}/e3_mechanism_v2", "--dirs",
+                                          *[f"{k}={freeze_dir(k)}"
+                                            for k in sorted([*FREEZE_POINTS, C.FREEZE_AFTER_WINDOW])],
+                                          "--out", f"{OUT}/e3_mechanism_v2"])):
         steps.append({"name": name, "module": "conf_pipeline.readings_v2", "blocking": False, "args": args})
     # the reports the paper's tables and figures are read from; none blocks, each can be rerun
     full = f"{OUT}/full_v2"
@@ -224,8 +309,9 @@ def plan() -> dict:
 
 
 def files() -> dict[str, str]:
-    """File name -> text, for every campaign and the plan."""
+    """File name -> text, for every campaign, the declared analysis and the plan."""
     out = {f"{name}.json": json.dumps(cfg, indent=2) + "\n" for name, cfg in campaigns().items()}
+    out[DECLARED_FILE] = DECLARED_TEXT
     out["v2_all.json"] = json.dumps(plan(), indent=2) + "\n"
     return out
 

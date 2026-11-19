@@ -290,3 +290,56 @@ def test_the_contrast_report_holds_every_e3_contrast_the_e3_config_can_read():
     want |= {(a, MATCHED) for a in E3_ARMS if a != "frozen_prefix"} | {(MATCHED, "frozen_prefix")}
     assert want <= pairs
     assert all(a in [*E3_ARMS, MATCHED] and b in [*E3_ARMS, MATCHED] for a, b in want)
+
+
+def test_resume_is_refused_when_the_declared_analysis_changed(cfg, inv, tmp_path):
+    ref = {"file": "conf_pipeline/campaigns/declared_v2.json", "sha256": "a" * 64}
+    made = lambda r: _manifest(cfg, inv, tmp_path, config={"declared_analysis": r})  # noqa: E731
+    old, _, _ = K.check_resume(None, made(ref), workers=8, argv=[])
+    _, kind, _ = K.check_resume(old, made(ref), workers=8, argv=[])
+    assert kind == "resumed"
+    with pytest.raises(SystemExit, match="declared_analysis"):
+        K.check_resume(old, made({**ref, "sha256": "b" * 64}), workers=8, argv=[])
+
+
+V2_E3_CONFIG = REPO / "conf_pipeline" / "campaigns" / "e3_mechanism_v2.json"
+
+
+def test_a_campaign_states_the_placeholders_of_the_declared_file_it_names():
+    v2 = K.load_config(V2_E3_CONFIG)
+    on_disk = json.loads((REPO / v2["declared_analysis"]["file"]).read_text(encoding="utf-8"))
+    assert K.check_declared(v2) == on_disk["placeholders"] and on_disk["placeholders"]
+
+
+def test_a_campaign_naming_another_declared_file_or_a_missing_one_is_refused():
+    v2 = K.load_config(V2_E3_CONFIG)
+    ref = v2["declared_analysis"]
+    with pytest.raises(SystemExit, match="conf_pipeline.campaigns.build_v2"):
+        K.check_declared({**v2, "declared_analysis": {**ref, "sha256": "0" * 64}})
+    with pytest.raises(SystemExit, match="conf_pipeline.campaigns.build_v2"):
+        K.check_declared({**v2, "declared_analysis": {**ref, "file": "conf_pipeline/campaigns/nowhere.json"}})
+
+
+def test_a_campaign_without_a_declared_analysis_is_not_checked(cfg):
+    assert "declared_analysis" not in cfg and K.check_declared(cfg) == []
+
+
+def test_the_dry_run_prints_the_open_placeholders_and_refuses_a_stale_hash(tmp_path, capsys, monkeypatch):
+    K.main(["--config", str(V2_E3_CONFIG), "--out-dir", str(tmp_path / "out")])
+    lines = [ln for ln in capsys.readouterr().out.splitlines() if "placeholders" in ln]
+    assert len(lines) == 1 and "headroom" in lines[0]
+    stale = json.loads(V2_E3_CONFIG.read_text(encoding="utf-8"))
+    stale["declared_analysis"]["sha256"] = "0" * 64
+    path = tmp_path / "stale.json"
+    path.write_text(json.dumps(stale), encoding="utf-8")
+
+    def reached(*a, **k):
+        raise AssertionError("the campaign went past the declared-analysis check")
+
+    # the check comes before the inventory: a campaign that skipped it fails here instead of running
+    monkeypatch.setattr(K, "inventory", reached)
+    monkeypatch.setattr(K, "_later_stage", reached)
+    for extra in ([], ["--execute"], ["--stage", "sweep", "--execute"]):
+        with pytest.raises(SystemExit, match="build_v2"):
+            K.main(["--config", str(path), "--out-dir", str(tmp_path / "out2"), *extra])
+    assert not (tmp_path / "out2").exists()

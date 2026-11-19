@@ -1,0 +1,51 @@
+{
+  "schema": 1,
+  "placeholders": [
+    "families",
+    "equivalence.relative",
+    "informative_source",
+    "headroom",
+    "axis_rule"
+  ],
+  "families": [
+    {
+      "name": "real",
+      "campaign": "e3_mechanism_v2",
+      "group": "real",
+      "unit": "block",
+      "metric": "ari",
+      "alternative": "two-sided",
+      "alpha": 0.05,
+      "contrasts": [
+        [
+          "confstream",
+          "frozen_prefix"
+        ],
+        [
+          "confstream",
+          "portfolio_renewal"
+        ],
+        [
+          "frozen_ensemble",
+          "frozen_prefix"
+        ]
+      ]
+    }
+  ],
+  "equivalence": {
+    "absolute": 0.05,
+    "relative": 0.25
+  },
+  "informative_source": {
+    "method": "kmeans",
+    "min_ari": 0.1
+  },
+  "headroom": {
+    "gap": 0.05,
+    "ceiling": 0.9
+  },
+  "axis_rule": {
+    "statement": "The paper keeps algorithm choice as its main axis only if the held-out choice contrast has the same sign in at least min_blocks_same_sign of the real source blocks; otherwise its main axis is what continued tuning adds over prefix tuning and where the gain comes from.",
+    "min_blocks_same_sign": 6
+  }
+}

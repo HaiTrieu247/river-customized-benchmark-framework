@@ -202,6 +202,15 @@
       "require_ok": true
     },
     {
+      "name": "preflight primary contrasts",
+      "module": "conf_pipeline.readings_declared",
+      "args": [
+        "primary",
+        "--out-dir",
+        "conf_pipeline/out/_preflight/e3_mechanism_v2"
+      ]
+    },
+    {
       "name": "preflight full_v2_prefix runs",
       "campaign": "conf_pipeline/campaigns/full_v2_prefix.json",
       "stage": "runs",
@@ -345,6 +354,52 @@
       "override": {
         "name": "preflight_budgets_v2",
         "out_dir": "conf_pipeline/out/_preflight/budgets_v2",
+        "folds": [
+          "covtype",
+          "scale_drift"
+        ],
+        "groups": [
+          {
+            "name": "preflight",
+            "algos": [
+              "DenStream",
+              "CluStream",
+              "HPStreamStableLabels",
+              "RepStream",
+              "DBSTREAM",
+              "STREAMKMeans",
+              "SOStream",
+              "BIRCH",
+              "DenStreamPatchedFast"
+            ],
+            "tuner_seeds": [
+              101
+            ]
+          }
+        ],
+        "protocol": {
+          "n_samples": 3000,
+          "h": 300,
+          "e_size": 4,
+          "e_test": 2,
+          "freeze_after_window": 3
+        },
+        "operational": {
+          "timeout_s": 1800,
+          "workers": 16,
+          "timeout_source": "preflight: a miniature"
+        }
+      },
+      "require_ok": true
+    },
+    {
+      "name": "preflight freeze_v2 runs",
+      "campaign": "conf_pipeline/campaigns/freeze_v2.json",
+      "stage": "runs",
+      "config_name": "preflight_freeze_v2",
+      "override": {
+        "name": "preflight_freeze_v2",
+        "out_dir": "conf_pipeline/out/_preflight/freeze_v2",
         "folds": [
           "covtype",
           "scale_drift"
@@ -674,6 +729,314 @@
       }
     },
     {
+      "name": "freeze_v2 k10",
+      "campaign": "conf_pipeline/campaigns/freeze_v2.json",
+      "stage": "runs",
+      "config_name": "freeze_v2_k10",
+      "override": {
+        "name": "freeze_v2_k10",
+        "out_dir": "conf_pipeline/out/freeze_v2_k10",
+        "folds": [
+          "covtype",
+          "kdd99",
+          "insects_abrupt_balanced",
+          "insects_abrupt_imbalanced",
+          "insects_gradual_balanced",
+          "insects_gradual_imbalanced",
+          "insects_incremental_balanced",
+          "insects_incremental_abrupt_balanced",
+          "insects_incremental_reoccurring_balanced",
+          "electricity",
+          "shuttle",
+          "rialto",
+          "sensor",
+          "scale_drift",
+          "density_drift",
+          "k_drift",
+          "mixed_drift",
+          "static_overlap",
+          "incremental_drift",
+          "evolving"
+        ],
+        "groups": [
+          {
+            "name": "real_five_tuner_seeds",
+            "algos": [
+              "DenStream",
+              "CluStream",
+              "HPStreamStableLabels",
+              "RepStream",
+              "DBSTREAM",
+              "STREAMKMeans",
+              "SOStream",
+              "BIRCH",
+              "DenStreamPatchedFast"
+            ],
+            "folds": [
+              "covtype",
+              "kdd99",
+              "insects_abrupt_balanced",
+              "insects_abrupt_imbalanced",
+              "insects_gradual_balanced",
+              "insects_gradual_imbalanced",
+              "insects_incremental_balanced",
+              "insects_incremental_abrupt_balanced",
+              "insects_incremental_reoccurring_balanced",
+              "electricity",
+              "shuttle",
+              "rialto",
+              "sensor"
+            ],
+            "tuner_seeds": [
+              101,
+              102,
+              103,
+              104,
+              105
+            ]
+          },
+          {
+            "name": "generated_ten_realisations",
+            "algos": [
+              "DenStream",
+              "CluStream",
+              "HPStreamStableLabels",
+              "RepStream",
+              "DBSTREAM",
+              "STREAMKMeans",
+              "SOStream",
+              "BIRCH",
+              "DenStreamPatchedFast"
+            ],
+            "folds": [
+              "scale_drift",
+              "density_drift",
+              "k_drift",
+              "mixed_drift",
+              "static_overlap",
+              "incremental_drift",
+              "evolving"
+            ],
+            "tuner_seeds": [
+              101,
+              102,
+              103,
+              104,
+              105,
+              106,
+              107,
+              108,
+              109,
+              110
+            ]
+          }
+        ],
+        "protocol": {
+          "freeze_after_window": 10
+        }
+      }
+    },
+    {
+      "name": "freeze_v2 k40",
+      "campaign": "conf_pipeline/campaigns/freeze_v2.json",
+      "stage": "runs",
+      "config_name": "freeze_v2_k40",
+      "override": {
+        "name": "freeze_v2_k40",
+        "out_dir": "conf_pipeline/out/freeze_v2_k40",
+        "folds": [
+          "covtype",
+          "kdd99",
+          "insects_abrupt_balanced",
+          "insects_abrupt_imbalanced",
+          "insects_gradual_imbalanced",
+          "insects_incremental_balanced",
+          "insects_incremental_abrupt_balanced",
+          "insects_incremental_reoccurring_balanced",
+          "rialto",
+          "sensor",
+          "scale_drift",
+          "density_drift",
+          "k_drift",
+          "mixed_drift",
+          "static_overlap",
+          "incremental_drift",
+          "evolving"
+        ],
+        "groups": [
+          {
+            "name": "real_five_tuner_seeds",
+            "algos": [
+              "DenStream",
+              "CluStream",
+              "HPStreamStableLabels",
+              "RepStream",
+              "DBSTREAM",
+              "STREAMKMeans",
+              "SOStream",
+              "BIRCH",
+              "DenStreamPatchedFast"
+            ],
+            "folds": [
+              "covtype",
+              "kdd99",
+              "insects_abrupt_balanced",
+              "insects_abrupt_imbalanced",
+              "insects_gradual_imbalanced",
+              "insects_incremental_balanced",
+              "insects_incremental_abrupt_balanced",
+              "insects_incremental_reoccurring_balanced",
+              "rialto",
+              "sensor"
+            ],
+            "tuner_seeds": [
+              101,
+              102,
+              103,
+              104,
+              105
+            ]
+          },
+          {
+            "name": "generated_ten_realisations",
+            "algos": [
+              "DenStream",
+              "CluStream",
+              "HPStreamStableLabels",
+              "RepStream",
+              "DBSTREAM",
+              "STREAMKMeans",
+              "SOStream",
+              "BIRCH",
+              "DenStreamPatchedFast"
+            ],
+            "folds": [
+              "scale_drift",
+              "density_drift",
+              "k_drift",
+              "mixed_drift",
+              "static_overlap",
+              "incremental_drift",
+              "evolving"
+            ],
+            "tuner_seeds": [
+              101,
+              102,
+              103,
+              104,
+              105,
+              106,
+              107,
+              108,
+              109,
+              110
+            ]
+          }
+        ],
+        "protocol": {
+          "freeze_after_window": 40
+        }
+      }
+    },
+    {
+      "name": "freeze_v2 k60",
+      "campaign": "conf_pipeline/campaigns/freeze_v2.json",
+      "stage": "runs",
+      "config_name": "freeze_v2_k60",
+      "override": {
+        "name": "freeze_v2_k60",
+        "out_dir": "conf_pipeline/out/freeze_v2_k60",
+        "folds": [
+          "covtype",
+          "kdd99",
+          "insects_abrupt_imbalanced",
+          "insects_gradual_imbalanced",
+          "insects_incremental_abrupt_balanced",
+          "insects_incremental_reoccurring_balanced",
+          "rialto",
+          "sensor",
+          "scale_drift",
+          "density_drift",
+          "k_drift",
+          "mixed_drift",
+          "static_overlap",
+          "incremental_drift",
+          "evolving"
+        ],
+        "groups": [
+          {
+            "name": "real_five_tuner_seeds",
+            "algos": [
+              "DenStream",
+              "CluStream",
+              "HPStreamStableLabels",
+              "RepStream",
+              "DBSTREAM",
+              "STREAMKMeans",
+              "SOStream",
+              "BIRCH",
+              "DenStreamPatchedFast"
+            ],
+            "folds": [
+              "covtype",
+              "kdd99",
+              "insects_abrupt_imbalanced",
+              "insects_gradual_imbalanced",
+              "insects_incremental_abrupt_balanced",
+              "insects_incremental_reoccurring_balanced",
+              "rialto",
+              "sensor"
+            ],
+            "tuner_seeds": [
+              101,
+              102,
+              103,
+              104,
+              105
+            ]
+          },
+          {
+            "name": "generated_ten_realisations",
+            "algos": [
+              "DenStream",
+              "CluStream",
+              "HPStreamStableLabels",
+              "RepStream",
+              "DBSTREAM",
+              "STREAMKMeans",
+              "SOStream",
+              "BIRCH",
+              "DenStreamPatchedFast"
+            ],
+            "folds": [
+              "scale_drift",
+              "density_drift",
+              "k_drift",
+              "mixed_drift",
+              "static_overlap",
+              "incremental_drift",
+              "evolving"
+            ],
+            "tuner_seeds": [
+              101,
+              102,
+              103,
+              104,
+              105,
+              106,
+              107,
+              108,
+              109,
+              110
+            ]
+          }
+        ],
+        "protocol": {
+          "freeze_after_window": 60
+        }
+      }
+    },
+    {
       "name": "e8_factorial runs",
       "campaign": "conf_pipeline/campaigns/e8_factorial.json",
       "stage": "runs"
@@ -731,6 +1094,16 @@
       ]
     },
     {
+      "name": "primary contrasts (e3_mechanism_v2)",
+      "module": "conf_pipeline.readings_declared",
+      "blocking": false,
+      "args": [
+        "primary",
+        "--out-dir",
+        "conf_pipeline/out/e3_mechanism_v2"
+      ]
+    },
+    {
       "name": "replay on common windows",
       "module": "conf_pipeline.readings_v2",
       "blocking": false,
@@ -772,6 +1145,23 @@
         "factors",
         "--out-dir",
         "conf_pipeline/out/e8_factorial"
+      ]
+    },
+    {
+      "name": "freeze points",
+      "module": "conf_pipeline.readings_v2",
+      "blocking": false,
+      "args": [
+        "freeze",
+        "--online",
+        "conf_pipeline/out/e3_mechanism_v2",
+        "--dirs",
+        "10=conf_pipeline/out/freeze_v2_k10",
+        "20=conf_pipeline/out/e3_mechanism_v2",
+        "40=conf_pipeline/out/freeze_v2_k40",
+        "60=conf_pipeline/out/freeze_v2_k60",
+        "--out",
+        "conf_pipeline/out/e3_mechanism_v2"
       ]
     },
     {

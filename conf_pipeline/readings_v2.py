@@ -4,7 +4,9 @@
     python -m conf_pipeline.readings_v2 scaling   --rolling .../full_v2 --prefix .../full_v2_prefix
     python -m conf_pipeline.readings_v2 criterion --silhouette .../full_v2 --signals .../signals_v2
     python -m conf_pipeline.readings_v2 factors   --out-dir conf_pipeline/out/e8_factorial
-    python -m conf_pipeline.readings_v2 budgets   --dirs ec20_10=.../budgets_v2_ec20_10 ... --out DIR
+    python -m conf_pipeline.readings_v2 budgets   --dirs ec20_10=.../e3_mechanism_v2 ec15_7=... --out DIR
+    python -m conf_pipeline.readings_v2 freeze    --online .../e3_mechanism_v2 --dirs 10=.../freeze_v2_k10 \
+        20=.../e3_mechanism_v2 40=... 60=... --out DIR
 
 Each writes CSV tables and a short markdown under ``<out-dir>/report/readings_v2/<name>/`` and reads only
 ``runs.jsonl``, ``windows.jsonl`` and the member and shadow logs. The functions take data frames, so the
@@ -20,6 +22,10 @@ tests state each rule on a table small enough to check by hand.
   held out, so no criterion is chosen with the ARI of the stream it is read on.
 - ``factors`` (point 8): the mean of online minus frozen-prefix at each level of each design factor, with a
   percentile interval over the realisations, and the stationary controls beside them.
+- ``freeze``: online minus the frozen arm at several freeze points, the protocol's among them, on each
+  point's own region, on one region after the latest freeze, and by windows since the freeze; a sensitivity
+  of the frozen regime, never a way to choose its freeze. Each frozen run must share the online run's
+  predictions through its freeze (``prefix``).
 """
 from __future__ import annotations
 
@@ -253,6 +259,113 @@ def stationary_controls(runs: pd.DataFrame, n_boot: int = 2000) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
+# --- the freeze point of the frozen regime (sensitivity) ------------------------------------------------
+
+WINDOW_COLS = [*KEY, "window", "lag_ari_win", "lag_pred_sha"]
+#: Windows after the freeze, in blocks: the first a decision taken after the freeze can reach is k + 2.
+AFTER_FREEZE_BLOCKS: tuple[tuple[int, int | None], ...] = ((2, 10), (11, 20), (21, 40), (41, None))
+
+
+def arm_windows(out_dir: Path, arm: str) -> pd.DataFrame:
+    """``WINDOW_COLS`` of every window row of ``arm`` in ``out_dir`` (read line by line: the file is large)."""
+    rows = [{c: r.get(c) for c in WINDOW_COLS} for r in C.read_jsonl(Path(out_dir) / "windows.jsonl")
+            if r.get("kind") == "window" and r.get("arm") == arm]
+    w = pd.DataFrame(rows, columns=WINDOW_COLS)
+    return w.drop_duplicates([*KEY, "window"], keep="last").reset_index(drop=True)
+
+
+def _block(d: int) -> str | None:
+    for lo, hi in AFTER_FREEZE_BLOCKS:
+        if d >= lo and (hi is None or d <= hi):
+            return f"{lo}-{hi}" if hi is not None else f"{lo}+"
+    return None
+
+
+def _groups_of(cells: pd.DataFrame, value: str, by: list[str], n_boot: int = 2000) -> pd.DataFrame:
+    """Per ``by`` + stream group: streams and algorithms averaged within a seed (a realisation on a synthetic
+    stream), then the mean over seeds with the interval that redraws them."""
+    c = cells.assign(group=cells["fold"].map(C.stream_group))
+    rows = []
+    for key, g in c.groupby([*by, "group"], sort=True):
+        per_seed = g.groupby("seed")[value].mean()
+        lo, hi = interval(per_seed, n_boot)
+        rows.append({**dict(zip([*by, "group"], key)), value: float(per_seed.mean()), "low": lo, "high": hi,
+                     "n_seeds": int(len(per_seed)), "n_cells": int(g[["algo", "fold"]].drop_duplicates().shape[0])})
+    return pd.DataFrame(rows, columns=[*by, "group", value, "low", "high", "n_seeds", "n_cells"])
+
+
+def freeze_tables(online: pd.DataFrame, frozen: dict[int, pd.DataFrame], min_tail: int = 10,
+                  n_boot: int = 2000) -> dict[str, pd.DataFrame]:
+    """The online arm against the frozen arm at each freeze point ``k`` (``frozen``: k -> its window rows).
+
+    A frozen run follows the online one through window k + 1 (the lagged reading scores window k + 1 with the
+    model named after k under both regimes), so ``prefix`` counts the windows up to k + 1 whose predictions
+    differ (``lag_pred_sha``): any is a run that parted early. ``cells``: per (k, algo, fold, seed), online,
+    frozen and their difference averaged over the windows from ``tail_start(k)`` on that both read; a cell
+    with fewer than ``min_tail`` such windows is left out and counted in ``own``'s ``n_short``. ``own`` reads
+    each k on its own region, ``common`` every k on one region after the latest freeze (the cells every k
+    has), ``since_freeze`` the difference by windows after the freeze (``AFTER_FREEZE_BLOCKS``)."""
+    on = online[WINDOW_COLS].rename(columns={"lag_ari_win": "online", "lag_pred_sha": "sha_online"})
+    cells, prefix, since, short = [], [], [], {}
+    paired: dict[int, pd.DataFrame] = {}
+    for k, fr in sorted(frozen.items()):
+        m = on.merge(fr[WINDOW_COLS].rename(columns={"lag_ari_win": "frozen", "lag_pred_sha": "sha_frozen"}),
+                     on=[*KEY, "window"])
+        pre = m[m["window"] <= k + 1]
+        both = pre.dropna(subset=["sha_online", "sha_frozen"])
+        prefix.append({"k": k, "n_windows": int(len(pre)), "n_compared": int(len(both)),
+                       "n_differ": int((both["sha_online"] != both["sha_frozen"]).sum())})
+        tail = m[(m["window"] >= C.tail_start(k))].dropna(subset=["online", "frozen"])
+        tail = tail.assign(gap=tail["online"] - tail["frozen"])
+        n = tail.groupby(KEY).size()
+        keep = n[n >= min_tail].index
+        short[k] = int(m[m["window"] >= C.tail_start(k)][KEY].drop_duplicates().shape[0] - len(keep))
+        tail = tail.set_index(KEY).loc[keep].reset_index() if len(keep) else tail.iloc[0:0]
+        paired[k] = tail
+        g = tail.groupby(KEY)
+        cells.append(pd.DataFrame({"online": g["online"].mean(), "frozen": g["frozen"].mean(),
+                                   "gap": g["gap"].mean(), "n_tail": g.size()}).reset_index().assign(k=k))
+        blk = tail.assign(after_freeze=(tail["window"] - k).map(_block)).dropna(subset=["after_freeze"])
+        since.append(blk.groupby([*KEY, "after_freeze"])["gap"].mean().reset_index().assign(k=k))
+    cells = pd.concat(cells, ignore_index=True) if cells else pd.DataFrame(columns=["k", *KEY, "gap"])
+    cells = cells[["k", *KEY, "online", "frozen", "gap", "n_tail"]]
+    own = _groups_of(cells, "gap", ["k"], n_boot)
+    own["n_short"] = own["k"].map(short)
+    since = pd.concat(since, ignore_index=True) if since else pd.DataFrame(columns=["k", *KEY, "after_freeze", "gap"])
+    since = _groups_of(since, "gap", ["k", "after_freeze"], n_boot)
+    order = {(f"{lo}-{hi}" if hi is not None else f"{lo}+"): i for i, (lo, hi) in enumerate(AFTER_FREEZE_BLOCKS)}
+    since = (since.assign(_o=since["after_freeze"].map(order)).sort_values(["k", "group", "_o"])
+             .drop(columns="_o").reset_index(drop=True))
+    start =C.tail_start(max(frozen)) if frozen else 0
+    every = None
+    for t in paired.values():
+        ks = set(map(tuple, t.loc[t["window"] >= start, KEY].drop_duplicates().itertuples(index=False)))
+        every = ks if every is None else every & ks
+    common = []
+    for k, t in paired.items():
+        t = t[t["window"] >= start]
+        t = t[[tuple(r) in (every or set()) for r in t[KEY].itertuples(index=False)]]
+        g = t.groupby(KEY)
+        common.append(pd.DataFrame({"gap": g["gap"].mean(), "n_windows": g.size()}).reset_index().assign(k=k))
+    common = pd.concat(common, ignore_index=True) if common else pd.DataFrame(columns=["k", *KEY, "gap", "n_windows"])
+    com = _groups_of(common, "gap", ["k"], n_boot)
+    if len(common):
+        com = com.merge(common.assign(group=common["fold"].map(C.stream_group))
+                        .groupby(["k", "group"])["n_windows"].median().reset_index(), on=["k", "group"])
+    com["from_window"] = start
+    return {"cells": cells, "own": own, "common": com, "since_freeze": since, "prefix": pd.DataFrame(prefix)}
+
+
+def frozen_at(out_dir: Path, k: int) -> pd.DataFrame:
+    """The frozen arm's window rows of ``out_dir``, refused unless every frozen run there froze after ``k``."""
+    runs = ok_runs(out_dir)
+    runs = runs[runs["arm"] == FROZEN] if not runs.empty else runs
+    seen = set(runs["freeze_after_window"].dropna().astype(int)) if "freeze_after_window" in runs else set()
+    if seen != {k}:
+        raise SystemExit(f"{out_dir}: the frozen runs froze after {sorted(seen) or 'no window'}, not {k}")
+    return arm_windows(out_dir, FROZEN)
+
+
 # --- quality against cost under the ensemble budgets (point 10) ----------------------------------------
 
 BUDGET_ARMS = (ONLINE, FROZEN, "frozen_prefix_matched")
@@ -371,6 +484,11 @@ def main(argv=None) -> None:
     sp = sub.add_parser("budgets")
     sp.add_argument("--dirs", nargs="+", required=True, metavar="NAME=DIR", help="one out dir per budget")
     sp.add_argument("--out", type=Path, required=True, help="where the table and figures go")
+    sp = sub.add_parser("freeze")
+    sp.add_argument("--online", type=Path, required=True, help="the out dir whose online arm every point pairs with")
+    sp.add_argument("--dirs", nargs="+", required=True, metavar="K=DIR", help="the frozen arm frozen after window K")
+    sp.add_argument("--out", type=Path, required=True, help="where the tables go")
+    sp.add_argument("--min-tail", type=int, default=10, help="windows a cell needs after its freeze")
     a = ap.parse_args(argv)
     if a.command == "replay":
         rep = _save(a.out_dir, "replay", cmd_replay(a.out_dir), [
@@ -399,6 +517,14 @@ def main(argv=None) -> None:
             "Tail ARI against process hours under each ensemble budget (E members, C challengers), per arm and "
             "stream group; the figures are `quality_cost_<group>.png` beside this file."])
         budget_figure(table, rep)
+    elif a.command == "freeze":
+        frozen = {int(k): frozen_at(Path(d), int(k)) for k, d in (x.split("=", 1) for x in a.dirs)}
+        rep = _save(a.out, "freeze", freeze_tables(arm_windows(a.online, ONLINE), frozen, a.min_tail), [
+            "Online minus the frozen arm frozen after window k, the protocol's k = 20 among them; read as a "
+            "sensitivity of the frozen regime, not to choose its freeze. `own`: from window k + 2 on; `common`: "
+            "every k on the windows after the latest freeze, on the cells every k has; `since_freeze`: by windows "
+            "after the freeze; `prefix`: windows up to k + 1 where the frozen run's predictions differ from the "
+            "online run's (expected 0). Intervals redraw the seeds (the realisations on a synthetic stream)."])
     else:
         runs = ok_runs(a.out_dir)
         rep = _save(a.out_dir, "factors", {"effects": factor_effects(paired_gain(runs)),

@@ -8,17 +8,20 @@ A bundle holds:
 
 - ``MANIFEST.json``: every file of the bundle with its size and SHA-256; the framework's and River's
   commits and whether their trees were clean (``manifest.code_provenance``); the Python version; for every
-  out dir, the result files it did not have;
+  out dir, the result files it did not have, whether its runs came from the code released
+  (``code_matches_release``) and whether its campaign named the declared analysis bundled in ``configs/``
+  by that file's hash (``declared_matches_release``; None when nothing is compared);
 - ``environment/packages.txt``: every installed distribution as ``name==version``;
 - ``code/framework.tar`` and ``code/river.tar``: ``git archive HEAD`` of both repositories;
-- ``configs/``: the plan file and every campaign config it runs, derived ones included;
+- ``configs/``: the plan file, every campaign config it runs, derived ones included, and the declared
+  analysis those configs name;
 - ``results/<out dir>/``: the result tables (``runs.jsonl``, ``windows.jsonl``, ``sweep*.jsonl``,
   ``oracle_static.json``, ``environment.jsonl``), the run and campaign manifests, the reports and, with
   ``--logs copy`` (the default), the member, shadow, lifecycle and prediction logs;
 - ``data_checksums.json``: the content hash of every stream each out dir read, from its run manifest;
 - ``runall.jsonl``: the plan's step log, when there is one;
 - ``rebuild.sh``: every reading step of the plan (report, analyze, robustness, selection, followup,
-  readings_v2, identity_audit, repeat) with its paths moved into the bundle; it copies ``results/`` to a
+  readings_v2, readings_declared, identity_audit, repeat) with its paths moved into the bundle; it copies ``results/`` to a
   work dir first, since the bundle is read-only;
 - ``README.md``.
 
@@ -46,7 +49,7 @@ LOG_DIRS = ("members", "shadow", "lifecycle", "predictions")
 #: The modules whose steps only read results and write reports: what ``rebuild.sh`` reruns.
 READER_MODULES = ("conf_pipeline.report", "conf_pipeline.analyze", "conf_pipeline.robustness",
                   "conf_pipeline.selection", "conf_pipeline.followup", "conf_pipeline.readings_v2",
-                  "conf_pipeline.identity_audit", "conf_pipeline.repeat")
+                  "conf_pipeline.readings_declared", "conf_pipeline.identity_audit", "conf_pipeline.repeat")
 
 
 def sha256(path: Path) -> str:
@@ -60,7 +63,8 @@ def sha256(path: Path) -> str:
 def plan_out_dirs(plan_path: Path) -> tuple[list[Path], list[Path]]:
     """The out dirs of a plan, in plan order, once each: every campaign stage's (the preflight's included), and
     every existing dir a module step names with ``--out-dir`` (the data check's); and the configs the campaign
-    stages run, base and derived."""
+    stages run, base and derived, with the declared analysis they name (``declared_analysis.file``, relative
+    to the repository like the plan's other paths)."""
     from . import campaign as K
     from . import runall
 
@@ -69,8 +73,10 @@ def plan_out_dirs(plan_path: Path) -> tuple[list[Path], list[Path]]:
     for step in plan["steps"]:
         if "campaign" in step:
             cfg_path = runall.step_config(plan, step)
-            candidates = [Path(K.load_config(cfg_path)["out_dir"])]
-            for c in (Path(step["campaign"]), cfg_path):
+            cfg = K.load_config(cfg_path)
+            candidates = [Path(cfg["out_dir"])]
+            declared = [Path(cfg["declared_analysis"]["file"])] if cfg.get("declared_analysis") else []
+            for c in (Path(step["campaign"]), cfg_path, *declared):
                 if c not in configs:
                     configs.append(c)
         elif step.get("module") == "conf_pipeline.release":
@@ -215,6 +221,9 @@ def _write(into: Path, out_dirs, keys, prov, why, plan_path, configs, extra, log
         plan = runall.load_plan(plan_path)
     into.mkdir(parents=True)
     names, report = {}, {}
+    # every file that goes to configs/, by its name there: a dir's campaign names its declared analysis by
+    # file and hash, compared below with the file of that name in the bundle
+    bundled = {Path(c).name: sha256(Path(c)) for c in configs if Path(c).is_file()}
     for d, key in zip(out_dirs, keys):
         d = Path(d)
         names[str(d)] = key
@@ -229,10 +238,18 @@ def _write(into: Path, out_dirs, keys, prov, why, plan_path, configs, extra, log
         run_code = None
         if (d / "manifest.json").exists():
             run_code = (json.loads((d / "manifest.json").read_text(encoding="utf-8")).get("code") or {}).get("code_sha256")
+        declared = None
+        if (d / "campaign" / "manifest.json").exists():
+            campaign = json.loads((d / "campaign" / "manifest.json").read_text(encoding="utf-8"))
+            declared = (campaign.get("config") or {}).get("declared_analysis")
+        declared_name = Path(declared.get("file") or "").name if declared else None
         report[key] = {"source": str(d), "absent": absent,
                        "logs": logs if any((d / s).is_dir() for s in LOG_DIRS) else "none in the dir",
                        "run_code_sha256": run_code,
-                       "code_matches_release": None if run_code is None else run_code == prov.get("code_sha256")}
+                       "code_matches_release": None if run_code is None else run_code == prov.get("code_sha256"),
+                       "declared_sha256": declared.get("sha256") if declared else None,
+                       "declared_matches_release": (None if declared_name not in bundled
+                                                    else bundled[declared_name] == declared.get("sha256"))}
     sums = {}
     for d, key in zip(out_dirs, keys):
         mf = Path(d) / "manifest.json"
@@ -323,7 +340,10 @@ def _readme(prov: dict, report: dict, archives: dict, why: str | None) -> str:
     for name, r in report.items():
         code = {True: "same code as this release", False: "other code than this release",
                 None: "code not recorded"}[r["code_matches_release"]]
-        lines.append(f"- `results/{name}/` from `{r['source']}`; {code}; logs: {r['logs']}; absent: "
+        declared = {True: "declared analysis as bundled in configs/",
+                    False: "another declared analysis than the one bundled in configs/",
+                    None: "declared analysis not compared"}[r["declared_matches_release"]]
+        lines.append(f"- `results/{name}/` from `{r['source']}`; {code}; {declared}; logs: {r['logs']}; absent: "
                      + (", ".join(r["absent"]) if r["absent"] else "none"))
     lines += ["", "## Code archives", ""]
     lines += [f"- {k}: {'code/' + k + '.tar' if v else 'not written (no git checkout)'}" for k, v in archives.items()] or [

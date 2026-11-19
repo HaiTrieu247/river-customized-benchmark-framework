@@ -122,6 +122,88 @@ def test_a_budget_reads_quality_and_hours_per_arm_and_stream_group():
     assert ("frozen_prefix", "param_drift") not in t.index                           # no run: no row, no zero
 
 
+def _win(cell, values, sha=None):
+    """Window rows 1..len(values) of one (algo, fold, seed) cell; ``sha`` defaults to one per window."""
+    a, f, s = cell
+    return pd.DataFrame([(a, f, s, t, v, (sha or {}).get(t, f"p{t}")) for t, v in enumerate(values, start=1)],
+                        columns=["algo", "fold", "seed", "window", "lag_ari_win", "lag_pred_sha"])
+
+
+def _frozen(online, k, after, sha=None):
+    """``online`` up to window k+1 (the shared prefix), ``after`` from k+2 on."""
+    v = [x if t <= k + 1 else after for t, x in enumerate(online, start=1)]
+    s = {t: f"f{t}" for t in range(k + 2, len(online) + 1)}
+    s.update(sha or {})
+    return v, s
+
+
+def test_a_freeze_point_is_read_from_two_windows_after_it_against_the_online_arm():
+    cell = ("A", "covtype", 101)
+    on = [0.5] * 30
+    fv, fs = _frozen(on, 10, 0.3)
+    t = RV.freeze_tables(_win(cell, on), {10: _win(cell, fv, fs)}, min_tail=10)
+    own = t["cells"].set_index("k").loc[10]
+    assert own["gap"] == pytest.approx(0.2) and own["n_tail"] == 19          # windows 12..30
+    assert (own["online"], own["frozen"]) == (pytest.approx(0.5), pytest.approx(0.3))
+    p = t["prefix"].set_index("k").loc[10]
+    assert (p["n_windows"], p["n_differ"]) == (11, 0)                            # windows 1..11 shared
+
+
+def test_a_frozen_run_that_parts_from_online_before_its_freeze_is_counted():
+    cell = ("A", "covtype", 101)
+    on = [0.5] * 30
+    fv, fs = _frozen(on, 10, 0.3, sha={5: "other"})
+    p = RV.freeze_tables(_win(cell, on), {10: _win(cell, fv, fs)}, min_tail=10)["prefix"].set_index("k").loc[10]
+    assert p["n_differ"] == 1
+
+
+def test_a_cell_with_too_short_a_tail_is_left_out_and_counted():
+    long_, short = ("A", "covtype", 101), ("A", "electricity", 101)
+    on_l, on_s = [0.5] * 30, [0.5] * 18
+    fl, sl = _frozen(on_l, 10, 0.3)
+    fs_, ss = _frozen(on_s, 10, 0.1)                                              # tail 12..18: 7 windows
+    t = RV.freeze_tables(pd.concat([_win(long_, on_l), _win(short, on_s)]),
+                         {10: pd.concat([_win(long_, fl, sl), _win(short, fs_, ss)])}, min_tail=10)
+    assert t["cells"]["fold"].tolist() == ["covtype"]
+    own = t["own"].set_index(["k", "group"]).loc[(10, "real")]
+    assert own["gap"] == pytest.approx(0.2) and own["n_cells"] == 1 and own["n_short"] == 1
+
+
+def test_every_freeze_point_is_also_read_on_one_region_after_the_latest_freeze():
+    cell = ("A", "covtype", 101)
+    on = [0.5] * 40
+    f10, s10 = _frozen(on, 10, 0.3)
+    f20, s20 = _frozen(on, 20, 0.4)
+    t = RV.freeze_tables(_win(cell, on), {10: _win(cell, f10, s10), 20: _win(cell, f20, s20)}, min_tail=10)
+    c = t["common"].set_index(["k", "group"])
+    assert c.loc[(10, "real"), "gap"] == pytest.approx(0.2) and c.loc[(20, "real"), "gap"] == pytest.approx(0.1)
+    assert c.loc[(10, "real"), "from_window"] == 22 == c.loc[(20, "real"), "from_window"]
+    assert c.loc[(10, "real"), "n_windows"] == 19                                 # windows 22..40
+
+
+def test_the_gap_is_also_read_by_windows_since_the_freeze():
+    cell = ("A", "covtype", 101)
+    on = [0.5] * 30
+    fv = [0.5] * 11 + [0.4] * 9 + [0.2] * 10                                      # 12..20 then 21..30
+    fs = {t: f"f{t}" for t in range(12, 31)}
+    s = RV.freeze_tables(_win(cell, on), {10: _win(cell, fv, fs)}, min_tail=10)["since_freeze"]
+    s = s.set_index(["k", "group", "after_freeze"])["gap"]
+    assert s.loc[(10, "real", "2-10")] == pytest.approx(0.1) and s.loc[(10, "real", "11-20")] == pytest.approx(0.3)
+
+
+def test_the_groups_average_streams_within_a_seed_then_redraw_the_seeds():
+    rows_on, rows_fr = [], []
+    for seed, after in ((101, 0.3), (102, 0.1)):
+        cell = ("A", "covtype", seed)
+        on = [0.5] * 30
+        fv, fs = _frozen(on, 10, after)
+        rows_on.append(_win(cell, on))
+        rows_fr.append(_win(cell, fv, fs))
+    own = RV.freeze_tables(pd.concat(rows_on), {10: pd.concat(rows_fr)}, min_tail=10)["own"]
+    r = own.set_index(["k", "group"]).loc[(10, "real")]
+    assert r["gap"] == pytest.approx(0.3) and r["n_seeds"] == 2 and r["low"] <= r["gap"] <= r["high"]
+
+
 def test_a_budget_read_from_e3s_dir_ignores_its_other_arms():
     rows = [("A", "covtype", 101, arm, 20, 10, ari, 3600.0)
             for arm, ari in (("confstream", 0.5), ("frozen_prefix", 0.3), ("frozen_prefix_matched", 0.4),

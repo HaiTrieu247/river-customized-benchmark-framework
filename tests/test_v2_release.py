@@ -260,3 +260,61 @@ def test_each_dir_says_whether_its_runs_came_from_the_code_released(tmp_path, mo
     b = RL.build([Path("conf_pipeline/out/full_v2")], tmp_path / "b", provenance=PROV, code_archives=False)
     entry = json.loads((b / "MANIFEST.json").read_text())["out_dirs"]["full_v2"]
     assert entry["run_code_sha256"] == "old" and entry["code_matches_release"] is False
+
+
+# --- found by the review of the declared analysis (plan 1 of 2026-11-19) -------------------------------
+
+def _declared_plan(tmp_path):
+    """A plan like v2_all.json since the declared analysis: a campaign whose config names the declared file
+    by its hash, and the primary reading on the campaign's dir."""
+    from conf_pipeline import campaign as K
+
+    declared = tmp_path / "conf_pipeline" / "campaigns" / "declared_v2.json"
+    declared.parent.mkdir(parents=True)
+    declared.write_text('{"schema": 1, "placeholders": [], "families": []}\n')
+    ref = {"file": "conf_pipeline/campaigns/declared_v2.json", "sha256": RL.sha256(declared)}
+    base = json.loads((Path(K.__file__).parent / "campaigns" / "e3_mechanism.json").read_text())
+    cfg = tmp_path / "e3_mechanism_v2.json"
+    cfg.write_text(json.dumps({**base, "out_dir": "conf_pipeline/out/e3_mechanism_v2", "declared_analysis": ref}))
+    plan = {"name": "p", "state_dir": str(tmp_path / "state"), "steps": [
+        {"name": "e3 runs", "campaign": str(cfg), "stage": "runs"},
+        {"name": "primary contrasts (e3_mechanism_v2)", "module": "conf_pipeline.readings_declared",
+         "blocking": False, "args": ["primary", "--out-dir", "conf_pipeline/out/e3_mechanism_v2"]}]}
+    path = tmp_path / "plan.json"
+    path.write_text(json.dumps(plan))
+    return path, ref
+
+
+def _name_declared(d: Path, ref) -> None:
+    (d / "campaign").mkdir(exist_ok=True)
+    (d / "campaign" / "manifest.json").write_text(json.dumps({"config": {"declared_analysis": ref}}))
+
+
+def test_the_bundle_holds_the_declared_file_and_reruns_the_primary_reading(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    path, ref = _declared_plan(tmp_path)
+    _name_declared(_out_dir(tmp_path, "e3_mechanism_v2"), ref)
+    dirs, configs = RL.plan_out_dirs(path)
+    assert dirs == [Path("conf_pipeline/out/e3_mechanism_v2")]
+    assert Path("conf_pipeline/campaigns/declared_v2.json") in configs
+    bundle = RL.build(dirs, tmp_path / "bundle", plan_path=path, configs=configs, provenance=PROV,
+                      code_archives=False)
+    m = json.loads((bundle / "MANIFEST.json").read_text())
+    assert m["files"]["configs/declared_v2.json"]["sha256"] == ref["sha256"]
+    sh = (bundle / "rebuild.sh").read_text()
+    assert 'python -m conf_pipeline.readings_declared primary --out-dir "$WORK/e3_mechanism_v2" || failed=' in sh
+    entry = m["out_dirs"]["e3_mechanism_v2"]
+    assert entry["declared_sha256"] == ref["sha256"] and entry["declared_matches_release"] is True
+
+
+def test_each_dir_says_whether_its_campaign_named_the_bundled_declared_file(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    path, ref = _declared_plan(tmp_path)
+    _name_declared(_out_dir(tmp_path, "e3_mechanism_v2"), {**ref, "sha256": "0" * 64})
+    _out_dir(tmp_path, "full_v2")                       # no campaign manifest: nothing to compare
+    dirs, configs = RL.plan_out_dirs(path)
+    b = RL.build([*dirs, Path("conf_pipeline/out/full_v2")], tmp_path / "b", plan_path=path, configs=configs,
+                 provenance=PROV, code_archives=False)
+    out = json.loads((b / "MANIFEST.json").read_text())["out_dirs"]
+    assert out["e3_mechanism_v2"]["declared_matches_release"] is False
+    assert out["full_v2"]["declared_sha256"] is None and out["full_v2"]["declared_matches_release"] is None

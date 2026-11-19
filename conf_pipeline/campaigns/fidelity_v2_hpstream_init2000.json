@@ -88,5 +88,9 @@
     "timeout_s": 172800,
     "workers": 16,
     "timeout_source": "48 h, twice e3_mechanism.json's projection for its longest job; to be replaced by the measurement of the pre-lock smoke (spec 2026-11-12, section 6.3)"
+  },
+  "declared_analysis": {
+    "file": "conf_pipeline/campaigns/declared_v2.json",
+    "sha256": "32b3201706f6dbc41d8d9d109e379e5e804321cd3b9f48ae08f4377a55d2a788"
   }
 }

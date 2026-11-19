@@ -1,0 +1,130 @@
+# Các thay đổi pipeline trước khi khoá code (ECML 2027)
+
+Ngày 19/11/2026. Nguồn: `docs/ECML2027_WEAKNESSES_AND_PLAN.md` (gói việc 1, 2, 4 và mục 6.1) và một lượt
+đọc code chỉ để lập kế hoạch (không sửa file nào). Tài liệu này là bản thiết kế chung; mỗi kế hoạch thực hiện
+trong `docs/superpowers/plans/2026-11-19-prelock-plan-*.md` bám vào một phần của nó. Chỗ đánh dấu
+**[xác nhận]** là quyết định của tác giả; code chỉ phơi tham số và ghi giá trị vào manifest.
+
+## 0. Ràng buộc chung
+
+- Không sửa cây `river/` (`AGENTS.md`).
+- File campaign được sinh từ `conf_pipeline/campaigns/build_v2.py`, không sửa tay;
+  `tests/test_v2_campaign_files.py` kiểm file trên đĩa khớp bộ sinh.
+- Job lỗi hoặc quá thời gian không chạy lại; campaign từ chối resume khi bất kỳ file `.py` nào dưới
+  `benchmark/` hay `conf_pipeline/` đổi. Mọi thứ dưới đây phải xong trước commit khoá.
+- Giá trị là quyết định nghiên cứu thì là tham số, mặc định ghi rõ là giá trị tạm, và được ghi vào manifest.
+- Mỗi thay đổi có test; chạy bằng `PYTHONHASHSEED=0 .venv/bin/python -m pytest`.
+- Commit chỉ khi tác giả bảo.
+
+## 1. Những điều lượt đọc code phát hiện
+
+1. Chỉ một phép đọc của `full_v2` chặn kế hoạch: `challenger timing audit`. `partition identity on the run`
+   không chặn.
+2. Cả 20 bước đọc và báo cáo hiện đứng sau campaign cuối cùng. Nếu các campaign ngân sách bị cắt giữa chừng
+   thì chưa phép đọc nào chạy.
+3. `release.RESULT_FILES` không chép `label_reach.jsonl`. `protocol.equivalence_margin` có trong manifest
+   nhưng không bộ đọc nào kiểm nó.
+4. Phép kiểm đổi dấu chính xác hai phía không thể cho p nhỏ hơn 2/2ⁿ: 0,0156 với 7 khối, 0,125 với 4 luồng
+   drift tham số, 0,25 với 3 luồng tổng hợp khác. Ở mức luồng, hai nhóm tổng hợp không bao giờ bác bỏ được.
+5. `manifest.build` chỉ cho một `lam` cho mỗi thư mục kết quả, nên nhóm chạy với λ = 0,05 cần thư mục riêng.
+6. `lam = 0.05` là mặc định của `EnsembleConfig`; giao thức thay nó bằng `C.lambda_for`
+   (1/round(`half_life_frac` × số cửa sổ): 0,1 với 100 cửa sổ, 0,25 trên Electricity, 0,5 trên INSECTS
+   gradual). Độ rộng lấy mẫu co theo từng thế hệ con, không theo cửa sổ.
+7. `selection.LOBO_PRIMARY` là cách chọn theo scaled default; bài chính viết theo default.
+8. Sáu luồng tĩnh của `e8_factorial` (`fd_stationary_*`, `stationary_k4`, `stationary_k10`) thuộc nhóm
+   `other_synth` nên được chuẩn hoá theo cửa sổ, trong khi 48 luồng drift sinh đồng bộ với chúng thuộc nhóm
+   `param_drift` và giữ toạ độ gốc (`C.stream_scaling_of`). Đối chứng tĩnh vì thế khác luồng drift cả ở tiền xử
+   lý. **[xác nhận]** quy tắc scaling cho các đối chứng; nếu đổi thì thuộc việc N.
+9. Các thủ tục cơ chế không rẽ nhánh từ một trạng thái đã lưu: mỗi thủ tục chạy lại đoạn đầu, và việc chúng
+   trùng nhau tới hết cửa sổ 20 được kiểm trên log bằng mã băm dự đoán (`followup prefix-identity`). Bài phải
+   viết đúng như vậy (đã sửa trong bản thảo).
+10. Phép tách seed của `selection` vẫn mặc định seed 1 so với 2–3; với seed 101–105 và 10 bản sinh của v2 thì
+    phép tách này chưa được định nghĩa. Gộp vào việc F hoặc bỏ phép đọc đó.
+
+## 2. Các việc
+
+Cỡ: S dưới nửa ngày, M khoảng một ngày, L vài ngày (ước cho người làm).
+
+| Việc | Nội dung | File chính | Hệ quả lên số job hoặc số bước | Cỡ |
+|---|---|---|---|---|
+| A | Đổi thứ tự: `full_v2`, `e3_mechanism_v2`, `e8_factorial`, `freeze_v2_k*`, `full_v2_prefix`, `signals_v2`, `fidelity_v2_*`, rồi năm `budgets_v2_*`. Mỗi phép đọc được đặt ngay sau campaign cuối cùng mà nó đọc. Thêm trường `phase` và `runall --phase prelock`. Bảng chất lượng theo chi phí ghi thêm `workers`, `cpu_model` và cờ `comparable`, vì e3 và các ngân sách sẽ chạy cách nhau nhiều tuần. | `build_v2.plan()`, `runall.py`, `readings_v2.budget_table` | 57 bước thành khoảng 74 khi đủ mọi việc | S |
+| B | Mốc k-means theo cửa sổ cho cả 13 luồng thật, ghi vào `conf_pipeline/out/full_v2` (nơi `robustness` tìm), theo h, giới hạn điểm và scaling của giao thức. Thêm file vào `release.RESULT_FILES`. `robustness.reach_table` đang mặc định vùng chấm từ 20, v2 là 22. Phép đọc `sources`: theo khối nguồn, mốc trung bình, cờ vượt ngưỡng, số nguồn đạt. | `build_v2.plan()`, `label_reach.py`, `release.py`, `readings_declared.py` | 1 bước thay 1 bước | S |
+| C | File khai báo phân tích `campaigns/declared_v2.json` do `build_v2` sinh; mỗi campaign ghi `declared_analysis: {file, sha256}`; resume bị từ chối khi nó đổi. Module `declared.py` (nạp, kiểm mã băm với manifest, từ chối giá trị khác khai báo) và `inference.py` (đổi dấu chính xác, khoảng t, sai số chuẩn). Phép đọc `primary`: các so sánh chính ở mức khối, Holm trong từng họ, in mọi giá trị theo khối. | `build_v2.py`, `campaign.check_resume`, `declared.py`, `inference.py`, `readings_declared.py` | mọi file campaign đổi mã băm; thêm 1 bước | M |
+| D | Điểm chuẩn hoá trong khối nguồn, (Q − Q ngẫu nhiên)/(Q tốt nhất − Q ngẫu nhiên). Dùng cho phép đọc tương đương (`--scale absolute|normalised`, `--relative-margin`) và cho chọn thuật toán trên nguồn giữ riêng (`--lobo-score`, `--lobo-comparator`); in thuật toán được chọn ở từng lần gập. | `analysis_support.py`, `followup.py`, `selection.py` | không | M |
+| E | Quy tắc dư địa cho các so sánh cơ chế: thêm tập con `headroom` cạnh `all` và bảng `headroom_pairs`; cờ `--headroom-gap`, `--headroom-ceiling`, kiểm với file khai báo. Rủi ro: bộ lọc đặt điều kiện trên chính tổng mà các so sánh cộng lại; cần thêm lựa chọn lọc trên một phần seed và đọc trên phần còn lại. | `report.contrast_tables`, `report.write_contrasts` | không | S |
+| F | Mức trần cho τ: τ giữa hai nửa seed trong cùng một chế độ, theo luồng. Ô chỉ có một lần chạy ghi "no replicate". | `robustness.py` | không | S |
+| G | Hiệu ghép cặp theo seed kèm sai số chuẩn (`se`, `n_replicates`, `replicate_status`); dải nhiễu giữ làm cột phụ. Hiệu ứng theo thuật toán và phép bỏ lần lượt từng thuật toán. | `analysis_support.aggregate_contrast`, `analyze.py`, `followup.py`, `readings_v2.py` | không | M |
+| H | Static reference chọn trên các khối 5 cửa sổ xen kẽ và đọc trên phần còn lại; biến thể không có ứng viên lấy từ tune liên tục. Luồng có vùng chấm quá ngắn được đếm và loại. | `robustness.py`, `readings_declared.py` | thêm 1 bước | S–M |
+| I | Bộ đọc cho ba thư mục `fidelity_v2_*` (`readings_v2 variant --base --variant --differs-in`), dùng lại cho L và M. `lag_ari_all_win` vào `report`. | `readings_v2.py`, `report.py`, `analysis_support.METRICS` | thêm 3 bước | S–M |
+| J | Các nhánh cơ chế trên một phần luồng nhân tố: cho phép mỗi nhóm của campaign có danh sách `arms` riêng; nhóm thứ hai trong `e8_factorial`. Thêm `frozen_reinit` vào `e3_mechanism_v2` chỉ là đổi cấu hình. Campaign thăm dò dư địa `headroom_probe_v2` chạy trên bản chọn (data seed 1000) nên không nhìn bản đánh giá nào. | `campaign.run_argv`, `campaign.check_config`, `build_v2.py` | ví dụ abrupt × 4 cơ chế × {overlap, noise} + 2 đối chứng: +2 700 job; `frozen_reinit`: +1 215 | M |
+| K | Bộ giữ lại 5 và 10 mô hình: thêm `frozen_ensemble`, `portfolio_renewal` vào hai ngân sách `ec5_2`, `ec10_5`. | `build_v2.plan()`, `readings_v2.BUDGET_ARMS` | +4 860 job | S |
+| L | Nhóm chạy với λ = 0,05: campaign `lam_v2` (thư mục riêng), đọc bằng bộ đọc của I so với nhánh tune liên tục của `e8_factorial`. | `build_v2.py`, `run.py` (ghi `lam_rule`) | 24 luồng có thay đổi muộn: +2 160 job | S |
+| M | Mô hình con thừa kế trạng thái: `benchmark/tuning/inherit.py`, `EnsembleConfig.child_init`, nhánh `confstream_inherit`. Làm thử hai ngày trước khi quyết định. | `benchmark/tuning/`, `run.py`, `_common.py`, `manifest.py` | 3 thuật toán, 7 nguồn thật, 4 luồng drift: +225 job | L |
+| N | Sửa trước khi khoá: `campaign.OPEN_CONDITIONS` thành bảng id và lời, thêm khoá `closed_conditions` trong cấu hình; bước chặn `data_check` nạp và băm cả 13 luồng thật; campaign thăm dò timeout cho CluStream trên KDD99. | `campaign.py`, `data_check.py`, `build_v2.py` | thêm 2–3 bước đầu kế hoạch | S–M |
+
+Tất cả các lựa chọn cộng lại thêm khoảng 11 160 job. Tổng công ước 15 ngày người, cộng 2 ngày tích hợp và
+một lượt chạy thử trước khi khoá; riêng M chiếm 4–5 ngày.
+
+### Việc M: mức khả thi theo từng thuật toán (đọc code, chưa chạy)
+
+| Mức | Thuật toán | Ghi chú |
+|---|---|---|
+| Chính xác | SOStream, DBSTREAM | Tham số được đọc tại lúc dùng; DBSTREAM cần xả các lần giảm trọng số còn treo trước khi đổi `fading_factor`. |
+| Cần cẩn thận | DenStream, HPStreamStableLabels, CluStream, BIRCH | DenStream: tính lại `_time_period`, đặt lại `decaying_factor` của từng micro-cluster, bỏ cache của bản vá; `n_samples_init` vô tác dụng sau khởi tạo. CluStream: `max_micro_clusters` không đổi được sau khởi tạo. BIRCH: đổi `threshold` hay `branching_factor` phải chèn lại các lá, và các lần gộp không hoàn tác được. |
+| Không làm được nếu không đặt quy tắc mới | STREAMKMeans, RepStream | `n_clusters` và `k` gắn vào cấu trúc lúc dựng. |
+
+### Rủi ro của việc J
+
+Trong nửa phân số 48 luồng, bất kỳ tập con nào chọn theo mức của yếu tố cũng làm lẫn yếu tố thời điểm với các
+yếu tố khác. Ở ví dụ trên, location và density rơi vào thay đổi sớm, scale và count rơi vào thay đổi muộn.
+Chọn tập con phải tính tới điều này.
+
+## 3. Các lô (không đụng chung file)
+
+| Lô | Việc | File |
+|---|---|---|
+| 1. Lõi thống kê | C; phần lõi của D và G; phép đọc của B và H | `inference.py`, `declared.py`, `readings_declared.py`, `analysis_support.py` |
+| 2. Báo cáo | E, G, I | `report.py`, `analyze.py` |
+| 3. Chọn thuật toán và tương đương | D | `selection.py`, `followup.py` |
+| 4. Robustness | F, H | `robustness.py` |
+| 5. Bộ đọc ghép thư mục | I, K, B | `readings_v2.py`, `label_reach.py`, `release.py` |
+| 6. Máy chạy | N, phần lược đồ của J, A | `campaign.py`, `runall.py`, `data_check.py` |
+| 7. Bộ tune | M, L | `benchmark/tuning/`, `run.py`, `_common.py`, `manifest.py` |
+| 8. Tích hợp (một người, sau cùng) | mọi thay đổi của bộ sinh | `build_v2.py`, các file JSON sinh ra, `tests/test_v2_campaign_files.py`, `docs/FULL_RUN_V2.md` |
+
+Chữ ký hàm của lô 1 phải chốt trước; lô 2 đến 7 sau đó làm song song được; rồi chạy thử, các campaign thăm
+dò, chốt ngưỡng, khoá.
+
+## 4. Các kế hoạch thực hiện
+
+Mỗi kế hoạch được viết khi kế hoạch trước nó xong, vì nó dựa vào tên hàm mà kế hoạch trước chốt.
+
+| # | Kế hoạch | Việc | Phụ thuộc |
+|---|---|---|---|
+| 1 | Lõi suy luận và file khai báo phân tích (đã thực hiện 19/11, chưa commit) | C | – |
+| 2 | Mốc k-means, điểm chuẩn hoá, sai số chuẩn ghép cặp. Task đầu sửa câu ghi chú nói quá của `readings_declared.notes_for` (xem phần "Sửa sau lượt rà toàn bộ" của kế hoạch 1). | B, D, G | 1 |
+| 3 | Dư địa, mức trần của τ, reference xen kẽ, bộ đọc biến thể | E, F, H, I | 1 |
+| 4 | Lược đồ campaign và các sửa trước khi khoá. Gồm cả: viết lại thứ tự trước khi khoá trong runbook (chốt giá trị tạm và sinh lại file trước lượt 1, lượt 1 chạy trên thư mục `_preflight` mới); từ chối chạy các bước ngoài pha prelock khi `placeholders` chưa rỗng; sinh bước `preflight primary contrasts` từ `DECLARED["families"]` thay vì ghi cứng `e3_mechanism_v2`. | N, J, A | 1 |
+| 5 | Bộ giữ lại nhỏ và λ = 0,05 | K, L | 3, 4 |
+| 6 | Thừa kế trạng thái (thử trước, rồi quyết định) | M | 4 |
+| 7 | Tích hợp, chạy thử, đồng bộ bài | – | 1–6 |
+
+## 5. Quyết định của tác giả theo từng việc
+
+- **A:** J, L, M chạy ở đâu trong thứ tự; `partition identity` có chặn không.
+- **B:** ngưỡng; chỉ k-means hay lấy cách tốt nhất trong ba cách của `reach_raw`; trung bình hay lớn nhất
+  trong một khối; nguồn không đạt có rời họ so sánh chính không.
+- **C:** ba so sánh của mỗi nhóm; đơn vị trên hai nhóm tổng hợp (10 bản sinh, hay không kiểm được); một phía
+  hay hai phía.
+- **D:** ngưỡng tương đối (đề xuất 0,25); mẫu số nhỏ nhất; điểm huấn luyện chuẩn hoá theo chế độ của cách chọn
+  hay của đích; cách chọn đối chứng.
+- **E:** hai ngưỡng; lọc và đọc trên cùng seed hay tách.
+- **F:** τ nửa mẫu thô hay hiệu chỉnh Spearman–Brown.
+- **G:** mức tin cậy cho thắng, hoà, thua.
+- **H:** độ dài khối; số khối tối thiểu mỗi nửa.
+- **J:** các mức của yếu tố; số bản sinh; có CluStream không; có `frozen_reinit` không.
+- **K:** tune đoạn đầu ở ngân sách nhỏ, hay lấy k cấu hình tốt nhất của bộ 20 (cần trường mới `freeze_keep`).
+- **L:** luồng nào.
+- **M:** làm hay không sau khi thử; thuật toán nào; tham số vô tác dụng giữ hay bỏ.
+- **N:** điều kiện kiểm giữa hai máy (chưa từng chạy: bỏ theo quyết định, hay giữ làm giới hạn được nêu);
+  giá trị timeout.

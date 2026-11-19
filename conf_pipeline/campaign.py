@@ -527,6 +527,10 @@ def check_resume(old: dict | None, new: dict, workers: int, argv=None) -> tuple[
     diffs = []
     for key in ("name", "protocol", "operational"):
         M._diff(key, old.get(key), new.get(key), diffs)
+    # the analysis declared before the runs travels with the campaign: a dir made under one declaration is
+    # not continued under another
+    M._diff("declared_analysis", (old.get("config") or {}).get("declared_analysis"),
+            (new.get("config") or {}).get("declared_analysis"), diffs)
     for key in ("code_sha256", "packages_sha256"):
         if old.get("code", {}).get(key) != new["code"].get(key):
             diffs.append(f"code.{key}: {old.get('code', {}).get(key)} -> {new['code'].get(key)}")
@@ -653,6 +657,25 @@ def _later_stage(cfg: dict, out_dir: Path, workers: int, args) -> None:
         (S.main if module.endswith("sweep") else R.main)(argv)
 
 
+def check_declared(cfg: dict) -> list[str]:
+    """The placeholders still listed in the declared analysis that ``cfg`` names (``declared_analysis``, a
+    path relative to the repository root and its SHA-256), after refusing a config whose file is missing or
+    has another hash: the campaign would otherwise run under a declaration other than the one it records.
+    A config without the key (older configs, test fixtures) is not checked and has none."""
+    ref = cfg.get("declared_analysis")
+    if not ref:
+        return []
+    path = C.REPO_ROOT / ref["file"]
+    regen = "regenerate the campaign files with python -m conf_pipeline.campaigns.build_v2"
+    if not path.is_file():
+        raise SystemExit(f"the config names the declared analysis {ref['file']}, which does not exist; {regen}")
+    have = hashlib.sha256(path.read_bytes()).hexdigest()
+    if have != ref.get("sha256"):
+        raise SystemExit(f"the config names the declared analysis {ref['file']} by the SHA-256 {ref.get('sha256')}, "
+                         f"but the file is {have}; {regen}")
+    return list(json.loads(path.read_text(encoding="utf-8")).get("placeholders") or [])
+
+
 def main(argv=None) -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--config", required=True, help="a campaign config (conf_pipeline/campaigns/*.json)")
@@ -671,6 +694,11 @@ def main(argv=None) -> None:
     args = parser.parse_args(argv)
     cfg_path = Path(args.config)
     cfg = load_config(cfg_path)
+    if not args.status:
+        placeholders = check_declared(cfg)
+        if placeholders:
+            print(f"  declared analysis {cfg['declared_analysis']['file']}: placeholders not decided yet: "
+                  + ", ".join(placeholders))
     out_dir = Path(args.out_dir or cfg["out_dir"])
     workers = int(args.workers or cfg["operational"].get("workers", 1))
     if args.stage != "runs":

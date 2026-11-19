@@ -84,10 +84,67 @@ def test_the_quality_cost_reading_takes_the_base_budget_from_e3():
     assert args[args.index("--out") + 1] == "conf_pipeline/out/e3_mechanism_v2"
 
 
+def test_the_window_counts_follow_the_streams_lengths():
+    from benchmark.datasets.real import drift_streams, river_streams
+
+    assert set(B.STREAM_WINDOWS) == {*C.REAL_FOLDS_V2, *C.SYNTH_FOLDS}
+    last = lambda n: min(n, C.N_SAMPLES_CAP) // C.H - 1  # noqa: E731   windows are numbered 1 .. n/h - 1
+    assert B.STREAM_WINDOWS["rialto"] == last(drift_streams.RIALTO_N_SAMPLES)
+    for name, spec in river_streams.INSECTS_VARIANTS.items():
+        assert B.STREAM_WINDOWS[f"insects_{name}"] == last(spec["n_samples"]), name
+    assert all(B.STREAM_WINDOWS[f] == last(C.N_SAMPLES_CAP) for f in C.SYNTH_FOLDS)
+
+
+def test_a_freeze_point_runs_the_frozen_arm_on_the_streams_with_a_tail_after_it():
+    plan = runall.load_plan(DIR / "v2_all.json")
+    steps = {s["name"]: s for s in plan["steps"]}
+    names = [s["name"] for s in plan["steps"]]
+    assert [n for n in names if n.startswith("freeze_v2 ")] == [f"freeze_v2 k{k}" for k in B.FREEZE_POINTS]
+    assert C.FREEZE_AFTER_WINDOW not in B.FREEZE_POINTS
+    for k in B.FREEZE_POINTS:
+        cfg = K.load_config(runall.step_config(plan, steps[f"freeze_v2 k{k}"]))
+        assert cfg["arms"] == ["frozen_prefix"] and cfg["protocol"]["freeze_after_window"] == k
+        assert cfg["out_dir"] == f"conf_pipeline/out/freeze_v2_k{k}"
+        long_enough = [f for f in (*C.REAL_FOLDS_V2, *C.SYNTH_FOLDS)
+                       if B.STREAM_WINDOWS[f] >= k + C.POST_FREEZE_LAG + B.MIN_FREEZE_TAIL - 1]
+        assert cfg["folds"] == long_enough
+        assert sorted(f for g in cfg["groups"] for f in g["folds"]) == sorted(long_enough)
+    assert "electricity" not in K.load_config(runall.step_config(plan, steps["freeze_v2 k40"]))["folds"]
+
+
+def test_a_freeze_point_reruns_e3s_frozen_jobs_with_only_the_freeze_moved():
+    """Each freeze point pairs with e3_mechanism_v2's online arm and its frozen arm at window 20: the same
+    protocol bar the freeze, the same seeds, the same jobs on the streams it runs."""
+    plan = runall.load_plan(DIR / "v2_all.json")
+    steps = {s["name"]: s for s in plan["steps"]}
+    e3 = K.load_config(DIR / "e3_mechanism_v2.json")
+    for k in B.FREEZE_POINTS:
+        cfg = K.load_config(runall.step_config(plan, steps[f"freeze_v2 k{k}"]))
+        assert {**cfg["protocol"], "freeze_after_window": e3["protocol"]["freeze_after_window"]} == e3["protocol"]
+        sub = {**e3, "arms": ["frozen_prefix"], "folds": cfg["folds"],
+               "groups": [{**g, "folds": [f for f in g["folds"] if f in cfg["folds"]]} for g in e3["groups"]]}
+        assert _inventory(cfg) == _inventory(sub)
+
+
+def test_the_freeze_reading_takes_the_online_arm_and_window_20_from_e3():
+    plan = runall.load_plan(DIR / "v2_all.json")
+    args = {s["name"]: s for s in plan["steps"]}["freeze points"]["args"]
+    e3 = "conf_pipeline/out/e3_mechanism_v2"
+    assert args[:3] == ["freeze", "--online", e3]
+    dirs = args[args.index("--dirs") + 1:args.index("--out")]
+    assert dirs == [f"{k}={e3 if k == C.FREEZE_AFTER_WINDOW else f'conf_pipeline/out/freeze_v2_k{k}'}"
+                    for k in sorted([*B.FREEZE_POINTS, C.FREEZE_AFTER_WINDOW])]
+    assert args[args.index("--out") + 1] == e3
+
+
 def test_the_plan_opens_with_a_preflight_of_every_campaign_that_requires_every_job_ok():
     plan = runall.load_plan(DIR / "v2_all.json")
     pre = [s for s in plan["steps"] if s["name"].startswith("preflight ")]
-    assert plan["steps"][:len(pre)] == pre and all(s["require_ok"] for s in pre)
+    assert plan["steps"][:len(pre)] == pre
+    # the preflight also runs the declared reading on e3's miniature (a module step, blocking by default)
+    assert [s["name"] for s in pre if "campaign" not in s] == ["preflight primary contrasts"]
+    pre = [s for s in pre if "campaign" in s]
+    assert all(s["require_ok"] for s in pre)
     assert {s["name"].split()[1] for s in pre} == set(B.campaigns()) - {"full_v2_repeat"}
     assert [s["stage"] for s in pre if " full_v2 " in s["name"]] == ["runs", "sweep", "oracle"]
     for s in pre:
@@ -115,3 +172,60 @@ def test_the_plan_reads_recovery_and_prefix_identity():
     steps = {s["name"]: s for s in plan["steps"]}
     assert steps["full_v2 recovery"]["args"][:1] == ["recovery"]
     assert steps["e3 prefix identity"]["args"] == ["prefix-identity", "--out-dir", "conf_pipeline/out/e3_mechanism_v2"]
+
+
+def test_every_campaign_names_the_declared_analysis_by_its_hash():
+    import hashlib
+
+    text = (DIR / B.DECLARED_FILE).read_text(encoding="utf-8")
+    sha = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    assert json.loads(text) == B.DECLARED and B.DECLARED_REF["sha256"] == sha
+    for name in B.campaigns():
+        cfg = K.load_config(DIR / f"{name}.json")
+        assert cfg["declared_analysis"] == {"file": f"conf_pipeline/campaigns/{B.DECLARED_FILE}", "sha256": sha}, name
+
+
+def test_a_family_declares_at_most_three_primary_contrasts_among_the_arms_its_campaign_runs():
+    camps = B.campaigns()
+    assert B.DECLARED["families"], "the declared analysis names no family"
+    for fam in B.DECLARED["families"]:
+        assert 1 <= len(fam["contrasts"]) <= 3, fam["name"]
+        assert {arm for pair in fam["contrasts"] for arm in pair} <= set(camps[fam["campaign"]]["arms"]), fam["name"]
+        assert fam["unit"] == "block" and fam["group"] in C.STREAM_GROUPS
+
+
+def test_every_placeholder_names_a_key_of_the_declared_analysis():
+    for key in B.DECLARED["placeholders"]:
+        cur = B.DECLARED
+        for part in key.split("."):
+            assert part in cur, key
+            cur = cur[part]
+
+
+def test_the_plan_reads_the_primary_contrasts_on_the_dir_of_every_declared_family():
+    plan = runall.load_plan(DIR / "v2_all.json")
+    names = [s["name"] for s in plan["steps"]]
+    steps = [s for s in plan["steps"] if s.get("module") == "conf_pipeline.readings_declared"]
+    assert all(s["args"][0] == "primary" for s in steps)
+    out_dir = lambda s: s["args"][s["args"].index("--out-dir") + 1]  # noqa: E731
+    # once on the preflight's miniature, blocking, before the long runs: a crash of the reading stops the plan
+    pre = [s for s in steps if out_dir(s).startswith(f"{B.OUT}/_preflight/")]
+    assert [s["name"] for s in pre] == ["preflight primary contrasts"]
+    assert out_dir(pre[0]) == f"{B.OUT}/_preflight/e3_mechanism_v2" and pre[0].get("blocking", True) is True
+    assert names.index("preflight primary contrasts") == names.index("preflight e3_mechanism_v2 runs") + 1
+    assert names.index("preflight primary contrasts") < names.index("full_v2 runs")
+    # then on the dir of every declared family's campaign, not blocking, after that campaign ran
+    real = [s for s in steps if s not in pre]
+    assert {out_dir(s) for s in real} == {f"{B.OUT}/{fam['campaign']}" for fam in B.DECLARED["families"]}
+    for s in real:
+        assert s["blocking"] is False and names.index(s["name"]) > names.index("e3_mechanism_v2 runs")
+
+
+def test_the_rule_that_picks_the_papers_axis_is_declared_and_still_a_placeholder():
+    from conf_pipeline import declared as D
+
+    on_disk = D.load(DIR / B.DECLARED_FILE)
+    rule = on_disk["axis_rule"]
+    assert rule == B.DECLARED["axis_rule"] and rule["min_blocks_same_sign"] == 6
+    assert "held-out choice contrast" in rule["statement"] and "min_blocks_same_sign" in rule["statement"]
+    assert "axis_rule" in on_disk["placeholders"]

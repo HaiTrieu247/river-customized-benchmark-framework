@@ -14,19 +14,30 @@ Spec: `docs/superpowers/specs/2026-11-12-full-run-v2-design.md`. Mọi thứ ch�
 
     PYTHONHASHSEED=0 python -m conf_pipeline.runall --plan conf_pipeline/campaigns/v2_all.json
 
-In 52 bước (11 bước preflight, 21 bước chạy, 9 phép đọc, 10 bước báo cáo và bước cuối là gói phát hành), bước nào đã xong và số job của từng giai đoạn. Không chạy gì.
+In 59 bước (13 bước preflight, 24 bước chạy, 11 phép đọc, 10 bước báo cáo và bước cuối là gói phát hành), bước nào đã xong và số job của từng giai đoạn. Không chạy gì.
+Trong 13 bước preflight có 12 campaign thu nhỏ và một lần đọc thử các so sánh chính đã khai báo trên bản thu nhỏ
+của `e3_mechanism_v2` (`preflight primary contrasts`); bước này chặn, để phép đọc hỏng thì lộ ra trước khi khoá.
 (Lệnh này ghi các config dẫn xuất vào `conf_pipeline/out/_runall/v2_all/configs/`.)
 
 Số job (12/11/2026): `full_v2` 5 860, cộng sweep 9 207 điểm thiết kế và tối đa khoảng 7 560 incumbent, cộng
 1 170 lần chạy lại reference; `e3_mechanism_v2` 7 290; `full_v2_prefix` 1 378; `fidelity_v2_birch_global5/20`
 13 mỗi cái (chỉ arm default); `fidelity_v2_hpstream_init2000` 78; `signals_v2` 2 925; năm ngân sách
-`budgets_v2_*` 3 645 mỗi cái; `e8_factorial` 15 120.
+`budgets_v2_*` 3 645 mỗi cái; ba điểm dừng `freeze_v2_k10/k40/k60` 1 215, 1 080 và 990; `e8_factorial` 15 120.
 
 Ngân sách thứ sáu, đúng ngân sách của giao thức (20 thành viên, 10 challenger), không được chạy lại: trên ba arm
 của campaign ngân sách (online, frozen prefix, frozen prefix khớp ngân sách), các job của nó trùng hoàn toàn với
 job của `e3_mechanism_v2`, cùng giao thức, seed và luồng. Phép đọc chất lượng theo chi phí lấy điểm đó từ thư
 mục `e3_mechanism_v2`; `tests/test_v2_campaign_files.py` kiểm hai danh sách job vẫn trùng. Vì trục chi phí là
 giờ tiến trình, `e3_mechanism_v2` và năm campaign ngân sách phải chạy trên cùng một loại máy.
+
+Điểm dừng của frozen (cửa sổ 20) là điểm đã khai báo của giao thức và không được chọn lại từ kết quả. Ba campaign
+`freeze_v2_k*` chỉ chạy lại arm frozen, dừng sau cửa sổ 10, 40 và 60, để đọc độ nhạy của kết luận theo điểm dừng.
+Arm online không phụ thuộc điểm dừng (`run.arm_config`), nên phép đọc ghép mỗi điểm dừng với arm online của
+`e3_mechanism_v2`, và lấy điểm dừng 20 cũng từ đó. Mỗi điểm dừng chỉ chạy trên các luồng có ít nhất 10 cửa sổ
+chấm sau nó (`build_v2.STREAM_WINDOWS`, `freeze_folds`): điểm 10 cả 20 luồng, điểm 40 bỏ Electricity, Shuttle và
+INSECTS gradual balanced, điểm 60 bỏ thêm INSECTS abrupt balanced và incremental balanced. Ước khoảng 1 400 giờ
+CPU, 2,4 ngày trên 24 worker. Phép đọc kiểm rằng mỗi lần chạy frozen trùng dự đoán với lần chạy online tới hết
+cửa sổ dừng; nếu `freeze_v2_k*` chạy trên máy khác `e3_mechanism_v2`, phép kiểm này cũng bắt được lệch giữa máy.
 
 Giờ chạy được ước bằng `python -m conf_pipeline.cost --campaign CONFIG --from THƯ_MỤC_ĐÃ_ĐO` sau khi mẫu lặp
 lại có số đo trên giao thức v2.
@@ -45,6 +56,10 @@ Chạy theo hai lượt, vì timeout phải được đặt từ số đo trư�
 - `repeat check` dừng nếu hai lần chạy của mẫu 12 job không khớp tuyệt đối.
 - Sau lượt này: ước giờ bằng `cost`, đặt `timeout_s` trong `build_v2.OPERATIONAL` (đang là 48 giờ, giá trị tạm),
   chạy `python -m conf_pipeline.campaigns.build_v2`, rồi commit. **Từ đây không sửa code nữa** (xem mục 4).
+  Trước lần commit này, mọi khoá còn liệt kê trong `placeholders` của `conf_pipeline/campaigns/declared_v2.json`
+  phải đã được tác giả quyết định: sửa giá trị trong `build_v2.DECLARED`, làm rỗng danh sách `placeholders`, rồi
+  sinh lại các file. Mỗi lần một campaign khởi động (chạy thử hay chạy thật), nó in ra các khoá còn chưa quyết
+  định trong file đó, và từ chối chạy nếu file khai báo không còn đúng mã băm mà config của nó ghi.
 
 **Lượt 2: toàn bộ**, một lệnh:
 
@@ -81,7 +96,7 @@ chạy (thứ tự challenger, danh tính cụm); sweep; chạy lại reference;
 
 ## 6. Các phép đọc ở cuối kế hoạch
 
-Chín bước đọc sau các campaign chỉ đọc kết quả, không chặn, và chạy lại được:
+Mười một bước đọc sau các campaign chỉ đọc kết quả, không chặn, và chạy lại được:
 
 - `followup survivors`, `lagged-validity`, `equivalence --margin 0.05` và `recovery` trên `full_v2`;
 - `followup prefix-identity` trên `e3_mechanism_v2`: các nhánh có thật sự chung prefix với arm online không;
@@ -90,9 +105,17 @@ Chín bước đọc sau các campaign chỉ đọc kết quả, không chặn, 
 - `readings_v2 scaling`: mỗi nguồn thật đọc theo ba cách (không scale, thống kê của cửa sổ đầu, scaler theo
   cửa sổ);
 - `readings_v2 criterion`: tiêu chí được chọn trên các khối nguồn khác rồi đọc trên khối giữ riêng;
-- `readings_v2 factors`: mức tăng online so với frozen ở từng mức của từng yếu tố thiết kế, và trên đối chứng tĩnh.
+- `readings_v2 factors`: mức tăng online so với frozen ở từng mức của từng yếu tố thiết kế, và trên đối chứng tĩnh;
+- `readings_v2 freeze`: online trừ frozen ở điểm dừng 10, 20, 40, 60, trên vùng của từng điểm dừng, trên một vùng
+  chung sau điểm dừng muộn nhất, và theo số cửa sổ kể từ điểm dừng; bảng ở
+  `conf_pipeline/out/e3_mechanism_v2/report/readings_v2/freeze/`;
+- `readings_declared primary` trên `e3_mechanism_v2`: các so sánh chính đã khai báo trong
+  `conf_pipeline/campaigns/declared_v2.json`, một giá trị cho mỗi khối nguồn, kiểm đổi dấu chính xác và hiệu
+  chỉnh Holm trong từng họ. Phép đọc từ chối thư mục không được tạo dưới đúng file khai báo đó; `--exploratory`
+  đọc được nhưng ghi vào `report/exploratory/`.
 
-Bảng kết quả nằm ở `<thư mục kết quả>/report/followup/…` và `…/report/readings_v2/…`.
+Bảng kết quả nằm ở `<thư mục kết quả>/report/followup/…`, `…/report/readings_v2/…` và
+`…/report/readings_declared/…`.
 
 ## 7. Các bước báo cáo và gói phát hành
 
