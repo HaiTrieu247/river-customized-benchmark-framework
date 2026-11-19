@@ -112,9 +112,49 @@ def value(declared: dict, key: str):
 
 
 def require(declared: dict, key: str, given=None):
-    """The declared value of ``key``; a reading handed another value (``given``) is refused."""
-    want = value(declared, key)
+    """The declared value of ``key``; a reading handed another value (``given``) is refused, and so is a
+    key the declared analysis does not state."""
+    try:
+        want = value(declared, key)
+    except (KeyError, TypeError):
+        raise SystemExit(f"the declared analysis states no {key}; an undeclared value is read with "
+                         "--exploratory") from None
     if given is not None and given != want:
         raise SystemExit(f"{key} = {given!r} was asked for, the declared analysis says {want!r}; an undeclared "
                          "value is read with --exploratory")
     return want
+
+
+#: The line a reading of a dir made before any analysis was declared opens with.
+UNDECLARED = ("NOT DECLARED: this dir names no declared analysis (it was made before one was declared); nothing in "
+              "this reading was checked against one.")
+
+
+def head_lines(declared: dict | None, exploratory: bool) -> list[str]:
+    """The lines every reading of a declared quantity opens with: ``EXPLORATORY`` on an exploratory one, then
+    the placeholders the declared file (``declared``) still lists."""
+    notes = []
+    if exploratory:
+        notes.append("EXPLORATORY: this dir was not checked against the declared analysis.")
+    if (declared or {}).get("placeholders"):
+        notes.append("PLACEHOLDERS NOT DECIDED: " + ", ".join(declared["placeholders"]) + ". These values of the "
+                     "declared file are runnable placeholders, not yet the author's decisions.")
+    return notes
+
+
+def checked_line(path: Path) -> str:
+    """The line a reading checked against the declared file ``path`` adds below ``head_lines``."""
+    return (f"DECLARED: the values of this reading were checked against the declared analysis {path} "
+            f"(SHA-256 {sha256_of(path)}).")
+
+
+def of_dir(out_dir: Path, path: Path | None = None) -> dict | None:
+    """The declared analysis ``out_dir`` was made under, checked as ``check`` does; None for a dir made
+    before any analysis was declared (no campaign manifest, or one that names none), which is read as it
+    always was."""
+    manifest = Path(out_dir) / CAMPAIGN_MANIFEST
+    if not manifest.exists():
+        return None
+    if not (json.loads(manifest.read_text(encoding="utf-8")).get("config") or {}).get("declared_analysis"):
+        return None
+    return check(out_dir, path)

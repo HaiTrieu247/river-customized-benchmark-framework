@@ -10,6 +10,7 @@ import pandas as pd
 import pytest
 
 from conf_pipeline import _common as C
+from conf_pipeline import analysis_support as AS
 from conf_pipeline import followup as F
 from conf_pipeline import robustness as R
 
@@ -422,7 +423,195 @@ def test_the_noise_band_and_equivalence_are_different_readings():
     assert p.loc["kdd99", "low90"] > 0  # the gap is real and small
 
 
+def test_a_pair_reads_the_standard_error_of_its_paired_differences_and_keeps_the_band_beside_it():
+    seeds = pd.DataFrame([
+        *[{"algo": "A", "fold": "covtype", "arm": "confstream", "seed": s, "value": v} for s, v in zip((1, 2, 3), (0.3, 0.5, 0.7))],
+        *[{"algo": "A", "fold": "covtype", "arm": "frozen_prefix", "seed": s, "value": 0.4} for s in (1, 2, 3)],
+        *[{"algo": "A", "fold": "kdd99", "arm": "confstream", "seed": s, "value": v} for s, v in zip((1, 2, 3), (0.51, 0.52, 0.53))],
+        *[{"algo": "A", "fold": "kdd99", "arm": "frozen_prefix", "seed": s, "value": 0.5} for s in (1, 2, 3)],
+        {"algo": "A", "fold": "shuttle", "arm": "confstream", "seed": 1, "value": 0.9},
+        {"algo": "A", "fold": "shuttle", "arm": "frozen_prefix", "seed": 1, "value": 0.1},
+    ])
+    summary = seeds.groupby(["algo", "fold", "arm"])["value"].agg(["mean", "std"]).reset_index().rename(
+        columns={"mean": TAIL, "std": "lag_ari_win_tail_sd"})
+    summary["lag_ari_win_tail_sd"] = summary["lag_ari_win_tail_sd"].fillna(0.0)
+    p = F.pair_equivalence(summary, seeds, margin=0.05, level=0.90).set_index("fold")
+    assert p.loc["covtype", "se"] == pytest.approx(0.2 / 3 ** 0.5) and p.loc["covtype", "verdict"] == "undecided"
+    assert p.loc["kdd99", "se"] == pytest.approx(0.01 / 3 ** 0.5) and p.loc["kdd99", "verdict"] == "above"
+    assert p.loc["kdd99", "n_replicates"] == 3 and p.loc["kdd99", "replicate_status"] == "ok"
+    assert p.loc["shuttle", "verdict"] == "no replicate" and np.isnan(p.loc["shuttle", "se"])
+    assert {"band", "within_band"} <= set(p.columns)
+
+
 # --- E10: figure ----------------------------------------------------------------------------------------------
+
+def test_at_the_floor_the_absolute_margin_calls_equivalent_what_the_block_scale_does_not():
+    """Two algorithms on three low-scoring sources: every gap is 0.02, inside 0.05, and yet it is the whole
+    distance between a uniform pick and the best algorithm of the block."""
+    rows = []
+    for fold in ("covtype", "electricity", "kdd99"):
+        for algo, online, frozen in (("A", 0.060, 0.040), ("B", 0.020, 0.000)):
+            for s, jitter in zip((1, 2, 3), (-0.001, 0.0, 0.001)):
+                rows += [{"algo": algo, "fold": fold, "arm": "confstream", "seed": s, "value": online + jitter},
+                         {"algo": algo, "fold": fold, "arm": "frozen_prefix", "seed": s, "value": frozen},
+                         {"algo": algo, "fold": fold, "arm": "default", "seed": s, "value": frozen}]
+    seeds = pd.DataFrame(rows)
+    scales = AS.block_scales(F.cell_values(seeds, "confstream"))
+    assert scales.set_index("block").loc["covtype", ["q_best", "q_random", "denominator"]].tolist() == pytest.approx(
+        [0.06, 0.04, 0.02])
+
+    def pooled(table):
+        return table[(table["algo"] == "pooled") & (table["group"] == "real") & (table["unit"] == "block")
+                     & (table["contrast"] == "confstream - frozen_prefix")].iloc[0]
+
+    absolute = pooled(F.equivalence_table(seeds, margin=0.05, n_boot=200))
+    relative = pooled(F.equivalence_table(AS.normalised(seeds, scales), margin=0.25, n_boot=200))
+    assert absolute["point"] == pytest.approx(0.02) and absolute["verdict"] == "equivalent"
+    assert relative["point"] == pytest.approx(1.0) and relative["verdict"] == "different beyond the margin"
+
+
+def _declared_dir(tmp_path, body):
+    """An out dir whose campaign names a declared file holding ``body`` beside an empty family list."""
+    from conf_pipeline import declared as D
+
+    path = tmp_path / "declared.json"
+    path.write_text(json.dumps({"schema": 1, "placeholders": [], "families": [], **body}), encoding="utf-8")
+    out = tmp_path / "full_v2"
+    (out / "campaign").mkdir(parents=True)
+    (out / "campaign" / "manifest.json").write_text(json.dumps(
+        {"config": {"declared_analysis": {"file": "declared.json", "sha256": D.sha256_of(path)}}}), encoding="utf-8")
+    return out, path
+
+
+def test_equivalence_refuses_a_margin_the_dirs_declared_analysis_does_not_state(tmp_path):
+    out, path = _declared_dir(tmp_path, {"equivalence": {"absolute": 0.05, "relative": 0.25,
+                                                        "scale_arm": "confstream", "min_denominator": 0.02}})
+    with pytest.raises(SystemExit, match="equivalence.relative = 0.5"):
+        F.main(["equivalence", "--out-dir", str(out), "--declared", str(path), "--relative-margin", "0.5"])
+    assert not (out / "report").exists()
+
+
+def test_the_equivalence_command_writes_the_block_scale_reading_and_an_exploratory_one_apart(tmp_path):
+    from tests._split_fixture import make_out_dir
+
+    out = make_out_dir(tmp_path / "o", arms=("default", "scaled_default", "confstream", "frozen_prefix"))
+    F.main(["equivalence", "--out-dir", str(out), "--n-boot", "50", "--min-denominator", "0"])
+    rep = out / "report" / "followup" / "equivalence"
+    scales = pd.read_csv(rep / "scales.csv")
+    assert "real" in set(scales["group"]) and (scales["status"] == "ok").all()
+    assert set(pd.read_csv(rep / "equivalence_normalised.csv")["margin"]) == {F.RELATIVE_MARGIN}
+    assert set(pd.read_csv(rep / "equivalence.csv")["margin"]) == {F.MARGIN}
+    pairs = pd.read_csv(rep / "pairs.csv")
+    assert {"gap_normalised", "low90_normalised", "high90_normalised", "equivalent_normalised"} <= set(pairs.columns)
+    assert "on the scale of each source block" in (rep / "equivalence.md").read_text(encoding="utf-8")
+    F.main(["equivalence", "--out-dir", str(out), "--n-boot", "50", "--relative-margin", "0.5", "--exploratory"])
+    assert (rep / "equivalence_normalised_exploratory.csv").exists() and (rep / "equivalence_exploratory.md").exists()
+    assert set(pd.read_csv(rep / "equivalence_normalised_exploratory.csv")["margin"]) == {0.5}
+    assert set(pd.read_csv(rep / "equivalence_normalised.csv")["margin"]) == {F.RELATIVE_MARGIN}   # not written over
+
+
+def test_the_scale_says_how_much_its_denominator_moves_with_the_seeds_of_the_scale_arm():
+    rows = []
+    for s, values in zip((1, 2, 3), ((0.6, 0.4, 0.2), (0.7, 0.4, 0.1), (0.5, 0.4, 0.3))):
+        rows += [{"algo": a, "fold": "covtype", "arm": "confstream", "seed": s, "value": v} for a, v in zip("ABC", values)]
+        rows += [{"algo": a, "fold": "covtype", "arm": "frozen_prefix", "seed": s, "value": 0.9 * (s == 1)} for a in "ABC"]
+    rows += [{"algo": "A", "fold": "kdd99", "arm": "confstream", "seed": 1, "value": 0.5},
+             {"algo": "B", "fold": "kdd99", "arm": "confstream", "seed": 1, "value": 0.3}]
+    seeds = pd.DataFrame(rows)
+    scales = AS.block_scales(F.cell_values(seeds, "confstream"))
+    with_errors = F.denominator_errors(seeds, "confstream", scales)
+    assert list(with_errors.columns) == [*AS.SCALE_COLS, *F.SCALE_ERROR_COLS]
+    s = with_errors.set_index("block")
+    assert s.loc["covtype", "denominator"] == pytest.approx(0.2) and s.loc["covtype", "n_scale_replicates"] == 3
+    assert s.loc["covtype", "denominator_se"] == pytest.approx(0.1 / 3 ** 0.5)       # dens 0.2, 0.3, 0.1
+    assert s.loc["covtype", "denominator_over_se"] == pytest.approx(2 * 3 ** 0.5)
+    assert s.loc["kdd99", "n_scale_replicates"] == 1
+    assert np.isnan(s.loc["kdd99", "denominator_se"]) and np.isnan(s.loc["kdd99", "denominator_over_se"])
+
+
+def test_the_scale_arm_is_one_the_reading_keeps_and_has_runs_in_the_dir(tmp_path):
+    from tests._split_fixture import make_out_dir
+
+    out = make_out_dir(tmp_path / "o", arms=("default", "confstream"))
+    with pytest.raises(SystemExit):                                   # run_seeds keeps robustness.ARMS only
+        F.main(["equivalence", "--out-dir", str(out), "--scale-arm", "scaled_default"])
+    with pytest.raises(SystemExit, match="'frozen_prefix' has no ok run"):
+        F.main(["equivalence", "--out-dir", str(out), "--scale-arm", "frozen_prefix", "--n-boot", "10"])
+    assert not (out / "report" / "followup" / "equivalence" / "scales.csv").exists()
+
+
+def _declared_equivalence(tmp_path, level=0.95):
+    from conf_pipeline import declared as D
+    from tests._split_fixture import make_out_dir
+
+    path = tmp_path / "declared.json"
+    path.write_text(json.dumps({"schema": 1, "placeholders": ["equivalence.relative"], "families": [],
+                                "equivalence": {"absolute": 0.05, "relative": 0.25, "scale_arm": "confstream",
+                                                "min_denominator": 0.02},
+                                "replicates": {"level": level}}), encoding="utf-8")
+    out = make_out_dir(tmp_path / "full_v2", arms=("default", "scaled_default", "confstream", "frozen_prefix"))
+    (out / "campaign").mkdir()
+    (out / "campaign" / "manifest.json").write_text(json.dumps(
+        {"config": {"declared_analysis": {"file": "declared.json", "sha256": D.sha256_of(path)}}}), encoding="utf-8")
+    return out, path
+
+
+def test_the_equivalence_reading_opens_by_saying_whether_it_was_declared_or_exploratory(tmp_path):
+    from conf_pipeline import declared as D
+
+    out, path = _declared_equivalence(tmp_path)
+    F.main(["equivalence", "--out-dir", str(out), "--declared", str(path), "--n-boot", "20"])
+    rep = out / "report" / "followup" / "equivalence"
+    md = (rep / "equivalence.md").read_text(encoding="utf-8")
+    lines = md.splitlines()
+    assert lines[2].startswith("PLACEHOLDERS NOT DECIDED: equivalence.relative") and lines[3] == D.checked_line(path)
+    assert "a placeholder" not in md and "level 0.95" in md
+    assert "estimated from the same runs" in md and "biased upward" in md and "`denominator_se`" in md
+    F.main(["equivalence", "--out-dir", str(out), "--declared", str(path), "--n-boot", "20", "--exploratory",
+            "--relative-margin", "0.5"])
+    ex = (rep / "equivalence_exploratory.md").read_text(encoding="utf-8").splitlines()
+    assert ex[2].startswith("EXPLORATORY") and ex[3].startswith("PLACEHOLDERS NOT DECIDED")
+    assert not any(line.startswith("DECLARED") for line in ex)
+
+
+def test_the_equivalence_reading_takes_its_level_and_checks_it_against_the_declared_one(tmp_path, monkeypatch):
+    from conf_pipeline import declared as D
+    from tests._split_fixture import make_out_dir
+
+    out, path = _declared_equivalence(tmp_path)
+    with pytest.raises(SystemExit, match="replicates.level = 0.9 was asked for"):
+        F.main(["equivalence", "--out-dir", str(out), "--declared", str(path), "--level", "0.9"])
+    old = make_out_dir(tmp_path / "old", arms=("default", "scaled_default", "confstream", "frozen_prefix"))
+    with pytest.raises(SystemExit, match="names no declared analysis"):
+        F.main(["equivalence", "--out-dir", str(old), "--declared", str(path)])
+    assert not (old / "report").exists()
+    seen = []
+    real = F.pair_equivalence
+    monkeypatch.setattr(F, "pair_equivalence", lambda *a, **k: seen.append(k.get("level")) or real(*a, **k))
+    F.main(["equivalence", "--out-dir", str(old), "--n-boot", "10", "--level", "0.8"])     # read as it always was
+    md = (old / "report" / "followup" / "equivalence" / "equivalence.md").read_text(encoding="utf-8")
+    assert set(seen) == {0.8} and "level 0.8" in md and md.splitlines()[2] == D.UNDECLARED
+
+
+def test_the_block_scale_and_the_held_out_choice_read_the_campaigns_algorithms(tmp_path):
+    """A v2 dir runs HPStreamStableLabels and no HPStream: the scale of a block is over the same algorithms as
+    the LOBO candidates (every algorithm but the implementation variants)."""
+    from conf_pipeline import selection as S
+    from tests._split_fixture import make_out_dir
+
+    algos = ("DenStream", "HPStreamStableLabels", "RepStream", "SOStream", "DenStreamPatchedFast")
+    out = make_out_dir(tmp_path / "o", arms=("default", "scaled_default", "confstream", "frozen_prefix"), algos=algos)
+    F.main(["equivalence", "--out-dir", str(out), "--n-boot", "20", "--min-denominator", "0"])
+    scales = pd.read_csv(out / "report" / "followup" / "equivalence" / "scales.csv")
+    S.write_lobo(out, plan_from_runs=True)
+    norm = pd.read_csv(out / "report" / "lobo" / "lobo_normalised.csv")
+    real = scales[scales["group"] == "real"]
+    assert len(real) and set(real["n_algorithms"]) == {4} == set(norm["n_candidates"])
+    assert set(real["algorithms"]) == {"DenStream;HPStreamStableLabels;RepStream;SOStream"}
+    md = (out / "report" / "followup" / "equivalence" / "equivalence.md").read_text(encoding="utf-8")
+    assert "the campaign's algorithms" in md and "`algorithms`" in md
+    assert "the campaign's algorithms" in (out / "report" / "lobo" / "lobo.md").read_text()
+
 
 def test_figure_regenerates_the_dat_files_and_compares_them(tmp_path):
     wins = []

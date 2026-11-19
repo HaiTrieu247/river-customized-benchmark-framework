@@ -156,6 +156,45 @@
       "require_ok": true
     },
     {
+      "name": "preflight equivalence",
+      "module": "conf_pipeline.followup",
+      "args": [
+        "equivalence",
+        "--out-dir",
+        "conf_pipeline/out/_preflight/full_v2",
+        "--margin",
+        "0.05",
+        "--relative-margin",
+        "0.25",
+        "--scale-arm",
+        "confstream",
+        "--min-denominator",
+        "0.02",
+        "--level",
+        "0.95"
+      ]
+    },
+    {
+      "name": "preflight held-out choice",
+      "module": "conf_pipeline.selection",
+      "args": [
+        "--out-dir",
+        "conf_pipeline/out/_preflight/full_v2",
+        "--lobo",
+        "--lobo-frozen-selector",
+        "--lobo-comparator",
+        "default",
+        "--lobo-score",
+        "raw",
+        "--lobo-train-scale",
+        "selector",
+        "--lobo-min-denominator",
+        "0.02",
+        "--band",
+        "0.05"
+      ]
+    },
+    {
       "name": "preflight e3_mechanism_v2 runs",
       "campaign": "conf_pipeline/campaigns/e3_mechanism_v2.json",
       "stage": "runs",
@@ -550,16 +589,31 @@
       "require_ok": true
     },
     {
-      "name": "label reach of rialto and sensor",
+      "name": "label reach of the real streams",
       "module": "conf_pipeline.label_reach",
-      "blocking": false,
       "args": [
         "--folds",
-        "rialto,sensor",
+        "covtype,kdd99,insects_abrupt_balanced,insects_abrupt_imbalanced,insects_gradual_balanced,insects_gradual_imbalanced,insects_incremental_balanced,insects_incremental_abrupt_balanced,insects_incremental_reoccurring_balanced,electricity,shuttle,rialto,sensor",
+        "--h",
+        "1000",
+        "--n-samples",
+        "100000",
+        "--stream-scaling",
+        "protocol",
         "--out-dir",
-        "conf_pipeline/out/full_v2_prelock",
+        "conf_pipeline/out/full_v2",
         "--workers",
         "{workers}"
+      ]
+    },
+    {
+      "name": "label reach by source block (pre-lock)",
+      "module": "conf_pipeline.readings_declared",
+      "args": [
+        "sources",
+        "--out-dir",
+        "conf_pipeline/out/full_v2",
+        "--exploratory"
       ]
     },
     {
@@ -1070,7 +1124,15 @@
         "--out-dir",
         "conf_pipeline/out/full_v2",
         "--margin",
-        "0.05"
+        "0.05",
+        "--relative-margin",
+        "0.25",
+        "--scale-arm",
+        "confstream",
+        "--min-denominator",
+        "0.02",
+        "--level",
+        "0.95"
       ]
     },
     {
@@ -1101,6 +1163,16 @@
         "primary",
         "--out-dir",
         "conf_pipeline/out/e3_mechanism_v2"
+      ]
+    },
+    {
+      "name": "informative sources",
+      "module": "conf_pipeline.readings_declared",
+      "blocking": false,
+      "args": [
+        "sources",
+        "--out-dir",
+        "conf_pipeline/out/full_v2"
       ]
     },
     {
@@ -1180,7 +1252,9 @@
       "args": [
         "--out-dir",
         "conf_pipeline/out/full_v2",
-        "--contrasts"
+        "--contrasts",
+        "--level",
+        "0.95"
       ]
     },
     {
@@ -1199,7 +1273,9 @@
       "blocking": false,
       "args": [
         "--out-dir",
-        "conf_pipeline/out/full_v2"
+        "conf_pipeline/out/full_v2",
+        "--level",
+        "0.95"
       ]
     },
     {
@@ -1228,7 +1304,17 @@
         "--out-dir",
         "conf_pipeline/out/full_v2",
         "--lobo",
-        "--lobo-frozen-selector"
+        "--lobo-frozen-selector",
+        "--lobo-comparator",
+        "default",
+        "--lobo-score",
+        "raw",
+        "--lobo-train-scale",
+        "selector",
+        "--lobo-min-denominator",
+        "0.02",
+        "--band",
+        "0.05"
       ]
     },
     {
@@ -1248,7 +1334,9 @@
       "args": [
         "--out-dir",
         "conf_pipeline/out/e3_mechanism_v2",
-        "--contrasts"
+        "--contrasts",
+        "--level",
+        "0.95"
       ]
     },
     {

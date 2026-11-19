@@ -6,7 +6,7 @@ Spec: `docs/superpowers/specs/2026-11-12-full-run-v2-design.md`. Mọi thứ ch�
 
 - Cài môi trường của repo (`.venv`) và River fork đúng commit.
 - Dữ liệu: các luồng thật của `_common.REAL_FOLDS_V2`, gồm Rialto và Sensor (`benchmark/datasets/real/drift_streams.py`).
-  Bước đầu của kế hoạch (`label reach of rialto and sensor`) đọc hai luồng này; nếu thiếu dữ liệu nó sẽ báo.
+  Bước `label reach of the real streams` đọc cả 13 luồng này trước khi khoá (mốc k-means theo cửa sổ, dưới `h`, giới hạn điểm và cách chuẩn hoá của giao thức) và ghi `conf_pipeline/out/full_v2/label_reach.jsonl`; thiếu dữ liệu của luồng nào thì bước này dừng kế hoạch.
 - Các file campaign được sinh từ `conf_pipeline/campaigns/build_v2.py`. Sửa giao thức thì sửa ở đó rồi chạy
   `python -m conf_pipeline.campaigns.build_v2`; test `tests/test_v2_campaign_files.py` kiểm file khớp bộ sinh.
 
@@ -14,9 +14,11 @@ Spec: `docs/superpowers/specs/2026-11-12-full-run-v2-design.md`. Mọi thứ ch�
 
     PYTHONHASHSEED=0 python -m conf_pipeline.runall --plan conf_pipeline/campaigns/v2_all.json
 
-In 59 bước (13 bước preflight, 24 bước chạy, 11 phép đọc, 10 bước báo cáo và bước cuối là gói phát hành), bước nào đã xong và số job của từng giai đoạn. Không chạy gì.
-Trong 13 bước preflight có 12 campaign thu nhỏ và một lần đọc thử các so sánh chính đã khai báo trên bản thu nhỏ
-của `e3_mechanism_v2` (`preflight primary contrasts`); bước này chặn, để phép đọc hỏng thì lộ ra trước khi khoá.
+In 63 bước (15 bước preflight, 24 bước chạy, một lần đọc mốc k-means theo khối nguồn trước khi khoá, 12 phép đọc, 10 bước báo cáo và bước cuối là gói phát hành), bước nào đã xong và số job của từng giai đoạn. Không chạy gì.
+Trong 15 bước preflight có 12 campaign thu nhỏ và ba lần đọc thử: các so sánh chính đã khai báo trên bản thu nhỏ
+của `e3_mechanism_v2` (`preflight primary contrasts`), phép đọc tương đương (`preflight equivalence`) và phép chọn
+trên khối nguồn giữ riêng (`preflight held-out choice`) trên bản thu nhỏ của `full_v2`, hai bước sau nhận đúng các
+tham số đã khai báo của bước thật. Cả ba bước đều chặn, để phép đọc hỏng hay bị từ chối thì lộ ra trước khi khoá.
 (Lệnh này ghi các config dẫn xuất vào `conf_pipeline/out/_runall/v2_all/configs/`.)
 
 Số job (12/11/2026): `full_v2` 5 860, cộng sweep 9 207 điểm thiết kế và tối đa khoảng 7 560 incumbent, cộng
@@ -54,12 +56,20 @@ Chạy theo hai lượt, vì timeout phải được đặt từ số đo trư�
 - Preflight chạy mọi campaign ở dạng thu nhỏ (3 000 điểm, cửa sổ 300, một seed) và đòi mọi job thành công.
   Đã chạy trên máy phát triển ngày 12/11/2026: 11 bước đều qua.
 - `repeat check` dừng nếu hai lần chạy của mẫu 12 job không khớp tuyệt đối.
+- Bảng mốc k-means theo khối nguồn nằm ở `conf_pipeline/out/full_v2/report/exploratory/sources/sources.md`; ngưỡng `informative_source.min_ari` được chốt từ bảng này, vì nó không dùng kết quả của thủ tục nào.
 - Sau lượt này: ước giờ bằng `cost`, đặt `timeout_s` trong `build_v2.OPERATIONAL` (đang là 48 giờ, giá trị tạm),
   chạy `python -m conf_pipeline.campaigns.build_v2`, rồi commit. **Từ đây không sửa code nữa** (xem mục 4).
   Trước lần commit này, mọi khoá còn liệt kê trong `placeholders` của `conf_pipeline/campaigns/declared_v2.json`
   phải đã được tác giả quyết định: sửa giá trị trong `build_v2.DECLARED`, làm rỗng danh sách `placeholders`, rồi
   sinh lại các file. Mỗi lần một campaign khởi động (chạy thử hay chạy thật), nó in ra các khoá còn chưa quyết
   định trong file đó, và từ chối chạy nếu file khai báo không còn đúng mã băm mà config của nó ghi.
+- File `conf_pipeline/out/full_v2/label_reach.jsonl` chỉ được ghi một lần, ở lượt này. Nếu sau lượt 1 code dưới
+  `benchmark/` hay `conf_pipeline/` thay đổi, hoặc thư mục `conf_pipeline/out/full_v2/` bị xoá, thì xoá file đó cùng
+  hai marker của hai bước label reach (`label reach of the real streams` và `label reach by source block
+  (pre-lock)`) trong `conf_pipeline/out/_runall/v2_all/done/`, để bước này đọc lại các luồng. Bước đó từ chối chạy
+  tiếp một file đã đọc dưới `h`, giới hạn điểm hay cách chuẩn hoá khác; nó không tự phát hiện code đã đổi. Phép đọc
+  `readings_declared sources` có khai báo in ra file và các lần chạy có cùng code hay không (`same code`,
+  `DIFFERENT code` hoặc `not comparable`).
 
 **Lượt 2: toàn bộ**, một lệnh:
 
@@ -81,8 +91,7 @@ chạy (thứ tự challenger, danh tính cụm); sweep; chạy lại reference;
 - **Resume đòi cây code không đổi.** `campaign` từ chối chạy tiếp một thư mục khi bất kỳ file `.py` nào dưới
   `benchmark/` hay `conf_pipeline/` đã đổi. Sửa code giữa đợt chạy nghĩa là phải chạy lại thư mục đó từ đầu,
   vì vậy mới có preflight.
-- Bước `label reach of rialto and sensor` không chặn: nếu thiếu dữ liệu, nó ghi lỗi và kế hoạch đi tiếp, nhưng
-  preflight của `full_v2` không đọc hai luồng này. Kiểm tra log của bước đó trước lượt 2.
+- Bước `label reach of the real streams` chặn: cả 13 luồng thật đều là đầu vào của `full_v2`, nên thiếu dữ liệu phải lộ ra ở lượt 1. Bước chạy lại được: luồng nào đã có dòng `fold` trong file thì được bỏ qua.
 
 ## 5. Những gì chưa nằm trong kế hoạch chạy
 
@@ -91,14 +100,17 @@ chạy (thứ tự challenger, danh tính cụm); sweep; chạy lại reference;
   điểm), nên một arm online 20 thành viên không chạy xong trong timeout.
 - Các campaign kèm theo không có static reference riêng: `sweep` chưa nhận prefix scaling và pin, và các so sánh
   của chúng không dùng reference.
-- Ngưỡng tương đương 0,05 được truyền cho bước `full_v2 equivalence` như một đối số; nó chưa được ghi vào
-  manifest của campaign.
+
+Ngưỡng tương đương (0,05 theo ARI và 0,25 trên thang của khối nguồn) không còn nằm ngoài kế hoạch: nó nằm trong file
+khai báo, bước `full_v2 equivalence` nhận đúng các giá trị đó và phép đọc từ chối giá trị khác, trừ khi gọi với
+`--exploratory`.
 
 ## 6. Các phép đọc ở cuối kế hoạch
 
-Mười một bước đọc sau các campaign chỉ đọc kết quả, không chặn, và chạy lại được:
+Mười hai bước đọc sau các campaign chỉ đọc kết quả, không chặn, và chạy lại được:
 
-- `followup survivors`, `lagged-validity`, `equivalence --margin 0.05` và `recovery` trên `full_v2`;
+- `readings_declared sources` trên `full_v2`: theo quy tắc `informative_source` của file khai báo, mốc k-means của từng luồng thật, giá trị của từng khối nguồn và số khối đạt ngưỡng. Khối có luồng chưa đọc được ghi là chưa đủ, không tính là đạt hay không đạt.
+- `followup survivors`, `lagged-validity`, `equivalence` (đọc theo ARI với ngưỡng 0,05 và trên thang của từng khối nguồn với ngưỡng tương đối đã khai báo; khối mà các thuật toán gần bằng nhau không có thang và được đếm riêng) và `recovery` trên `full_v2`;
 - `followup prefix-identity` trên `e3_mechanism_v2`: các nhánh có thật sự chung prefix với arm online không;
 - `readings_v2 replay`: online, phát lại bằng nhãn và static reference trên cùng tập cửa sổ; `shadow_gain` là
   phần phát lại được thêm khi tập ứng viên gồm cả các thành viên đã bị loại;
@@ -124,6 +136,15 @@ Mười bước tiếp theo dựng các bảng và hình mà bài đọc: `repor
 contrast của campaign cơ chế, và đường chất lượng theo chi phí của sáu ngân sách
 (`readings_v2 budgets`; ngân sách của giao thức đọc từ `e3_mechanism_v2`, bảng và hình ở
 `conf_pipeline/out/e3_mechanism_v2/report/readings_v2/budgets/`).
+
+Báo cáo contrast (`report --contrasts`, trên `full_v2` và `e3_mechanism_v2`) nay ghi thêm, cho từng cặp (thuật
+toán, luồng), sai số chuẩn của hiệu ghép cặp qua các lần lặp và một kết luận (`above`, `below`, `undecided`, hoặc
+`no replicate`), hiệu ứng của từng thuật toán và giá trị gộp khi bỏ từng thuật toán ra. Bước `analyze` ghi thêm
+`paired_win_tie_loss_<arm>.csv`: thắng, hoà, thua so với default đọc trên chính các hiệu ghép cặp, bên cạnh bảng
+theo dải nhiễu seed cũ. Mức của khoảng Student trong cả ba phép đọc này (và trong phép đọc tương đương) là
+`replicates.level` của file khai báo, kế hoạch truyền nó qua `--level`.
+
+Ở bước `full_v2 held-out choice`: đối chứng của hiệu chính, cách tính điểm huấn luyện, mẫu số nhỏ nhất, các chế độ mà bảng huấn luyện của mọi bộ chọn phải có và dải chọn lấy từ khoá `heldout_choice` của file khai báo (đều còn là giá trị tạm). Ngoài các bảng theo ARI, bước này ghi `lobo_normalised*.csv`: cùng phép đọc trên thang của từng khối giữ riêng, kèm p đổi dấu chính xác trên các khối có thang.
 
 Bước cuối ghi gói phát hành vào `conf_pipeline/out/release_v2/`:
 

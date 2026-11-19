@@ -1,6 +1,7 @@
 """Readings of the analysis declared before the runs (conf_pipeline/campaigns/declared_v2.json).
 
     python -m conf_pipeline.readings_declared primary --out-dir conf_pipeline/out/e3_mechanism_v2
+    python -m conf_pipeline.readings_declared sources --out-dir conf_pipeline/out/full_v2
 
 ``primary``: every primary contrast of the families whose campaign made ``--out-dir``, at the family's
 unit of inference (the source block), with an exact sign-flip test, Holm's correction within the family,
@@ -8,10 +9,16 @@ a t interval, and the value of every unit. The tables go under
 ``<out-dir>/report/readings_declared/primary/``. ``--exploratory`` reads a dir that was not made under
 the declared file, or under another one (``--declared``), and writes under
 ``<out-dir>/report/exploratory/primary/`` instead: such a reading is never a declared one.
+
+``sources``: which real source blocks the declared rule (``informative_source``) calls informative, from
+``<out-dir>/label_reach.jsonl`` (read by ``label_reach.read_rows``, as ``robustness`` reads it); the tables go
+under ``.../sources/``, and the summary records by which code the file was written and whether that is the
+code of the dir's runs (``code_record``).
 """
 from __future__ import annotations
 
 import argparse
+import math
 from pathlib import Path
 
 import pandas as pd
@@ -22,6 +29,20 @@ from . import declared as D
 from . import inference as I
 
 UNIT_COLS = ["family", "contrast", "unit", "delta", "n_algorithms"]
+#: ``n_windows_total`` and ``n_single_class_stream`` count the whole stream (its fold row), ``n_windows`` the
+#: windows read in the region.
+SOURCE_FOLD_COLS = ["fold", "block", "status", "n_windows_total", "n_single_class_stream", "n_windows", "method",
+                    "value"]
+_SOURCE_FOLD_INTS = ("n_windows_total", "n_single_class_stream", "n_windows")
+#: The plan step that writes ``label_reach.jsonl`` (``build_v2.plan``).
+LABEL_REACH_STEP = "label reach of the real streams"
+SOURCE_BLOCK_COLS = ["block", "n_folds", "folds", "status", "value", "min_ari", "informative"]
+#: How the streams of one source block combine into the block's value.
+BLOCK_RULES: tuple[str, ...] = ("mean", "max")
+#: ``informative_source.method`` beside the methods of ``benchmark.evaluation.label_reach``: per stream, the best.
+BEST_METHOD = "best"
+RULE_KEYS = ("method", "representation", "block_rule", "min_ari", "from_window", "folds", "protocol")
+_EPS = 1e-12
 
 
 def unit_values(tw: pd.DataFrame, family: dict) -> pd.DataFrame:
@@ -78,6 +99,125 @@ def primary_table(units: pd.DataFrame, family: dict) -> pd.DataFrame:
     return out
 
 
+def _check_rule(rule: dict) -> None:
+    from benchmark.evaluation import label_reach as LR
+
+    lack = [k for k in RULE_KEYS if k not in rule]
+    if lack:
+        raise SystemExit(f"informative_source lacks {lack}")
+    if rule["method"] not in (*LR.METHODS, BEST_METHOD):
+        raise SystemExit(f"informative_source: method {rule['method']!r} is not one of {(*LR.METHODS, BEST_METHOD)}")
+    if rule["representation"] not in LR.REPRESENTATIONS:
+        raise SystemExit(f"informative_source: representation {rule['representation']!r} is not one of "
+                         f"{LR.REPRESENTATIONS}")
+    if rule["block_rule"] not in BLOCK_RULES:
+        raise SystemExit(f"informative_source: block_rule {rule['block_rule']!r} is not one of {BLOCK_RULES}")
+
+
+def _protocol_problems(fold_rows: dict[str, dict], rule: dict, reading_rows: list[dict] = ()) -> list[str]:
+    """Where a stream of ``label_reach.jsonl`` was read under another h, cap or scaling than the rule states.
+    Checked on the stream's fold row and on its reading rows (once per stream and field); a reading row
+    without one of the keys is not refused for it."""
+    want = rule["protocol"]
+    out = []
+    for fold, row in sorted(fold_rows.items()):
+        scaling = C.stream_scaling_of(fold, want["stream_scaling"])
+        window = C.scaling_window(want["scaling_window"], want["h"]) if scaling != "none" else None
+        for key, expected in (("h", want["h"]), ("n_samples_cap", want["n_samples"]), ("stream_scaling", scaling),
+                              ("scaling_window", window)):
+            if row.get(key) != expected:
+                out.append(f"{fold}: {key} is {row.get(key)!r}, the declared protocol says {expected!r}")
+            bad = [r[key] for r in reading_rows if r.get("fold") == fold and key in r and r[key] != expected]
+            if bad:
+                out.append(f"{fold}: {key} is {bad[0]!r} on its reading rows, the declared protocol says "
+                           f"{expected!r}")
+    return out
+
+
+def source_table(rows: list[dict], rule: dict) -> dict[str, pd.DataFrame]:
+    """Which real source blocks ``rule`` (the declared ``informative_source``) calls informative.
+
+    ``rows``: the rows of ``label_reach.jsonl`` as written (``conf_pipeline.label_reach``). Per stream of
+    ``rule["folds"]`` (``folds``): the mean ARI of the rule's method on the rule's representation over the
+    windows from ``from_window`` on (with ``best``, the method whose mean is highest; ties go to the first in
+    name order). Per source block (``blocks``): the mean or the maximum of its streams (``block_rule``) and
+    whether it reaches ``min_ari``. A block with a stream that was not read, or that has no reading in the
+    region, or with fewer windows read than the region holds less the single-class ones, is ``incomplete``: its value is over the streams read and it is neither informative nor not.
+    ``summary``: the blocks, those complete and those informative. A stream read under another h, cap or
+    scaling than ``rule["protocol"]`` is refused."""
+    from .label_reach import dedup_readings
+
+    _check_rule(rule)
+    wanted = list(rule["folds"])
+    fold_list = [r for r in rows if r.get("kind") == "fold" and r.get("fold") in wanted]
+    twice = sorted({r["fold"] for r in fold_list if sum(q["fold"] == r["fold"] for q in fold_list) > 1})
+    if twice:
+        raise SystemExit(f"label_reach.jsonl has more than one fold row for {', '.join(twice)}")
+    fold_rows = {r["fold"]: r for r in fold_list}
+    reading_rows = [r for r in rows if r.get("kind", "reading") == "reading" and r.get("fold") in fold_rows]
+    problems = _protocol_problems(fold_rows, rule, reading_rows)
+    if problems:
+        raise SystemExit("label_reach.jsonl was not read under the declared protocol: " + "; ".join(problems))
+    start = int(rule["from_window"])
+    # a resumed write repeats rows: of the rows of one (stream, window, method, representation) the last stands
+    readings = pd.DataFrame([r for r in dedup_readings(reading_rows)
+                             if r.get("representation") == rule["representation"] and int(r["window"]) >= start],
+                            columns=["fold", "window", "method", "ari"])
+    readings["ari"] = pd.to_numeric(readings["ari"], errors="coerce")
+    per = readings.dropna(subset=["ari"]).groupby(["fold", "method"], sort=True)["ari"].agg(["mean", "count"])
+    rows_of = readings.groupby(["fold", "method"], sort=True).size()
+    read = set(per.index.get_level_values(0)) if len(per) else set()
+    folds = []
+    for fold in wanted:
+        row = {"fold": fold, "block": C.source_block(fold), "status": "ok", "n_windows_total": None,
+               "n_single_class_stream": None, "n_windows": 0, "method": None, "value": math.nan}
+        if fold not in fold_rows:
+            row["status"] = "not read"
+        else:
+            row.update(n_windows_total=int(fold_rows[fold]["n_windows"]),
+                       n_single_class_stream=int(fold_rows[fold]["n_single_class"]))
+            mine = per.loc[fold] if fold in read else None
+            if mine is not None and rule["method"] != BEST_METHOD:
+                mine = mine[mine.index == rule["method"]]
+            if mine is None or mine.empty:
+                row["status"] = f"no reading from window {start} on"
+            else:
+                method = mine["mean"].idxmax()
+                need = row["n_windows_total"] - start - row["n_single_class_stream"]
+                n_rows = int(rows_of.get((fold, method), 0))
+                if n_rows < need:
+                    row["status"] = f"readings missing: {n_rows} of at least {need} windows from window {start} on"
+                else:
+                    row.update(method=method, value=float(mine.loc[method, "mean"]),
+                               n_windows=int(mine.loc[method, "count"]))
+        folds.append(row)
+    ft = pd.DataFrame(folds, columns=SOURCE_FOLD_COLS)
+    for col in _SOURCE_FOLD_INTS:        # integers in the CSV and the markdown, empty where the stream was not read
+        ft[col] = pd.Series([None if r[col] is None else int(r[col]) for r in folds], index=ft.index, dtype=object)
+    blocks = []
+    for block, g in ft.groupby("block", sort=True):
+        ok = g[g["status"] == "ok"]
+        complete = len(ok) == len(g)
+        value = math.nan
+        if len(ok):
+            value = float(ok["value"].mean() if rule["block_rule"] == "mean" else ok["value"].max())
+        gaps = "; ".join(f"{f} ({s})" for f, s in zip(g["fold"], g["status"]) if s != "ok")
+        blocks.append({"block": block, "n_folds": int(len(g)), "folds": ";".join(g["fold"]),
+                       "status": "ok" if complete else f"incomplete: {gaps}", "value": value,
+                       "min_ari": float(rule["min_ari"]),
+                       "informative": bool(value >= float(rule["min_ari"]) - _EPS) if complete else None})
+    bt = pd.DataFrame(blocks, columns=SOURCE_BLOCK_COLS)
+    bt["informative"] = pd.Series([b["informative"] for b in blocks], index=bt.index, dtype=object)
+    yes = sorted(b["block"] for b in blocks if b["informative"] is True)
+    no = sorted(b["block"] for b in blocks if b["informative"] is False)
+    summary = pd.DataFrame([{
+        "n_blocks": len(blocks), "n_complete": len(yes) + len(no), "n_informative": len(yes),
+        "informative": ";".join(yes), "not_informative": ";".join(no), "method": rule["method"],
+        "representation": rule["representation"], "block_rule": rule["block_rule"],
+        "min_ari": float(rule["min_ari"]), "from_window": start}])
+    return {"summary": summary, "blocks": bt, "folds": ft}
+
+
 def families_of(declared: dict, out_dir: Path) -> list[dict]:
     """The declared families whose campaign made ``out_dir``: a campaign writes into the dir of its name,
     so a family is matched by the last component of ``out_dir`` alone. The preflight's miniature of a
@@ -91,12 +231,7 @@ def notes_for(declared: dict, path: Path, sha256: str, exploratory: bool) -> lis
     ``sha256`` the declared file read. The first line is ``EXPLORATORY`` on an exploratory reading; then,
     while the file still lists ``placeholders``, a line naming them, since those values are not decisions
     yet."""
-    notes = []
-    if exploratory:
-        notes.append("EXPLORATORY: this dir was not checked against the declared analysis.")
-    if declared.get("placeholders"):
-        notes.append("PLACEHOLDERS NOT DECIDED: " + ", ".join(declared["placeholders"]) + ". These values of the "
-                     "declared file are runnable placeholders, not yet the author's decisions.")
+    notes = D.head_lines(declared, exploratory)
     notes.append(f"The primary contrasts declared before the runs, one value per source block. Declared file: "
                  f"{path} (SHA-256 {sha256}).")
     notes += [f"family {fam['name']}: alternative {fam['alternative']}, alpha {fam['alpha']}"
@@ -108,9 +243,70 @@ def notes_for(declared: dict, path: Path, sha256: str, exploratory: bool) -> lis
               "The decision (`rejected`) is the Holm-adjusted exact p at the family's alpha. The t interval "
               "(`t_low`, `t_high`) is a 95% Student interval on the units, unadjusted and descriptive: it decides "
               "nothing.",
-              "With seven units and three declared contrasts, a two-sided rejection at alpha 0.05 needs all seven "
-              "units on one side (2 / 2 ** 7 = 0.0156, times 3 = 0.047).",
+              "Holm's procedure compares the smallest p of a family with alpha / m (m declared contrasts), the next "
+              "with alpha / (m - 1), and so on, and stops at the first that fails. With seven units a two-sided "
+              "exact p is 2 / 2 ** 7 = 0.0156 when all seven units lie on one side and at least 4 / 2 ** 7 = 0.0313 "
+              "otherwise: with three declared contrasts at alpha 0.05 the first two rejections of a family each "
+              "need all seven units on one side (0.0156 against 0.0167, then against 0.025); the third does not "
+              "(0.0313 against 0.05).",
               "Every other quantity of the reports is descriptive."]
+    return notes
+
+
+#: What each representation of ``benchmark.evaluation.label_reach`` is, in words.
+REPRESENTATION_WORDS: dict[str, str] = {
+    "raw": "the features as the runs read them, after the protocol's stream scaling",
+    "standardised": "the features standardised within each window",
+}
+
+
+def code_record(rows: list[dict], folds, out_dir: Path) -> dict:
+    """By which code ``label_reach.jsonl`` was written, and whether that is the code of the dir's runs:
+    ``label_reach_code`` (the ``code_sha256`` of the fold rows of ``folds``, ``;``-joined, ``not recorded`` for a
+    row without one), ``runs_code`` (``code.code_sha256`` of ``<out_dir>/manifest.json``, None without it) and
+    ``code_matches_runs``: False when a recorded code differs from the runs', True when every fold row records
+    the runs' code, None when either side is missing. Recorded, never a refusal."""
+    import json
+
+    codes = [r.get("code_sha256") for r in rows if r.get("kind") == "fold" and r.get("fold") in set(folds)]
+    manifest = Path(out_dir) / "manifest.json"
+    runs = (json.loads(manifest.read_text(encoding="utf-8")).get("code") or {}).get("code_sha256") \
+        if manifest.exists() else None
+    if runs is None or not codes:
+        matches = None
+    elif any(c is not None and c != runs for c in codes):
+        matches = False
+    else:
+        matches = None if any(c is None for c in codes) else True
+    shown = sorted({c or "not recorded" for c in codes})
+    return {"label_reach_code": ";".join(shown) or "not recorded", "runs_code": runs, "code_matches_runs": matches}
+
+
+def notes_sources(declared: dict, path: Path, sha256: str, exploratory: bool, code: dict | None = None) -> list[str]:
+    rule = declared["informative_source"]
+    method = ("the best of batch k-means, Ward and DBSCAN" if rule["method"] == BEST_METHOD
+              else {"kmeans": "batch k-means"}.get(rule["method"], rule["method"]))
+    rep = rule["representation"]
+    notes = D.head_lines(declared, exploratory) + [
+        f"How far the class labels of each real source block can be reached. Declared file: {path} (SHA-256 "
+        f"{sha256}).",
+        f"Per stream: the mean window ARI of {method} (given the window's true number of classes) on the "
+        f"{rep} features ({REPRESENTATION_WORDS.get(rep, rep)}), from window {int(rule['from_window'])} on, the "
+        f"region the procedures are compared on. Per block: the {rule['block_rule']} of its streams. A block is "
+        f"informative at {float(rule['min_ari']):g} or more.",
+        "The reference is label-informed and reads one window at a time: it says whether the labels are reachable "
+        "from the features at all, not how well a stream clusterer can do. It uses no result of any procedure.",
+        "A block with a stream that was not read, or with fewer windows read in the region than it holds, is incomplete: it is counted "
+        "neither as informative nor as not. In `folds`, `n_windows_total` and `n_single_class_stream` count the "
+        "whole stream; `n_windows` counts the windows read in the region.",
+    ]
+    if code is not None:
+        verdict = {True: "same code", False: "DIFFERENT code", None: "not comparable"}[code["code_matches_runs"]]
+        runs = (f"the dir's runs were made by {code['runs_code']} (`manifest.json`)" if code["runs_code"]
+                else "the dir has no run manifest (`manifest.json`) to compare with")
+        notes.append(f"Code: `label_reach.jsonl` was written by {code['label_reach_code']}; {runs}: {verdict}. "
+                     "This is recorded, not checked: after a change to the code or the protocol, delete the file "
+                     f"and the markers of the step `{LABEL_REACH_STEP}` to read the streams again.")
     return notes
 
 
@@ -124,6 +320,26 @@ def cmd_primary(out_dir: Path, declared: dict) -> dict[str, pd.DataFrame]:
     table = pd.concat([primary_table(units[units["family"] == fam["name"]], fam) for fam in families],
                       ignore_index=True)
     return {"primary": table, "units": units}
+
+
+def cmd_sources(out_dir: Path, declared: dict) -> dict[str, pd.DataFrame]:
+    """``source_table`` of ``<out_dir>/label_reach.jsonl``; its ``summary`` also says by which code the file was
+    written and whether that is the code of the dir's runs (``code_record``)."""
+    from .label_reach import read_rows
+
+    path = Path(out_dir) / "label_reach.jsonl"
+    if not path.exists():
+        raise SystemExit(f"{path} is missing: it is written by the plan step '{LABEL_REACH_STEP}' "
+                         "(conf_pipeline/campaigns/v2_all.json), which reads the real streams under the protocol")
+    if "informative_source" not in declared:
+        raise SystemExit("the declared analysis has no informative_source rule")
+    rows = read_rows(path)
+    tables = source_table(rows, declared["informative_source"])
+    code = code_record(rows, declared["informative_source"]["folds"], out_dir)
+    summary = tables["summary"]
+    for key, value in code.items():
+        summary[key] = pd.Series([value], index=summary.index, dtype=object)
+    return tables
 
 
 def _save(out_dir: Path, name: str, tables: dict[str, pd.DataFrame], notes: list[str], exploratory: bool) -> Path:
@@ -142,17 +358,25 @@ def _save(out_dir: Path, name: str, tables: dict[str, pd.DataFrame], notes: list
 def main(argv=None) -> None:
     ap = argparse.ArgumentParser(prog="python -m conf_pipeline.readings_declared", description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="command", required=True)
-    sp = sub.add_parser("primary")
-    sp.add_argument("--out-dir", type=Path, required=True)
-    sp.add_argument("--declared", type=Path, default=None, help="the declared analysis (default: the campaigns' file)")
-    sp.add_argument("--exploratory", action="store_true",
-                    help="read a dir that was not made under the declared file; the tables go under report/exploratory/")
+    for name in ("primary", "sources"):
+        sp = sub.add_parser(name)
+        sp.add_argument("--out-dir", type=Path, required=True)
+        sp.add_argument("--declared", type=Path, default=None, help="the declared analysis (default: the campaigns' file)")
+        sp.add_argument("--exploratory", action="store_true",
+                        help="read a dir that was not made under the declared file; the tables go under "
+                             "report/exploratory/")
     a = ap.parse_args(argv)
     declared = D.load(a.declared) if a.exploratory else D.check(a.out_dir, a.declared)
     path = Path(a.declared or D.DEFAULT)
-    notes = notes_for({**declared, "families": families_of(declared, a.out_dir)}, path, D.sha256_of(path),
-                      a.exploratory)
-    print(_save(a.out_dir, "primary", cmd_primary(a.out_dir, declared), notes, a.exploratory))
+    sha = D.sha256_of(path)
+    if a.command == "primary":
+        notes = notes_for({**declared, "families": families_of(declared, a.out_dir)}, path, sha, a.exploratory)
+        tables = cmd_primary(a.out_dir, declared)
+    else:
+        tables = cmd_sources(a.out_dir, declared)
+        code = {k: tables["summary"].iloc[0][k] for k in ("label_reach_code", "runs_code", "code_matches_runs")}
+        notes = notes_sources(declared, path, sha, a.exploratory, code=code)
+    print(_save(a.out_dir, a.command, tables, notes, a.exploratory))
 
 
 if __name__ == "__main__":

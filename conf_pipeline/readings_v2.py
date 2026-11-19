@@ -36,6 +36,7 @@ import numpy as np
 import pandas as pd
 
 from . import _common as C
+from . import inference as I
 
 METRIC = "lag_ari_win_tail_mean"
 ONLINE, FROZEN, DEFAULT, REFERENCE = "confstream", "frozen_prefix", "default", "oracle_static"
@@ -230,7 +231,8 @@ def interval(per_seed: pd.Series, n_boot: int = 2000, seed: int = 0) -> tuple[fl
 
 def factor_effects(gain: pd.DataFrame, n_boot: int = 2000) -> pd.DataFrame:
     """Per factor and level: the mean gain over the factorial streams at that level (algorithms and streams
-    averaged within a realisation first), with the interval over realisations."""
+    averaged within a realisation first), with the interval over realisations and the standard error of that
+    mean over the realisations (``se``; NaN with one)."""
     g = gain.assign(design=gain["fold"].map(design_of)).dropna(subset=["design"])
     rows = []
     for f in FACTORS:
@@ -239,13 +241,14 @@ def factor_effects(gain: pd.DataFrame, n_boot: int = 2000) -> pd.DataFrame:
             per_seed = sub.groupby("seed")["gain"].mean()
             lo, hi = interval(per_seed, n_boot)
             rows.append({"factor": f, "level": level, "gain": float(per_seed.mean()), "low": lo, "high": hi,
-                         "n_realisations": int(len(per_seed)), "n_streams": int(sub["fold"].nunique())})
+                         "se": I.paired_se(per_seed.tolist()), "n_realisations": int(len(per_seed)), "n_streams": int(sub["fold"].nunique())})
     return pd.DataFrame(rows)
 
 
 def stationary_controls(runs: pd.DataFrame, n_boot: int = 2000) -> pd.DataFrame:
     """On the streams that never change: online minus frozen-prefix (a loss is the cost of tuning on), with its
-    interval over realisations, and the online arm's mean number of incumbent switches."""
+    interval over realisations, the standard error of that mean over the realisations (``se``; NaN with one),
+    and the online arm's mean number of incumbent switches."""
     s = runs[runs["fold"].str.contains("stationary")]
     gain = paired_gain(s)
     rows = []
@@ -254,7 +257,7 @@ def stationary_controls(runs: pd.DataFrame, n_boot: int = 2000) -> pd.DataFrame:
         lo, hi = interval(per_seed, n_boot)
         on = s[(s["fold"] == fold) & (s["arm"] == ONLINE)]
         rows.append({"fold": fold, "gain": float(per_seed.mean()), "low": lo, "high": hi,
-                     "n_realisations": int(len(per_seed)),
+                     "se": I.paired_se(per_seed.tolist()), "n_realisations": int(len(per_seed)),
                      "online_switches_mean": float(on["n_switches"].mean()) if "n_switches" in on else np.nan})
     return pd.DataFrame(rows)
 
@@ -283,15 +286,16 @@ def _block(d: int) -> str | None:
 
 def _groups_of(cells: pd.DataFrame, value: str, by: list[str], n_boot: int = 2000) -> pd.DataFrame:
     """Per ``by`` + stream group: streams and algorithms averaged within a seed (a realisation on a synthetic
-    stream), then the mean over seeds with the interval that redraws them."""
+    stream), then the mean over seeds with the interval that redraws them and the standard error of that mean
+    over the realisations (``se``; NaN with one)."""
     c = cells.assign(group=cells["fold"].map(C.stream_group))
     rows = []
     for key, g in c.groupby([*by, "group"], sort=True):
         per_seed = g.groupby("seed")[value].mean()
         lo, hi = interval(per_seed, n_boot)
         rows.append({**dict(zip([*by, "group"], key)), value: float(per_seed.mean()), "low": lo, "high": hi,
-                     "n_seeds": int(len(per_seed)), "n_cells": int(g[["algo", "fold"]].drop_duplicates().shape[0])})
-    return pd.DataFrame(rows, columns=[*by, "group", value, "low", "high", "n_seeds", "n_cells"])
+                     "se": I.paired_se(per_seed.tolist()), "n_seeds": int(len(per_seed)), "n_cells": int(g[["algo", "fold"]].drop_duplicates().shape[0])})
+    return pd.DataFrame(rows, columns=[*by, "group", value, "low", "high", "se", "n_seeds", "n_cells"])
 
 
 def freeze_tables(online: pd.DataFrame, frozen: dict[int, pd.DataFrame], min_tail: int = 10,

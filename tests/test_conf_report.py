@@ -881,6 +881,62 @@ def test_variants_of_a_source_are_averaged_before_the_sources_and_seeds_add_no_b
     assert real["share_cells_below_threshold"] == pytest.approx(1 / 4)
 
 
+def _pairs(rows):
+    return pd.DataFrame([{"algo": a, "fold": f, "group": g, "block": b, "replicate": r, "delta": d, "n_common": 5}
+                         for a, f, g, b, r, d in rows])
+
+
+def test_a_cell_carries_the_standard_error_of_its_replicates_and_a_verdict_from_their_interval():
+    pairs = _pairs([("A", "covtype", "real", "covtype", s, d) for s, d in zip((101, 102, 103), (0.10, 0.12, 0.14))]
+                   + [("B", "covtype", "real", "covtype", s, d) for s, d in zip((101, 102, 103), (-0.2, 0.3, 0.1))]
+                   + [("C", "covtype", "real", "covtype", "fixed", 0.4)]
+                   + [("D", "covtype", "real", "covtype", s, 0.05) for s in (101, 102)])
+    agg = AS.aggregate_contrast(pairs, n_boot=50)
+    cells = agg["cells"].set_index("algo")
+    assert cells.loc["A", "se"] == pytest.approx(0.02 / 3 ** 0.5) and cells.loc["A", "verdict"] == "above"
+    assert cells.loc["A", "t_low"] > 0 and cells.loc["A", "n_replicates"] == 3
+    assert cells.loc["B", "verdict"] == "undecided" and cells.loc["B", "t_low"] < 0 < cells.loc["B", "t_high"]
+    assert cells.loc["C", "replicate_status"] == "no replicate" and cells.loc["C", "verdict"] == "no replicate"
+    assert _math.isnan(cells.loc["C", "se"])                                 # one replicate: no error, not zero
+    assert cells.loc["D", "replicate_status"] == "replicates identical" and cells.loc["D", "verdict"] == "no replicate"
+    assert _math.isnan(cells.loc["D", "se"])
+    real = agg["groups"].query("level == 'group' and unit == 'real'").iloc[0]
+    assert (real["n_cells_above"], real["n_cells_below"], real["n_cells_undecided"],
+            real["n_cells_no_replicate"]) == (1, 0, 1, 2)
+    wide = AS.aggregate_contrast(pairs, n_boot=50, level=0.5)["cells"].set_index("algo")
+    assert wide.loc["A", "t_low"] > cells.loc["A", "t_low"]                  # a lower level: a narrower interval
+
+
+def test_per_algorithm_effects_and_the_mean_without_each_algorithm_stand_beside_the_pooled_one():
+    pairs = _pairs([("A", "covtype", "real", "covtype", 101, 0.9), ("B", "covtype", "real", "covtype", 101, 0.0),
+                    ("A", "kdd99", "real", "kdd99", 101, 0.5), ("B", "kdd99", "real", "kdd99", 101, -0.1)])
+    g = AS.aggregate_contrast(pairs, n_boot=50)["groups"].set_index(["level", "unit"])
+    assert g.loc[("group", "real"), "delta_block_mean"] == pytest.approx((0.45 + 0.2) / 2)
+    assert g.loc[("per_algorithm", "real/A"), "delta_block_mean"] == pytest.approx(0.7)
+    assert g.loc[("per_algorithm", "real/B"), ["n_blocks_above_0", "n_blocks_below_0"]].tolist() == [0, 1]
+    assert g.loc[("without_algorithm", "real/without A"), "delta_block_mean"] == pytest.approx(-0.05)
+    assert g.loc[("without_algorithm", "real/without B"), "delta_block_mean"] == pytest.approx(0.7)
+    assert g.loc[("without_algorithm", "real/without A"), "n_algorithms"] == 1
+    assert g.loc[("without_algorithm", "real/without A"), ["n_blocks", "n_blocks_below_0"]].tolist() == [2, 1]
+
+
+def test_the_contrast_report_prints_replicate_verdicts_per_algorithm_effects_and_leave_one_algorithm_out(tmp_path):
+    from tests._split_fixture import make_out_dir
+
+    out = make_out_dir(tmp_path / "o", arms=("default", "scaled_default", "confstream", "frozen_prefix"))
+    report.write_contrasts(out, level=0.9)
+    rep = out / "report" / "contrasts"
+    cells = pd.read_csv(rep / "cells.csv")
+    assert {"se", "t_low", "t_high", "replicate_status", "verdict"} <= set(cells.columns)
+    fixed = cells.query("contrast == 'scaled_default-default' and subset == 'all'")
+    assert len(fixed) and (fixed["replicate_status"] == "no replicate").all()   # two fixed arms: one replicate
+    groups = pd.read_csv(rep / "groups.csv")
+    assert {"group", "per_algorithm", "without_algorithm"} <= set(groups["level"])
+    md = (rep / "contrasts.md").read_text()
+    assert "**Replicates.**" in md and "level 0.9" in md and "/without " in md
+    assert "descriptive and unadjusted for the number of cells" in md
+
+
 def test_contrasts_end_to_end_on_a_split_dir_with_failures_and_coverage(tmp_path):
     from tests._split_fixture import make_out_dir
 

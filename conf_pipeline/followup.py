@@ -18,7 +18,7 @@ below is a flag and a placeholder.
 - ``recovery`` (E8)  ``make_robustness_extra.py``'s recovery after drift, per event, with censoring, and
   a check against the printed numbers.
 - ``equivalence`` (E6)  two one-sided tests of the main paired contrasts against a margin, and per pair
-  the seed-noise band beside the equivalence reading.
+  the seed-noise band beside the equivalence reading, in ARI and on the scale of each source block.
 - ``figure`` (E10)  Figure 1's data regenerated from ``windows.jsonl`` and compared with the paper's.
 - ``feasibility`` (E10)  the runtime gate replayed from the member logs, and the counterfactual without
   each window's fastest member.
@@ -43,7 +43,9 @@ import numpy as np
 import pandas as pd
 
 from . import _common as C
+from . import analysis_support as AS
 from . import analyze, report
+from . import declared as D
 from . import robustness as R
 from . import robustness_check as RC
 from . import selection as S
@@ -62,6 +64,14 @@ CI90 = (5.0, 95.0)
 MARGIN = 0.05
 MIN_SPREAD = C.MIN_CEILING_GAIN
 MIN_MEMBERS = 3
+#: Placeholders, each a flag: the equivalence margin on the scale of a source block (a share of the distance
+#: from a uniform pick among the algorithms to the block's best one), and the smallest such distance a block
+#: is normalised on (``analysis_support.MIN_DENOMINATOR``, the one default).
+RELATIVE_MARGIN = 0.25
+MIN_DENOMINATOR = AS.MIN_DENOMINATOR
+#: The level of the Student interval a pair's verdict is read from (``--level``; the declared analysis states
+#: its own, ``replicates.level``).
+LEVEL = 0.95
 #: ``make_robustness_extra.py``'s recovery rule: within this of the reference, ``report.RECOVERY_RUN``
 #: windows in a row, with its float slack.
 RECOVERY_DELTA = 0.05
@@ -1219,14 +1229,43 @@ def recovery_check(text: str, summaries: dict, shortfall: pd.DataFrame) -> pd.Da
 def run_seeds(runs: pd.DataFrame) -> pd.DataFrame:
     """``robustness.load_inputs``' ``seeds`` without its other inputs: per ok run of a protocol algorithm under
     ``robustness.ARMS``, the tail ARI, a fixed configuration's mean set beside every tuner seed under the split
-    seed policy (``report.replicate_view``)."""
-    r = runs[runs["arm"].isin(list(R.ARMS))]
-    seeds = r[["algo", "fold", "arm", "seed"]].copy()
-    seeds["value"] = pd.to_numeric(r[R.TAIL], errors="coerce") if R.TAIL in r else np.nan
-    seeds = seeds.dropna(subset=["value"]).reset_index(drop=True)
-    if not r.empty and report.is_split(r):
-        seeds = report.replicate_view(seeds, split=True)[["algo", "fold", "arm", "seed", "value"]]
-    return seeds
+    seed policy (``report.replicate_view``): the ok runs of ``robustness.ARMS``, read by
+    ``analyze.replicate_seeds``."""
+    return analyze.replicate_seeds(runs[runs["arm"].isin(list(R.ARMS))])
+
+
+def cell_values(seeds: pd.DataFrame, arm: str) -> pd.DataFrame:
+    """``algo, fold, value``: ``arm``'s mean over its seeds per (algorithm, stream), from ``run_seeds`` rows;
+    what ``analysis_support.block_scales`` reads."""
+    return seeds[seeds["arm"] == arm].groupby(["algo", "fold"])["value"].mean().reset_index()
+
+
+SCALE_ERROR_COLS = ["n_scale_replicates", "denominator_se", "denominator_over_se"]
+
+
+def denominator_errors(seeds: pd.DataFrame, arm: str, scales: pd.DataFrame) -> pd.DataFrame:
+    """``scales`` (``analysis_support.block_scales`` of ``cell_values(seeds, arm)``) with, per block, how much
+    its denominator moves with the seeds of ``arm`` (``run_seeds`` rows): the denominator recomputed on each
+    seed alone (``block_scales`` of that seed's cells, where the block has two algorithms or more), their number
+    (``n_scale_replicates``), ``inference.paired_se`` over them (``denominator_se``, NaN with fewer than two)
+    and ``denominator_over_se`` (NaN without a positive standard error)."""
+    from . import inference as I
+
+    per: dict[str, list[float]] = {}
+    sub = seeds[seeds["arm"] == arm] if len(seeds) else seeds
+    for _, g in (sub.groupby("seed", sort=True) if len(sub) else ()):
+        one = AS.block_scales(g.groupby(["algo", "fold"])["value"].mean().reset_index())
+        for block, n, den in zip(one["block"], one["n_algorithms"], one["denominator"]):
+            if n >= 2:
+                per.setdefault(block, []).append(float(den))
+    out = scales.copy()
+    blocks = list(out["block"])
+    se = [I.paired_se(per.get(b, [])) for b in blocks]
+    out["n_scale_replicates"] = [len(per.get(b, [])) for b in blocks]
+    out["denominator_se"] = se
+    out["denominator_over_se"] = [float(d) / s if s == s and s > _EPS else np.nan
+                                  for d, s in zip(out["denominator"], se)]
+    return out
 
 
 def tost_verdict(low: float, high: float, margin: float) -> str:
@@ -1266,14 +1305,22 @@ def equivalence_table(seeds: pd.DataFrame, margin: float = MARGIN, n_boot: int =
 
 
 def pair_equivalence(summary: pd.DataFrame, seeds: pd.DataFrame, margin: float = MARGIN, other: str = "frozen_prefix",
-                     metric: str = report.TAIL) -> pd.DataFrame:
+                     metric: str = report.TAIL, scales: pd.DataFrame | None = None,
+                     relative_margin: float = RELATIVE_MARGIN, level: float = 0.95) -> pd.DataFrame:
     """Per (algo, fold): ``gap = confstream - other`` on the seed means, the seed-noise band
     ``max(sd_confstream, sd_other)`` of ``analyze.win_tie_loss`` (sample sd over seeds, a missing sd read as 0;
     ``within_band`` is its tie), and an equivalence reading of the pair itself: a paired t interval at 90% over
     the seeds both arms ran (differences seed by seed), ``equivalent`` when it lies in (-margin, +margin);
     undefined with fewer than two seeds or no spread among the differences (``status``). The band says whether
-    the gap is distinguishable from seed noise; the interval whether it is shown to be small. They differ."""
+    the gap is distinguishable from seed noise; the interval whether it is shown to be small. They differ.
+    With ``scales`` (``analysis_support.block_scales``) the gap and its interval are also given on the scale of
+    the pair's source block, and ``equivalent_normalised`` reads them against ``relative_margin``; they are
+    undefined where the block has no scale. ``se``, ``n_replicates``, ``replicate_status`` and ``verdict``
+    (``analysis_support.replicate_summary`` at ``level``) read the paired differences themselves; the band stays
+    beside them as a secondary column."""
     from scipy import stats
+
+    from . import analysis_support as AS
 
     sd = analyze.sd_column(metric)
     valid = analyze._complete(analyze._protocol(summary))
@@ -1285,6 +1332,8 @@ def pair_equivalence(summary: pd.DataFrame, seeds: pd.DataFrame, margin: float =
 
     va, vb = by_pair(ONLINE), by_pair(other)
     empty = pd.Series(dtype=float)
+    ok = scales[scales["status"] == "ok"] if scales is not None and len(scales) else None
+    dens = dict(zip(ok["block"], ok["denominator"])) if ok is not None else {}
     rows = []
     for key in sorted(k for k in a if k in b):
         fold, algo = key
@@ -1301,10 +1350,20 @@ def pair_equivalence(summary: pd.DataFrame, seeds: pd.DataFrame, margin: float =
         else:
             half = float(stats.t.ppf(0.95, n - 1)) * float(d.std(ddof=1)) / math.sqrt(n)
             lo, hi = float(d.mean()) - half, float(d.mean()) + half
+        den = dens.get(C.source_block(fold))
+        norm = {"gap_normalised": np.nan, "low90_normalised": np.nan, "high90_normalised": np.nan,
+                "relative_margin": relative_margin, "equivalent_normalised": None}
+        if den:
+            norm.update(gap_normalised=gap / den, low90_normalised=lo / den, high90_normalised=hi / den)
+            if status == "ok":
+                norm["equivalent_normalised"] = bool(-relative_margin < lo / den and hi / den < relative_margin)
         rows.append({"algo": algo, "fold": fold, "group": C.stream_group(fold), "contrast": f"{ONLINE} - {other}",
                      "gap": gap, "band": band, "within_band": abs(gap) <= band + _EPS,
                      "n_paired_seeds": n, "low90": lo, "high90": hi, "margin": margin,
-                     "equivalent": (None if status != "ok" else bool(-margin < lo and hi < margin)), "status": status})
+                     "equivalent": (None if status != "ok" else bool(-margin < lo and hi < margin)), "status": status,
+                     **{k: v for k, v in AS.replicate_summary(d.tolist(), level).items()
+                        if k in ("se", "n_replicates", "replicate_status", "verdict")},
+                     **norm})
     return pd.DataFrame(rows)
 
 
@@ -1864,14 +1923,33 @@ def cmd_recovery(out_dir: Path, drop_straddling: bool = False, delta: float = RE
                  suffix="_drop_straddling" if drop_straddling else "")
 
 
-def cmd_equivalence(out_dir: Path, margin: float = MARGIN, n_boot: int = N_BOOT,
-                    boot_seed: int = BOOT_SEED) -> list[Path]:
+def cmd_equivalence(out_dir: Path, margin: float = MARGIN, n_boot: int = N_BOOT, boot_seed: int = BOOT_SEED,
+                    relative_margin: float = RELATIVE_MARGIN, scale_arm: str = ONLINE,
+                    min_denominator: float = MIN_DENOMINATOR, suffix: str = "", level: float = LEVEL,
+                    head=()) -> list[Path]:
+    """The equivalence reading of ``out_dir`` (E6). The contrasts read the protocol algorithms (``_ok_runs``);
+    the scale of a source block is over the campaign's algorithms, as the held-out choice's candidates are:
+    every ok run but those of the implementation variants (``_common.IMPL_VARIANTS``), a label variant the
+    campaign runs in its reference's place included. ``head``: the lines the markdown opens with, below its
+    title (what the reading was checked against: ``declared.head_lines``)."""
     runs = _ok_runs(out_dir)
     seeds = run_seeds(runs)
+    campaign = _ok_runs(out_dir, protocol=False)
+    campaign = campaign[~campaign["algo"].isin(list(C.IMPL_VARIANTS))] if len(campaign) else campaign
+    scale_seeds = run_seeds(campaign) if len(campaign) else pd.DataFrame(columns=["algo", "fold", "arm", "seed", "value"])
+    scale_cells = cell_values(scale_seeds, scale_arm)
+    if scale_cells.empty:
+        raise SystemExit(f"the scale arm {scale_arm!r} has no ok run with a tail reading in {out_dir}: no block "
+                         "would have a scale; name an arm the dir ran (--scale-arm)")
+
     eq = equivalence_table(seeds, margin, n_boot, boot_seed)
+    scales = denominator_errors(scale_seeds, scale_arm, AS.block_scales(scale_cells, min_denominator))
+    eq_norm = equivalence_table(AS.normalised(seeds, scales), relative_margin, n_boot, boot_seed)
+    pooled_norm = eq_norm[eq_norm["algo"] == "pooled"] if len(eq_norm) else eq_norm
     summary = report.summary_table(out_dir)
-    pairs = pd.concat([pair_equivalence(summary, seeds, margin, o) for o in ("frozen_prefix", "default")],
-                      ignore_index=True)
+    pairs = pd.concat([pair_equivalence(summary, seeds, margin, o, scales=scales, relative_margin=relative_margin,
+                                        level=level)
+                       for o in ("frozen_prefix", "default")], ignore_index=True)
     cross = (pairs.assign(equivalent=pairs["equivalent"].map({True: "equivalent", False: "not equivalent",
                                                               None: "undefined"}).fillna("undefined"))
              .groupby(["contrast", "within_band", "equivalent"]).size().rename("n_pairs").reset_index())
@@ -1880,20 +1958,47 @@ def cmd_equivalence(out_dir: Path, margin: float = MARGIN, n_boot: int = N_BOOT,
     ties_check = {"win_tie_loss ties (confstream vs default)": int(wtl["ties"].sum()),
                   "within_band here": int(p_def["within_band"].sum())}
     pooled = eq[eq["algo"] == "pooled"]
-    lines = _header(out_dir, "equivalence") + [
+    title = _header(out_dir, "equivalence")
+    lines = title[:2] + ([*head, ""] if head else []) + title[2:] + [
         "## What is read", "",
         f"The run rows' tail ARI (`{R.TAIL}`) of the protocol algorithms, as `robustness` reads them. The contrasts "
         "`confstream - default` and `confstream - frozen_prefix` per stream group, pooled over the algorithms (and "
         "per algorithm in `equivalence.csv`), units fold and source block, by `robustness.unit_statistics` itself; "
         f"the 90% interval is the 5th and 95th percentile of the same bootstrap draws ({n_boot} replicates, seed "
         f"{boot_seed}) that give the published 95% one. Two one-sided tests at 5% each against the margin {margin} "
-        "(`--margin`, a placeholder, not a finding): **equivalent** only when the whole 90% interval lies in "
-        "(-margin, +margin); **different beyond the margin** when it lies wholly outside; otherwise not shown "
-        "equivalent.", "",
+        "(`--margin`): **equivalent** only when the whole 90% interval lies in (-margin, +margin); **different "
+        "beyond the margin** when it lies wholly outside; otherwise not shown equivalent.", "",
         "## Pooled contrasts", "",
         _table(pooled, ["contrast", "unit", "group", "point", "low90", "high90", "low95", "high95", "verdict",
                         "n_pairs", "n_units"]),
+        "## Pooled contrasts on the scale of each source block", "",
+        f"The same contrasts with every score put on the scale of its source block. Under `{scale_arm}`, an "
+        "algorithm's score in a block is its mean over the streams of the block it has a reading on, `q_best` the "
+        "best algorithm's and `q_random` the mean over the algorithms (a uniform pick among them); a score becomes "
+        "(q - q_random) / (q_best - q_random), so a difference of 1 is the distance from a uniform pick to the "
+        "block's best algorithm (`scales.csv`). The scale is over the campaign's algorithms, as the held-out "
+        "choice's candidates are: every algorithm of the dir but the implementation variants, a label variant the "
+        "campaign runs in its reference's place included, so it can hold an algorithm the contrasts above do not "
+        "rank; their list is the column `algorithms` of `scales.csv`. "
+        f"**Equivalent** when the whole 90% interval lies within +-{relative_margin} (`--relative-margin`). A "
+        f"block whose algorithms differ by less than {min_denominator} (`--min-denominator`), or not at all, has "
+        f"no scale and is left out: {int((scales['status'] != 'ok').sum())} of {len(scales)} blocks. Where every "
+        "algorithm scores near zero the absolute margin is wider than the scores themselves; this reading is the "
+        "one that can tell such a source's contrasts apart.", "",
+        f"The scale is estimated from the same runs (the seed means of `{scale_arm}`) and held fixed in the "
+        "interval, which redraws units and seeds but not the scale, so its own error is not in the interval. It is "
+        "also biased upward: `q_best` is the best of several noisy means. On this scale **equivalent** is "
+        "therefore optimistic and **different beyond the margin** conservative. How much the denominator moves "
+        f"with the seeds is in `scales.csv`: `n_scale_replicates` (the seeds of `{scale_arm}`), `denominator_se` "
+        "(the denominator recomputed on each seed alone, its standard error over the seeds) and "
+        "`denominator_over_se`.", "",
+        _table(pooled_norm, ["contrast", "unit", "group", "point", "low90", "high90", "low95", "high95", "verdict",
+                             "n_pairs", "n_units"]),
         "## Per algorithm-stream pair", "",
+        "`se` is the standard error of the mean paired difference over the seeds both arms ran and `verdict` reads "
+        f"its Student interval at level {level:g} (`--level`; `above`, `below`, `undecided`, or `no replicate` with "
+        "fewer than two paired seeds or no spread among the differences); the band is kept beside it as a "
+        "secondary column. "
         "Two different readings of `confstream - X` on one pair (`pairs.csv`). **Within the seed-noise band**: "
         "|gap| <= max(sd_confstream, sd_X), the sample sd over seeds of each arm's tail ARI (`analyze.win_tie_loss`'s "
         "tie): the gap is not told apart from seed noise. **Equivalent at the margin**: a paired t interval at 90% "
@@ -1904,8 +2009,9 @@ def cmd_equivalence(out_dir: Path, margin: float = MARGIN, n_boot: int = N_BOOT,
         _table(cross),
         f"Check: {ties_check}.", "",
     ]
-    return _save(out_dir, "equivalence", {"equivalence": eq, "pairs": pairs, "pairs_crosstab": cross},
-                 "\n".join(lines) + "\n")
+    return _save(out_dir, "equivalence", {"equivalence": eq, "equivalence_normalised": eq_norm, "scales": scales,
+                                          "pairs": pairs, "pairs_crosstab": cross}, "\n".join(lines) + "\n",
+                 suffix=suffix)
 
 
 def cmd_figure(out_dir: Path, published_dir: Path = PAPER_DAT) -> list[Path]:
@@ -2108,8 +2214,20 @@ def main(argv=None) -> None:
                     help="leave the window that holds a boundary out of every reading")
     sp.add_argument("--delta", type=float, default=RECOVERY_DELTA)
     sp.add_argument("--published", type=Path, default=RC.PUBLISHED)
-    sp = sub("equivalence", "E6: two one-sided tests of the main contrasts")
+    sp = sub("equivalence", "E6: two one-sided tests of the main contrasts, in ARI and on the scale of each block")
     sp.add_argument("--margin", type=float, default=MARGIN, help="equivalence margin in tail ARI (a placeholder)")
+    sp.add_argument("--relative-margin", type=float, default=RELATIVE_MARGIN,
+                    help="equivalence margin on the scale of a source block (a placeholder)")
+    sp.add_argument("--scale-arm", default=ONLINE, choices=R.ARMS,
+                    help="the arm whose scores give each block its scale (one of the arms the reading keeps)")
+    sp.add_argument("--min-denominator", type=float, default=MIN_DENOMINATOR,
+                    help="the smallest best-minus-uniform distance a block is normalised on (a placeholder)")
+    sp.add_argument("--level", type=float, default=LEVEL,
+                    help="the level of the Student interval a pair's verdict is read from")
+    sp.add_argument("--declared", type=Path, default=None, help="the declared analysis (default: the campaigns' file)")
+    sp.add_argument("--exploratory", action="store_true",
+                    help="read with values the dir's declared analysis does not state; the files get the suffix "
+                         "_exploratory")
     boot(sp)
     sp = sub("figure", "E10: Figure 1 data regenerated and compared")
     sp.add_argument("--published-dir", type=Path, default=PAPER_DAT)
@@ -2136,7 +2254,24 @@ def main(argv=None) -> None:
     elif a.command == "recovery":
         paths = cmd_recovery(out, a.drop_straddling, a.delta, a.published)
     elif a.command == "equivalence":
-        paths = cmd_equivalence(out, a.margin, a.n_boot, a.boot_seed)
+        if a.exploratory:
+            head = D.head_lines(D.load(a.declared), exploratory=True)
+        else:
+            declared = D.of_dir(out, a.declared)
+            if declared is None:
+                if a.declared is not None:
+                    raise SystemExit(f"{out} names no declared analysis, so --declared {a.declared} cannot be checked "
+                                     "against it: read it with --exploratory, or without --declared")
+                head = [D.UNDECLARED]
+            else:
+                for key, given in (("absolute", a.margin), ("relative", a.relative_margin),
+                                   ("scale_arm", a.scale_arm), ("min_denominator", a.min_denominator)):
+                    D.require(declared, f"equivalence.{key}", given)
+                D.require(declared, "replicates.level", a.level)
+                head = [*D.head_lines(declared, exploratory=False), D.checked_line(Path(a.declared or D.DEFAULT))]
+        paths = cmd_equivalence(out, a.margin, a.n_boot, a.boot_seed, a.relative_margin, a.scale_arm,
+                                a.min_denominator, suffix="_exploratory" if a.exploratory else "", level=a.level,
+                                head=head)
     elif a.command == "figure":
         paths = cmd_figure(out, a.published_dir)
     elif a.command == "feasibility":

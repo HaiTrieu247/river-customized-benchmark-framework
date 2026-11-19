@@ -16,7 +16,7 @@ A bundle holds:
 - ``configs/``: the plan file, every campaign config it runs, derived ones included, and the declared
   analysis those configs name;
 - ``results/<out dir>/``: the result tables (``runs.jsonl``, ``windows.jsonl``, ``sweep*.jsonl``,
-  ``oracle_static.json``, ``environment.jsonl``), the run and campaign manifests, the reports and, with
+  ``oracle_static.json``, ``environment.jsonl``, and ``label_reach.jsonl`` where a dir has it), the run and campaign manifests, the reports and, with
   ``--logs copy`` (the default), the member, shadow, lifecycle and prediction logs;
 - ``data_checksums.json``: the content hash of every stream each out dir read, from its run manifest;
 - ``runall.jsonl``: the plan's step log, when there is one;
@@ -44,6 +44,9 @@ from . import _common as C
 
 RESULT_FILES = ("runs.jsonl", "windows.jsonl", "sweep.jsonl", "sweep_windows.jsonl", "oracle_static.json",
                 "manifest.json", "environment.jsonl")
+#: Result files only some dirs have by design (the k-means reference is read once, into the main run's dir):
+#: copied where they exist, never reported absent.
+OPTIONAL_FILES = ("label_reach.jsonl",)
 ALWAYS_DIRS = ("campaign", "report")
 LOG_DIRS = ("members", "shadow", "lifecycle", "predictions")
 #: The modules whose steps only read results and write reports: what ``rebuild.sh`` reruns.
@@ -230,6 +233,9 @@ def _write(into: Path, out_dirs, keys, prov, why, plan_path, configs, extra, log
         dst = into / "results" / key
         absent = [f for f in RESULT_FILES if not (d / f).exists()]
         for f in RESULT_FILES:
+            if (d / f).exists():
+                _copy(d / f, dst / f)
+        for f in OPTIONAL_FILES:
             if (d / f).exists():
                 _copy(d / f, dst / f)
         for sub in ALWAYS_DIRS + (LOG_DIRS if logs == "copy" else ()):

@@ -235,3 +235,16 @@ def test_a_budget_reads_only_the_cells_every_budget_has_and_counts_the_hours_of_
     assert t.loc["ec20_10", "hours_total"] == pytest.approx(3.0) and t.loc["ec20_10", "n_failed"] == 1
     assert t.loc["ec5_2", "n_cells"] == 1 == t.loc["ec20_10", "n_cells"]
     assert RV.budget_table({"empty": pd.DataFrame(), "ec5_2": small}).set_index("budget").index.tolist() == ["ec5_2"]
+
+
+def test_the_readings_over_realisations_carry_the_standard_error_of_their_mean():
+    gain = pd.DataFrame([{"algo": "A", "fold": "fd_location_abrupt_easy_early", "seed": s, "gain": g}
+                         for s, g in zip((101, 102, 103), (0.1, 0.2, 0.3))])
+    e = RV.factor_effects(gain, n_boot=50).query("factor == 'type'").iloc[0]
+    assert e["se"] == pytest.approx(0.1 / 3 ** 0.5) and e["n_realisations"] == 3
+    cells = pd.DataFrame([{"algo": "A", "fold": "scale_drift", "seed": s, "gap": g, "k": 20}
+                          for s, g in zip((101, 102, 103), (0.1, 0.2, 0.3))])
+    own = RV._groups_of(cells, "gap", ["k"], n_boot=50).iloc[0]
+    assert own["se"] == pytest.approx(0.1 / 3 ** 0.5) and own["n_seeds"] == 3
+    one = RV._groups_of(cells[cells["seed"] == 101], "gap", ["k"], n_boot=50).iloc[0]
+    assert np.isnan(one["se"])                                                # one realisation: no error

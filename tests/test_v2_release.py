@@ -318,3 +318,16 @@ def test_each_dir_says_whether_its_campaign_named_the_bundled_declared_file(tmp_
     out = json.loads((b / "MANIFEST.json").read_text())["out_dirs"]
     assert out["e3_mechanism_v2"]["declared_matches_release"] is False
     assert out["full_v2"]["declared_sha256"] is None and out["full_v2"]["declared_matches_release"] is None
+
+
+def test_the_label_reach_file_goes_into_the_bundle_and_is_not_missed_where_it_never_was(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    a = _out_dir(tmp_path, "full_v2")
+    _out_dir(tmp_path, "full_v2_prefix", with_sweep=False)
+    (a / "label_reach.jsonl").write_text('{"kind": "fold", "fold": "covtype"}\n')
+    bundle = RL.build([Path("conf_pipeline/out/full_v2"), Path("conf_pipeline/out/full_v2_prefix")],
+                      tmp_path / "bundle", provenance=PROV, code_archives=False)
+    m = json.loads((bundle / "MANIFEST.json").read_text())
+    assert "results/full_v2/label_reach.jsonl" in m["files"]
+    assert "results/full_v2_prefix/label_reach.jsonl" not in m["files"]
+    assert "label_reach.jsonl" not in m["out_dirs"]["full_v2_prefix"]["absent"]

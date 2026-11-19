@@ -21,6 +21,8 @@ are compared on, and how a difference is averaged up to a source block.
   the variants of a block averaged before the blocks -> per block, the mean over algorithms -> per
   stream group, the mean over blocks. Tuner seeds never add a block; uncertainty, when there are
   enough blocks, resamples blocks.
+- **Block scales** (``block_scales``, ``normalised``): a score on the scale of its source block, the block's
+  best algorithm against a uniform pick among the algorithms.
 """
 
 from __future__ import annotations
@@ -407,19 +409,50 @@ def block_bootstrap(values: pd.Series, n_boot: int = 2000, seed: int = 0, level:
     return float(lo), float(hi)
 
 
+#: What the replicates of one (algorithm, stream) say about a paired difference.
+VERDICTS: tuple[str, ...] = ("above", "below", "undecided", "no replicate")
+
+
+def replicate_summary(deltas, level: float = 0.95) -> dict:
+    """The error of a mean paired difference over its replicates: their number, the standard error of the
+    mean (``inference.paired_se``), the Student interval at ``level`` and a verdict: ``above`` or ``below``
+    when the interval excludes zero, ``undecided`` when it holds zero. A difference that rests on one
+    replicate (``replicate_status`` ``no replicate``), or on replicates that all give the same value
+    (``replicates identical``: a deterministic pair, with no spread to estimate an error from), has no
+    standard error and the verdict ``no replicate``: it is neither a tie nor a difference without error."""
+    from . import inference as I
+
+    v = [float(x) for x in deltas if not pd.isna(x)]
+    out = {"n_replicates": len(v), "se": math.nan, "t_low": math.nan, "t_high": math.nan,
+           "replicate_status": "ok", "verdict": "no replicate"}
+    if len(v) < 2:
+        out["replicate_status"] = "no replicate"
+        return out
+    se = I.paired_se(v)
+    if se <= _EPS:
+        out["replicate_status"] = "replicates identical"
+        return out
+    _, low, high = I.t_interval(v, level)
+    out.update(se=se, t_low=low, t_high=high, verdict="above" if low > 0 else "below" if high < 0 else "undecided")
+    return out
+
+
 def aggregate_contrast(pairs: pd.DataFrame, threshold: float = THRESHOLD, n_boot: int = 2000,
-                       boot_seed: int = 0) -> dict[str, pd.DataFrame]:
+                       boot_seed: int = 0, level: float = 0.95) -> dict[str, pd.DataFrame]:
     """The levels of one contrast (``paired_contrast`` rows):
 
     - ``cells``: per (algo, fold), the mean ``delta`` over its replicates with a reading, their count,
-      and whether it clears ``+threshold`` or ``-threshold``;
+      and whether it clears ``+threshold`` or ``-threshold``; the standard error of that mean over the
+      replicates, its Student interval at ``level`` and a verdict (``replicate_summary``);
     - ``algo_blocks``: per (algo, source block), the mean over the block's folds (variants) of the
       cell means;
     - ``blocks``: per source block, the mean over algorithms of ``algo_blocks``, with ``n_algorithms``;
     - ``groups``: per stream group, the mean over blocks of ``blocks`` (each block once whatever its
       variants or seeds), ``n_blocks``, ``n_algorithms``, a block-bootstrap interval when there are
       three blocks or more, the blocks above zero / below zero, and the share of cells beyond
-      ``+-threshold``; plus ``per_algorithm`` rows: per algorithm, the mean over blocks.
+      ``+-threshold``, and the cells by verdict (``n_cells_<verdict>``); ``per_algorithm`` rows: per
+      algorithm, the mean over blocks and the blocks above and below zero; ``without_algorithm`` rows: the
+      mean over blocks recomputed with that algorithm left out.
     """
     out: dict[str, pd.DataFrame] = {}
     p = pairs.dropna(subset=["delta"]) if len(pairs) else pairs
@@ -436,6 +469,10 @@ def aggregate_contrast(pairs: pd.DataFrame, threshold: float = THRESHOLD, n_boot
              .reset_index())
     cells["above_threshold"] = cells["delta"] > threshold + _EPS
     cells["below_threshold"] = cells["delta"] < -threshold - _EPS
+    keys = ["algo", "fold", "group", "block"]
+    reps = {key: replicate_summary(g["delta"].tolist(), level) for key, g in p.groupby(keys, sort=True)}
+    for col in ("se", "t_low", "t_high", "replicate_status", "verdict"):
+        cells[col] = [reps[key][col] for key in zip(*(cells[k] for k in keys))]
     out["cells"] = cells
     ab = (cells.groupby(["algo", "group", "block"], sort=True)
           .agg(delta=("delta", "mean"), n_variants=("fold", "nunique")).reset_index())
@@ -461,13 +498,87 @@ def aggregate_contrast(pairs: pd.DataFrame, threshold: float = THRESHOLD, n_boot
             # replicate-pair windows behind the cells, by point support (``point_support_status``)
             "n_pair_windows": int(csub["n_pair_windows"].sum()),
             **{f"n_point_{s}": int(csub[f"n_point_{s}"].sum()) for s in POINT_SUPPORT_STATUSES},
+            **{f"n_cells_{v.replace(' ', '_')}": int((csub["verdict"] == v).sum()) for v in VERDICTS},
         })
         absub = ab if group == "all" else ab[ab["group"] == group]
         for algo, g in absub.groupby("algo", sort=True):
             rows.append({"level": "per_algorithm", "unit": f"{group}/{algo}",
-                         "delta_block_mean": float(g["delta"].mean()), "n_blocks": int(len(g)), "n_algorithms": 1,
+                         "delta_block_mean": float(g["delta"].mean()), "n_blocks": int(len(g)),
+                         "n_blocks_above_0": int((g["delta"] > _EPS).sum()),
+                         "n_blocks_below_0": int((g["delta"] < -_EPS).sum()), "n_algorithms": 1,
                          "n_cells": int(len(csub[csub["algo"] == algo]))})
+        for algo in sorted(absub["algo"].unique()):
+            rest = absub[absub["algo"] != algo]
+            if rest.empty:
+                continue
+            left = rest.groupby(["group", "block"], sort=True)["delta"].mean()
+            rows.append({"level": "without_algorithm", "unit": f"{group}/without {algo}",
+                         "delta_block_mean": float(left.mean()), "n_blocks": int(len(left)),
+                         "n_blocks_above_0": int((left > _EPS).sum()),
+                         "n_blocks_below_0": int((left < -_EPS).sum()),
+                         "n_algorithms": int(rest["algo"].nunique()),
+                         "n_cells": int(len(csub[csub["algo"] != algo]))})
     out["groups"] = pd.DataFrame(rows)
+    return out
+
+
+# --- scores on the scale of a source block ------------------------------------------------------
+
+SCALE_COLS = ["group", "block", "n_algorithms", "algorithms", "q_best", "q_random", "denominator", "status"]
+#: The smallest best-minus-uniform distance a block is put on its own scale with, by default (a placeholder:
+#: ``followup equivalence`` and ``selection --lobo`` take it as a flag, the declared analysis states its own).
+MIN_DENOMINATOR = 0.02
+
+
+def block_scales(cells: pd.DataFrame, min_denominator: float = 0.0) -> pd.DataFrame:
+    """The scale a score is normalised on within each source block (``SCALE_COLS``).
+
+    ``cells``: ``algo, fold, value``, one row per (algorithm, stream) of ONE arm, the reference regime.
+    Within a block an algorithm's score is its mean over the streams of the block it has a reading on;
+    ``q_best`` is the best algorithm's, ``q_random`` the mean over the algorithms (what a uniform pick among
+    them is expected to score) and ``denominator`` their difference. ``algorithms`` names them, sorted and
+    ``;``-joined. A normalised score is ``(q - q_random) / denominator``: 1 for the block's best algorithm, 0
+    for a uniform pick, negative below it. ``status`` is ``ok`` or says why the block has no scale: fewer
+    than two algorithms, no spread among them, or a spread below ``min_denominator`` (the algorithms differ
+    too little there for a ratio to mean anything). The scaling-sensitivity twins are left out."""
+    c = cells.dropna(subset=["value"])
+    c = c[~c["fold"].isin(C.TWIN_FOLDS)]
+    rows = []
+    if len(c):
+        c = c.assign(block=c["fold"].map(C.source_block), group=c["fold"].map(C.stream_group))
+        per = c.groupby(["group", "block", "algo"], sort=True)["value"].mean().reset_index()
+        for (group, block), g in per.groupby(["group", "block"], sort=True):
+            best, rand = float(g["value"].max()), float(g["value"].mean())
+            den = best - rand
+            if len(g) < 2:
+                status = "fewer than two algorithms"
+            elif den <= _EPS:
+                status = "no spread among the algorithms"
+            elif den < min_denominator - _EPS:
+                status = f"denominator {den:.4g} below {min_denominator:g}"
+            else:
+                status = "ok"
+            rows.append({"group": group, "block": block, "n_algorithms": int(len(g)),
+                         "algorithms": ";".join(sorted(g["algo"])), "q_best": best, "q_random": rand,
+                         "denominator": den, "status": status})
+    return pd.DataFrame(rows, columns=SCALE_COLS)
+
+
+def normalised(values: pd.DataFrame, scales: pd.DataFrame, value: str = "value",
+               difference: bool = False) -> pd.DataFrame:
+    """``values`` (rows with ``fold`` and ``value``) on the scale of their source block (``block_scales``):
+    ``(v - q_random) / denominator``, or ``v / denominator`` when ``value`` holds a difference of two scores
+    of one block (``difference``: the offset cancels). The rows of a block without a usable scale, and of the
+    scaling-sensitivity twins, are dropped; ``values`` itself is not changed."""
+    ok = scales[scales["status"] == "ok"].set_index("block")
+    v = values[~values["fold"].isin(C.TWIN_FOLDS)]
+    if not len(ok) or not len(v):
+        return v.iloc[0:0].copy()
+    block = v["fold"].map(C.source_block)
+    keep = block.isin(ok.index)
+    out, block = v[keep].copy(), block[keep]
+    offset = 0.0 if difference else block.map(ok["q_random"]).to_numpy(dtype=float)
+    out[value] = (out[value].to_numpy(dtype=float) - offset) / block.map(ok["denominator"]).to_numpy(dtype=float)
     return out
 
 

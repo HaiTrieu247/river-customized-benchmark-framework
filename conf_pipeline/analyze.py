@@ -51,6 +51,7 @@ COST = "incumbent_throughput_sps"
 Q_ALPHA_05 = {2: 1.960, 3: 2.343, 4: 2.569, 5: 2.728, 6: 2.850, 7: 2.949, 8: 3.031, 9: 3.102, 10: 3.164}
 
 WTL_COLS = ["algo", "wins", "ties", "losses", "n_folds", "worst_gap"]
+PWTL_COLS = ["algo", "wins", "ties", "losses", "no_replicate", "n_folds"]
 PARETO_COLS = ["algo", "arm", "ari", "sps", "hv", "n_folds"]
 FIDELITY_COLS = ["arm", "spearman", "n"]
 FRIEDMAN_COLS = ["arm", "n_folds", "k", "statistic", "pvalue", "cd"]
@@ -310,6 +311,47 @@ def _typed_wtl(df: pd.DataFrame) -> pd.DataFrame:
                       "worst_gap": float})
 
 
+def replicate_seeds(runs: pd.DataFrame, metric: str = TAIL) -> pd.DataFrame:
+    """``algo, fold, arm, seed, value`` of the ok runs of ``runs`` (``report.current_runs``): the frame the
+    paired readings take. Under the split seed policy a fixed configuration's mean is set beside every tuner
+    seed (``report.replicate_view``), so that it pairs with each online replicate."""
+    cols = ["algo", "fold", "arm", "seed", "value"]
+    r = runs[runs["status"] == "ok"] if len(runs) and "status" in runs else runs
+    if r.empty or metric not in r:
+        return pd.DataFrame(columns=cols)
+    seeds = r[["algo", "fold", "arm", "seed"]].copy()
+    seeds["value"] = pd.to_numeric(r[metric], errors="coerce")
+    seeds = seeds.dropna(subset=["value"]).reset_index(drop=True)
+    if report.is_split(r):
+        seeds = report.replicate_view(seeds, split=True)[cols]
+    return seeds
+
+
+def paired_win_tie_loss(seeds: pd.DataFrame, arm: str, other: str = "default", level: float = 0.95) -> pd.DataFrame:
+    """Per algorithm, ``arm`` against ``other`` by the paired differences of their replicates (``PWTL_COLS``).
+
+    On each stream the differences are taken seed by seed (``seeds``: ``replicate_seeds``); a win when the
+    Student interval at ``level`` of their mean lies above zero, a loss when below, a tie when it holds
+    zero, and ``no_replicate`` when the stream has fewer than two paired seeds or no spread among the
+    differences (``analysis_support.replicate_summary``). ``win_tie_loss`` compares a gap with the spread of
+    each arm's own runs, which is zero for a deterministic fixed configuration; this reads the error of the
+    difference itself. A replicate is a tuner seed on a real stream and a realisation on a generated one."""
+    from . import analysis_support as AS
+
+    key = ["algo", "fold", "seed"]
+    a = seeds[seeds["arm"] == arm].groupby(key)["value"].mean()
+    b = seeds[seeds["arm"] == other].groupby(key)["value"].mean()
+    d = (a - b).dropna()
+    rows = []
+    for algo, g in d.groupby(level="algo", sort=True):
+        counts = dict.fromkeys(AS.VERDICTS, 0)
+        for _, x in g.groupby(level="fold", sort=True):
+            counts[AS.replicate_summary(x.tolist(), level)["verdict"]] += 1
+        rows.append({"algo": algo, "wins": counts["above"], "ties": counts["undecided"], "losses": counts["below"],
+                     "no_replicate": counts["no replicate"], "n_folds": sum(counts.values())})
+    return pd.DataFrame(rows, columns=PWTL_COLS)
+
+
 # --- quality against cost --------------------------------------------------------------------
 
 def pareto_table(summary: pd.DataFrame, metric: str = TAIL, cost: str = COST) -> pd.DataFrame:
@@ -425,10 +467,11 @@ def impl_table(summary: pd.DataFrame, metric: str = TAIL) -> pd.DataFrame:
 
 # --- the report --------------------------------------------------------------------------------
 
-def write_analysis(out_dir: Path, full_out_dir: Path | None = None) -> list[Path]:
+def write_analysis(out_dir: Path, full_out_dir: Path | None = None, level: float = 0.95) -> list[Path]:
     """``<out_dir>/report/``: ``analysis.md``, the CSVs behind it, and figures F1-F4.
 
-    Figures need matplotlib and are skipped without it.
+    ``level``: the Student interval the paired win/tie/loss reads its verdicts from. Figures need
+    matplotlib and are skipped without it.
     """
     out_dir = Path(out_dir)
     rep = out_dir / "report"
@@ -462,6 +505,14 @@ def write_analysis(out_dir: Path, full_out_dir: Path | None = None) -> list[Path
             if arm != "default":
                 wtl[arm] = win_tie_loss(summary, arm)
                 written.append(_csv(wtl[arm], rep / f"win_tie_loss_{arm}.csv"))
+    pwtl = {}
+    if "default" in arms:
+        # the algorithms the band table ranks: no implementation or label variant
+        seeds = replicate_seeds(_protocol(report.current_runs(out_dir)))
+        for arm in arms:
+            if arm != "default":
+                pwtl[arm] = paired_win_tie_loss(seeds, arm, level=level)
+                written.append(_csv(pwtl[arm], rep / f"paired_win_tie_loss_{arm}.csv"))
     pareto = pareto_table(summary)
     written.append(_csv(pareto, rep / "pareto.csv"))
 
@@ -480,7 +531,7 @@ def write_analysis(out_dir: Path, full_out_dir: Path | None = None) -> list[Path
     figures = _figures(out_dir, rep, summary, arms, kendall, kendall_both)
     md = rep / "analysis.md"
     md.write_text(_markdown(summary, arms, algos, fried, kendall, wtl, pareto, fid, figures,
-                            full_out_dir, impl, kendall_both, degenerate), encoding="utf-8")
+                            full_out_dir, impl, kendall_both, degenerate, pwtl=pwtl, level=level), encoding="utf-8")
     return written + [md] + figures
 
 
@@ -516,7 +567,7 @@ def _pvalue(p) -> str:
 
 
 def _markdown(summary, arms, algos, fried, kendall, wtl, pareto, fid, figures, full_out_dir,
-              impl=None, kendall_both=None, degenerate=None) -> str:
+              impl=None, kendall_both=None, degenerate=None, pwtl=None, level: float = 0.95) -> str:
     n_folds = summary["fold"].nunique() if "fold" in summary else 0
     lines = ["# conf_pipeline analysis", ""]
     lines.append(
@@ -599,6 +650,25 @@ def _markdown(summary, arms, algos, fried, kendall, wtl, pareto, fid, figures, f
         lines.append("no `default` arm in these runs")
     else:
         lines.append("no arm besides `default`")
+
+    lines += ["", "## Win/tie/loss vs default, by paired differences", ""]
+    lines.append(
+        "The same comparison read on the differences themselves: on each fold `arm - default` is taken seed by "
+        f"seed (a fixed configuration's mean beside every tuner seed), and the fold is a win when the Student "
+        f"interval at level {level:g} (`--level`) of the mean difference lies above zero, a loss when below, a "
+        "tie when it holds zero. A fold with fewer than two paired seeds, or whose differences are all equal, has "
+        "no error to read and is counted under `no_replicate`, not as a tie. The band above is the spread of each "
+        "arm's own runs (zero for a deterministic default); this is the error of the difference. The algorithms "
+        "are those of the band table. This table counts every fold with at least two paired seeds, including "
+        "cells the band table leaves out because not every seed finished; a fold where the two arms share no "
+        "seed is not counted. The counts are descriptive and unadjusted for the number of cells."
+    )
+    lines.append("")
+    if pwtl:
+        table = pd.concat([w.assign(arm=a)[["arm", *PWTL_COLS]] for a, w in pwtl.items()], ignore_index=True)
+        lines.append(_md_table(table, digits=3))
+    else:
+        lines.append("no paired reading: no `default` arm, or no arm besides it")
 
     lines += ["", "## Pareto (ARI vs throughput)", ""]
     lines.append(
@@ -944,14 +1014,16 @@ def _f4_drift(plt, out_dir: Path, rep: Path) -> list[Path]:
     return out
 
 
-def main() -> None:
+def main(argv=None) -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--out-dir", default=str(C.OUT))
     parser.add_argument("--full-out-dir", default=None,
                         help="a full-length run's out dir: adds the cap-vs-full fidelity table")
-    args = parser.parse_args()
+    parser.add_argument("--level", type=float, default=0.95,
+                        help="the level of the Student interval the paired win/tie/loss reads its verdicts from")
+    args = parser.parse_args(argv)
     full = Path(args.full_out_dir) if args.full_out_dir else None
-    for p in write_analysis(Path(args.out_dir), full_out_dir=full):
+    for p in write_analysis(Path(args.out_dir), full_out_dir=full, level=args.level):
         print(p)
 
 

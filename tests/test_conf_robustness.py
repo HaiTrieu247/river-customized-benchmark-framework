@@ -384,6 +384,7 @@ def test_write_robustness_runs_every_analysis_on_a_toy_out_dir(tmp_path):
     for heading in ("A1", "A2", "A3", "A4", "A5", "Usable streams"):
         assert heading in md
     assert "label_reach.jsonl" in md                     # A5 not run yet: said so, no numbers
+    assert "this report's own placeholders" in md and "python -m conf_pipeline.readings_declared sources" in md
     assert all(p.exists() for p in paths)
     cap = pd.read_csv(rep / "robustness" / "capture_losses.csv")
     real = cap[(cap.group == "real") & (cap.statistic == "capture") & (cap.arm == "confstream")].iloc[0]
@@ -996,6 +997,15 @@ def test_build_constructions_says_when_the_logs_carry_no_nmi(tmp_path):
     cons, nmi_ref, notes = R.build_constructions(out)
     assert [c.metric for c in cons] == ["ari", "ari"]
     assert notes and "nmi" in notes[0].lower()
+
+
+def test_the_a5_section_says_the_raw_features_are_the_stream_as_the_runs_read_it(tmp_path):
+    out = _toy_out_dir(tmp_path / "out")
+    (out / "label_reach.jsonl").write_text(json.dumps({"kind": "reading", "fold": "covtype", "window": 25,
+                                                       "method": "kmeans", "representation": "raw", "ari": 0.5}) + "\n")
+    R.write_robustness(out, n_boot=10, rep_dir=tmp_path / "rep")
+    md = (tmp_path / "rep" / "robustness.md").read_text()
+    assert "the stream as the runs read it: after the protocol's stream scaling" in md
 
 
 def test_write_robustness_adds_the_p12_tables_and_section(tmp_path):

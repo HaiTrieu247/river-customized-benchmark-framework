@@ -98,3 +98,44 @@ def test_a_reading_cannot_be_handed_a_value_that_was_not_declared(tmp_path):
     assert D.require(d, "equivalence.absolute") == 0.05 == D.require(d, "equivalence.absolute", 0.05)
     with pytest.raises(SystemExit, match="declared analysis says 0.05"):
         D.require(d, "equivalence.absolute", 0.02)
+
+
+def test_a_dir_made_before_any_declaration_has_none_and_one_made_under_it_is_checked(tmp_path):
+    path = tmp_path / "declared.json"
+    path.write_text(json.dumps({"schema": 1, "placeholders": [], "families": [],
+                                "equivalence": {"absolute": 0.05}}), encoding="utf-8")
+    old = tmp_path / "old"
+    old.mkdir()
+    assert D.of_dir(old, path) is None                                    # no campaign manifest
+    (old / "campaign").mkdir()
+    (old / "campaign" / "manifest.json").write_text(json.dumps({"config": {}}), encoding="utf-8")
+    assert D.of_dir(old, path) is None                                    # a campaign that names no declaration
+    new = tmp_path / "new"
+    (new / "campaign").mkdir(parents=True)
+    ref = {"file": "declared.json", "sha256": D.sha256_of(path)}
+    (new / "campaign" / "manifest.json").write_text(json.dumps({"config": {"declared_analysis": ref}}),
+                                                    encoding="utf-8")
+    assert D.of_dir(new, path)["equivalence"] == {"absolute": 0.05}
+    path.write_text(path.read_text(encoding="utf-8") + " ", encoding="utf-8")
+    with pytest.raises(SystemExit, match="changed since"):
+        D.of_dir(new, path)
+
+
+def test_every_reading_opens_with_the_same_lines_on_what_was_checked(tmp_path):
+    declared = {"placeholders": ["families", "headroom"]}
+    assert [n.split(":")[0] for n in D.head_lines(declared, exploratory=True)] == ["EXPLORATORY",
+                                                                                 "PLACEHOLDERS NOT DECIDED"]
+    assert D.head_lines(declared, exploratory=False)[0].startswith("PLACEHOLDERS NOT DECIDED: families, headroom")
+    assert D.head_lines({"placeholders": []}, exploratory=False) == [] == D.head_lines(None, exploratory=False)
+    path = tmp_path / "declared.json"
+    path.write_text("{}", encoding="utf-8")
+    line = D.checked_line(path)
+    assert line.startswith("DECLARED") and str(path) in line and D.sha256_of(path) in line and "checked" in line
+    assert D.UNDECLARED.startswith("NOT DECLARED")
+
+
+def test_a_key_the_declared_analysis_does_not_state_is_refused_by_name():
+    declared = {"equivalence": {"absolute": 0.05}}
+    with pytest.raises(SystemExit, match="states no equivalence.relative"):
+        D.require(declared, "equivalence.relative", 0.25)
+    assert D.require(declared, "equivalence.absolute", 0.05) == 0.05

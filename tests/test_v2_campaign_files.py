@@ -141,8 +141,10 @@ def test_the_plan_opens_with_a_preflight_of_every_campaign_that_requires_every_j
     plan = runall.load_plan(DIR / "v2_all.json")
     pre = [s for s in plan["steps"] if s["name"].startswith("preflight ")]
     assert plan["steps"][:len(pre)] == pre
-    # the preflight also runs the declared reading on e3's miniature (a module step, blocking by default)
-    assert [s["name"] for s in pre if "campaign" not in s] == ["preflight primary contrasts"]
+    # the preflight also runs the declared readings once on a miniature (module steps, blocking by default)
+    assert [s["name"] for s in pre if "campaign" not in s] == ["preflight equivalence", "preflight held-out choice",
+                                                               "preflight primary contrasts"]
+    assert all(s.get("blocking", True) is True for s in pre if "campaign" not in s)
     pre = [s for s in pre if "campaign" in s]
     assert all(s["require_ok"] for s in pre)
     assert {s["name"].split()[1] for s in pre} == set(B.campaigns()) - {"full_v2_repeat"}
@@ -205,8 +207,8 @@ def test_every_placeholder_names_a_key_of_the_declared_analysis():
 def test_the_plan_reads_the_primary_contrasts_on_the_dir_of_every_declared_family():
     plan = runall.load_plan(DIR / "v2_all.json")
     names = [s["name"] for s in plan["steps"]]
-    steps = [s for s in plan["steps"] if s.get("module") == "conf_pipeline.readings_declared"]
-    assert all(s["args"][0] == "primary" for s in steps)
+    steps = [s for s in plan["steps"] if s.get("module") == "conf_pipeline.readings_declared"
+             and s["args"][0] == "primary"]
     out_dir = lambda s: s["args"][s["args"].index("--out-dir") + 1]  # noqa: E731
     # once on the preflight's miniature, blocking, before the long runs: a crash of the reading stops the plan
     pre = [s for s in steps if out_dir(s).startswith(f"{B.OUT}/_preflight/")]
@@ -229,3 +231,109 @@ def test_the_rule_that_picks_the_papers_axis_is_declared_and_still_a_placeholder
     assert rule == B.DECLARED["axis_rule"] and rule["min_blocks_same_sign"] == 6
     assert "held-out choice contrast" in rule["statement"] and "min_blocks_same_sign" in rule["statement"]
     assert "axis_rule" in on_disk["placeholders"]
+
+
+def test_the_plan_reads_the_label_reach_of_every_real_stream_into_full_v2_under_the_protocol():
+    plan = runall.load_plan(DIR / "v2_all.json")
+    names = [s["name"] for s in plan["steps"]]
+    (step,) = [s for s in plan["steps"] if s.get("module") == "conf_pipeline.label_reach"]
+    arg = lambda flag: step["args"][step["args"].index(flag) + 1]  # noqa: E731
+    assert step["name"] == "label reach of the real streams" and step.get("blocking", True) is True
+    assert arg("--folds").split(",") == list(C.REAL_FOLDS_V2)
+    assert arg("--out-dir") == f"{B.OUT}/full_v2"          # where robustness and the declared reading look
+    assert (int(arg("--h")), int(arg("--n-samples")), arg("--stream-scaling")) == (
+        B.PROTOCOL["h"], B.PROTOCOL["n_samples"], B.PROTOCOL["stream_scaling"])
+    assert names.index(step["name"]) < names.index("full_v2 runs")
+    assert not any("full_v2_prelock" in a for s in plan["steps"] for a in s.get("args", []))
+    assert B.PROTOCOL["scaling_window"] is None and "--scaling-window" not in step["args"]
+
+
+def test_the_label_reach_step_passes_the_scaling_window_the_protocol_sets(monkeypatch):
+    monkeypatch.setitem(B.PROTOCOL, "scaling_window", 500)
+    (step,) = [s for s in B.plan()["steps"] if s.get("module") == "conf_pipeline.label_reach"]
+    assert step["args"][step["args"].index("--scaling-window") + 1] == "500"
+
+
+def test_the_plan_reads_the_sources_before_the_lock_and_again_under_the_declared_file():
+    plan = runall.load_plan(DIR / "v2_all.json")
+    names = [s["name"] for s in plan["steps"]]
+    steps = {s["name"]: s for s in plan["steps"] if s.get("module") == "conf_pipeline.readings_declared"
+             and s["args"][0] == "sources"}
+    assert set(steps) == {"label reach by source block (pre-lock)", "informative sources"}
+    pre, post = steps["label reach by source block (pre-lock)"], steps["informative sources"]
+    assert pre["args"] == ["sources", "--out-dir", f"{B.OUT}/full_v2", "--exploratory"]
+    assert pre.get("blocking", True) is True
+    assert names.index("label reach of the real streams") + 1 == names.index(pre["name"]) < names.index("full_v2 runs")
+    assert post["args"] == ["sources", "--out-dir", f"{B.OUT}/full_v2"] and post["blocking"] is False
+    assert names.index(post["name"]) > names.index("full_v2 runs")
+    assert len(plan["steps"]) == 63
+
+
+def test_the_declared_rule_for_an_informative_source_is_well_formed_and_states_the_protocol():
+    from conf_pipeline import readings_declared as RD
+
+    rule = B.DECLARED["informative_source"]
+    assert rule["folds"] == list(C.REAL_FOLDS_V2)
+    assert rule["from_window"] == C.tail_start(B.PROTOCOL["freeze_after_window"]) == 22
+    assert rule["protocol"] == {k: B.PROTOCOL[k] for k in ("h", "n_samples", "stream_scaling", "scaling_window")}
+    t = RD.source_table([], rule)                                   # nothing read yet: every block undecided
+    assert len(t["blocks"]) == 7 and t["blocks"]["informative"].isna().all()
+    assert "informative_source" in B.DECLARED["placeholders"]
+
+
+def test_the_equivalence_step_is_handed_exactly_the_declared_margins_and_scale():
+    from conf_pipeline import robustness as R
+
+    plan = runall.load_plan(DIR / "v2_all.json")
+    args = next(s for s in plan["steps"] if s["name"] == "full_v2 equivalence")["args"]
+    arg = lambda flag: args[args.index(flag) + 1]  # noqa: E731
+    eq = B.DECLARED["equivalence"]
+    assert (float(arg("--margin")), float(arg("--relative-margin")), arg("--scale-arm"),
+            float(arg("--min-denominator"))) == (eq["absolute"], eq["relative"], eq["scale_arm"], eq["min_denominator"])
+    # the scale arm must be one the reading keeps (run_seeds: robustness.ARMS), or no block would have a scale
+    assert eq["absolute"] == B.PROTOCOL["equivalence_margin"] and eq["scale_arm"] in R.ARMS
+    assert {"equivalence.relative", "equivalence.scale_arm", "equivalence.min_denominator"} <= set(
+        B.DECLARED["placeholders"])
+
+
+def test_the_held_out_choice_step_is_handed_exactly_the_declared_settings():
+    from conf_pipeline import selection as S
+
+    plan = runall.load_plan(DIR / "v2_all.json")
+    args = next(s for s in plan["steps"] if s["name"] == "full_v2 held-out choice")["args"]
+    arg = lambda flag: args[args.index(flag) + 1]  # noqa: E731
+    hc = B.DECLARED["heldout_choice"]
+    assert (arg("--lobo-comparator"), arg("--lobo-score"), arg("--lobo-train-scale"),
+            float(arg("--lobo-min-denominator")), float(arg("--band"))) == (
+        hc["comparator"], hc["train_score"], hc["train_scale"], hc["min_denominator"], hc["band"])
+    assert "--lobo" in args and "--lobo-frozen-selector" in args and "heldout_choice" in B.DECLARED["placeholders"]
+    # every declared value is one the reader accepts
+    assert hc["comparator"] in S.LOBO_COMPARATORS and hc["train_score"] in S.TRAIN_SCORES
+    assert hc["train_scale"] in S.TRAIN_SCALES
+
+
+def test_the_declared_readings_run_once_on_full_v2s_miniature_before_the_lock_with_the_real_steps_arguments():
+    plan = runall.load_plan(DIR / "v2_all.json")
+    names = [s["name"] for s in plan["steps"]]
+    steps = {s["name"]: s for s in plan["steps"]}
+    at = names.index("preflight full_v2 oracle")
+    assert names[at + 1:at + 3] == ["preflight equivalence", "preflight held-out choice"]
+    assert names.index("preflight held-out choice") < names.index("full_v2 runs")
+    full, mini = f"{B.OUT}/full_v2", f"{B.OUT}/_preflight/full_v2"
+    for pre, real in (("preflight equivalence", "full_v2 equivalence"),
+                      ("preflight held-out choice", "full_v2 held-out choice")):
+        p, r = steps[pre], steps[real]
+        assert p.get("blocking", True) is True and r["blocking"] is False
+        assert p["module"] == r["module"]
+        assert p["args"] == [mini if a == full else a for a in r["args"]] and mini in p["args"]
+
+
+def test_every_reading_of_the_replicate_interval_is_handed_the_declared_level():
+    plan = runall.load_plan(DIR / "v2_all.json")
+    steps = {s["name"]: s for s in plan["steps"]}
+    level = B.DECLARED["replicates"]["level"]
+    assert "replicates.level" in B.DECLARED["placeholders"]
+    for name in ("full_v2 contrasts", "e3 contrasts", "full_v2 analysis", "full_v2 equivalence",
+                 "preflight equivalence"):
+        args = steps[name]["args"]
+        assert float(args[args.index("--level") + 1]) == level, name

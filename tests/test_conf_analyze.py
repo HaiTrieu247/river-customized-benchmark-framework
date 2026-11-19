@@ -534,3 +534,61 @@ def test_write_analysis_reports_the_variant_in_its_own_section(summary_dir, monk
     md = (summary_dir / "report" / "analysis.md").read_text()
     assert "## Implementation variants (T7)" in md
     assert pd.read_csv(summary_dir / "report" / "ranks_confstream.csv", index_col=0).columns.tolist() == ["Alpha", "Beta"]
+
+
+def test_paired_win_tie_loss_reads_the_error_of_the_difference_not_each_arms_own_spread():
+    rows = []
+    for s, online in zip((101, 102, 103), (0.50, 0.52, 0.54)):              # a steady gain over a fixed default
+        rows += [{"algo": "A", "fold": "covtype", "arm": "confstream", "seed": s, "value": online},
+                 {"algo": "A", "fold": "covtype", "arm": "default", "seed": s, "value": 0.40}]
+    for s, online in zip((101, 102, 103), (0.2, 0.6, 0.4)):                 # a gain lost in the spread
+        rows += [{"algo": "A", "fold": "kdd99", "arm": "confstream", "seed": s, "value": online},
+                 {"algo": "A", "fold": "kdd99", "arm": "default", "seed": s, "value": 0.3}]
+    rows += [{"algo": "A", "fold": "shuttle", "arm": "confstream", "seed": 101, "value": 0.9},   # one seed only
+             {"algo": "A", "fold": "shuttle", "arm": "default", "seed": 101, "value": 0.1}]
+    (r,) = analyze.paired_win_tie_loss(pd.DataFrame(rows), "confstream").to_dict("records")
+    assert (r["wins"], r["ties"], r["losses"], r["no_replicate"], r["n_folds"]) == (1, 1, 0, 1, 3)
+    assert analyze.paired_win_tie_loss(pd.DataFrame(rows), "frozen_prefix").empty
+
+
+def test_the_analysis_writes_the_paired_reading_beside_the_band(tmp_path):
+    from tests._split_fixture import make_out_dir
+
+    out = make_out_dir(tmp_path / "o", arms=("default", "scaled_default", "confstream", "frozen_prefix"))
+    paths = analyze.write_analysis(out)
+    rep = next(p for p in paths if p.name == "win_tie_loss_confstream.csv").parent
+    paired = pd.read_csv(rep / "paired_win_tie_loss_confstream.csv")
+    assert list(paired.columns) == analyze.PWTL_COLS and (paired["n_folds"] > 0).all()
+    assert (paired[["wins", "ties", "losses", "no_replicate"]].sum(axis=1) == paired["n_folds"]).all()
+    md = next(p for p in paths if p.suffix == ".md").read_text()
+    assert "by paired differences" in md
+
+
+def test_the_paired_table_ranks_the_algorithms_the_band_table_ranks(tmp_path):
+    from tests._split_fixture import ALGOS, make_out_dir
+
+    out = make_out_dir(tmp_path / "o", arms=("default", "scaled_default", "confstream"),
+                       algos=(*ALGOS, "HPStreamStableLabels", "DenStreamPatchedFast"))
+    analyze.write_analysis(out)
+    rep = out / "report"
+    band = pd.read_csv(rep / "win_tie_loss_confstream.csv")
+    paired = pd.read_csv(rep / "paired_win_tie_loss_confstream.csv")
+    assert set(paired["algo"]) == set(band["algo"]) == set(ALGOS)
+    md = (rep / "analysis.md").read_text()
+    assert "including cells the band table leaves out" in md and "share no seed" in md
+    assert "unadjusted for the number of cells" in md and "level 0.95" in md
+
+
+def test_the_level_of_the_paired_reading_is_a_flag(tmp_path, monkeypatch):
+    import sys
+
+    from tests._split_fixture import make_out_dir
+
+    out = make_out_dir(tmp_path / "o", arms=("default", "confstream"))
+    seen = []
+    real = analyze.paired_win_tie_loss
+    monkeypatch.setattr(analyze, "paired_win_tie_loss", lambda *a, **k: seen.append(k.get("level")) or real(*a, **k))
+    monkeypatch.setattr(sys, "argv", ["analyze", "--out-dir", str(out), "--level", "0.8"])
+    analyze.main()
+    assert seen and set(seen) == {0.8}
+    assert "level 0.8" in (out / "report" / "analysis.md").read_text()

@@ -1,4 +1,6 @@
 """conf_pipeline.readings_declared: the primary contrasts, on tables small enough to check by hand."""
+import json
+
 import pandas as pd
 import pytest
 
@@ -109,8 +111,26 @@ def test_the_notes_name_the_file_its_hash_each_family_and_what_decides(tmp_path)
     assert "family real: alternative two-sided, alpha 0.05" in text
     assert "95% Student interval" in text and "unadjusted" in text and "descriptive" in text
     assert "Holm-adjusted exact p" in text
-    assert "all seven units on one side" in text
+    assert "first two rejections" in text and "all seven units on one side" in text
+    assert "times 3 = 0.047" not in text and "the third does not" in text
     assert not any(n.startswith(("PLACEHOLDERS", "EXPLORATORY")) for n in notes)
+
+
+def test_the_third_rejection_of_a_family_does_not_need_every_unit_on_one_side():
+    """What the notes say: once two contrasts are rejected, Holm tests the last one at alpha itself."""
+    one_side = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7]
+    six_of_seven = [0.1, 0.1, 0.1, 0.1, 0.1, 0.1, -0.01]
+    u = _units({"confstream-frozen_prefix": one_side, "confstream-portfolio_renewal": one_side,
+                "frozen_ensemble-frozen_prefix": six_of_seven})
+    third = RD.primary_table(u, FAM).set_index("contrast").loc["frozen_ensemble-frozen_prefix"]
+    assert (third["n_above_0"], third["n_below_0"]) == (6, 1) and third["p"] == pytest.approx(4 / 128)
+    assert third["p_holm"] == pytest.approx(3 * 2 / 128) and bool(third["rejected"])
+    # the same contrast beside two that are not rejected meets alpha / 3 first, and fails it
+    mixed = [0.1, -0.1, 0.2, -0.2, 0.1, -0.1, 0.0]
+    u = _units({"confstream-frozen_prefix": mixed, "confstream-portfolio_renewal": mixed,
+                "frozen_ensemble-frozen_prefix": six_of_seven})
+    alone = RD.primary_table(u, FAM).set_index("contrast").loc["frozen_ensemble-frozen_prefix"]
+    assert alone["p_holm"] == pytest.approx(3 * 4 / 128) and not bool(alone["rejected"])
 
 
 def test_undecided_placeholders_come_first_and_exploratory_before_them(tmp_path):
@@ -205,3 +225,220 @@ def test_an_exploratory_reading_is_written_apart_and_says_so(tmp_path):
     assert not (out / "report" / "readings_declared").exists()
     lines = (rep / "primary.md").read_text(encoding="utf-8").splitlines()
     assert lines[2].startswith("EXPLORATORY") and lines[3].startswith("PLACEHOLDERS NOT DECIDED: families")
+
+
+# --- the sources: how far the labels of each real source block can be reached -----------------------------
+
+RULE = {"method": "kmeans", "representation": "raw", "block_rule": "mean", "min_ari": 0.10, "from_window": 22,
+        "folds": ["covtype", "insects_abrupt_balanced", "insects_gradual_balanced", "shuttle"],
+        "protocol": {"h": 1000, "n_samples": 100000, "stream_scaling": "protocol", "scaling_window": None}}
+
+
+def _reach_rows(values, **protocol):
+    """``label_reach.jsonl`` rows. ``values``: fold -> {(method, representation): the ARI on windows 22 and 23};
+    window 21, before the region, reads 0.9 and must not be read."""
+    base = {"h": 1000, "n_samples_cap": 100000, "stream_scaling": "rolling_standard", "scaling_window": 1000,
+            **protocol}
+    rows = []
+    for fold, by in values.items():
+        for (method, rep), ari in by.items():
+            rows += [{"kind": "reading", "fold": fold, **base, "window": w, "method": method, "representation": rep,
+                      "ari": 0.9 if w < 22 else ari} for w in (21, 22, 23)]
+        rows.append({"kind": "fold", "fold": fold, **base, "n_windows": 24, "n_single_class": 1})
+    return rows
+
+
+FOUR = {"covtype": {("kmeans", "raw"): 0.04, ("ward", "raw"): 0.50, ("kmeans", "standardised"): 0.60},
+        "insects_abrupt_balanced": {("kmeans", "raw"): 0.05}, "insects_gradual_balanced": {("kmeans", "raw"): 0.25},
+        "shuttle": {("kmeans", "raw"): 0.10}}
+
+
+def test_a_source_block_is_informative_when_its_streams_mean_reading_reaches_the_declared_threshold():
+    t = RD.source_table(_reach_rows(FOUR), RULE)
+    blocks = t["blocks"].set_index("block")
+    assert blocks.loc["covtype", "value"] == pytest.approx(0.04) and blocks.loc["covtype", "informative"] is False
+    assert blocks.loc["insects", "value"] == pytest.approx(0.15) and blocks.loc["insects", "informative"] is True
+    assert blocks.loc["insects", "n_folds"] == 2
+    assert blocks.loc["shuttle", "informative"] is True                      # a value at the threshold counts
+    (s,) = t["summary"].to_dict("records")
+    assert (s["n_blocks"], s["n_complete"], s["n_informative"]) == (3, 3, 2)
+    assert s["informative"] == "insects;shuttle" and s["not_informative"] == "covtype"
+    folds = t["folds"].set_index("fold")
+    assert folds.loc["covtype", "n_windows"] == 2 and folds.loc["covtype", "n_single_class_stream"] == 1
+    assert folds.loc["covtype", "method"] == "kmeans"
+
+
+def test_the_rule_can_take_the_best_method_of_a_stream_and_the_best_stream_of_a_block():
+    best = RD.source_table(_reach_rows(FOUR), {**RULE, "method": "best"})["folds"].set_index("fold")
+    assert best.loc["covtype", "method"] == "ward" and best.loc["covtype", "value"] == pytest.approx(0.50)
+    top = RD.source_table(_reach_rows(FOUR), {**RULE, "block_rule": "max"})["blocks"].set_index("block")
+    assert top.loc["insects", "value"] == pytest.approx(0.25)
+
+
+def test_a_block_with_a_stream_that_was_not_read_is_neither_informative_nor_not():
+    rows = _reach_rows({f: v for f, v in FOUR.items() if f != "insects_gradual_balanced"})
+    t = RD.source_table(rows, {**RULE, "min_ari": 0.01})
+    ins = t["blocks"].set_index("block").loc["insects"]
+    assert ins["informative"] is None and ins["status"].startswith("incomplete: insects_gradual_balanced")
+    (s,) = t["summary"].to_dict("records")
+    assert (s["n_blocks"], s["n_complete"], s["n_informative"]) == (3, 2, 2)
+
+
+def test_a_file_read_under_another_protocol_is_refused():
+    with pytest.raises(SystemExit, match="covtype: h is 500, the declared protocol says 1000"):
+        RD.source_table(_reach_rows(FOUR, h=500), RULE)
+    with pytest.raises(SystemExit, match="stream_scaling is 'none'"):
+        RD.source_table(_reach_rows(FOUR, stream_scaling="none", scaling_window=None), RULE)
+
+
+@pytest.mark.parametrize("change, message", [({"method": "spectral"}, "method"), ({"representation": "pca"},
+                                             "representation"), ({"block_rule": "median"}, "block_rule")])
+def test_a_rule_naming_an_unknown_method_representation_or_block_rule_is_refused(change, message):
+    with pytest.raises(SystemExit, match=message):
+        RD.source_table([], {**RULE, **change})
+
+
+def _sources_dir(tmp_path, manifest=True):
+    from conf_pipeline import declared as D
+    from tests.test_conf_report import _write_jsonl
+
+    path = tmp_path / "declared.json"
+    path.write_text(json.dumps({"schema": 1, "placeholders": ["informative_source"], "families": [FAM],
+                                "informative_source": RULE}), encoding="utf-8")
+    out = tmp_path / "full_v2"
+    _write_jsonl(out / "label_reach.jsonl", _reach_rows(FOUR))
+    if manifest:
+        (out / "campaign").mkdir()
+        (out / "campaign" / "manifest.json").write_text(json.dumps(
+            {"config": {"declared_analysis": {"file": "declared.json", "sha256": D.sha256_of(path)}}}), encoding="utf-8")
+    return out, path
+
+
+def test_the_sources_command_reads_the_dirs_label_reach_file_and_writes_three_tables(tmp_path):
+    out, path = _sources_dir(tmp_path)
+    RD.main(["sources", "--out-dir", str(out), "--declared", str(path)])
+    rep = out / "report" / "readings_declared" / "sources"
+    assert pd.read_csv(rep / "summary.csv").loc[0, "n_informative"] == 2
+    assert len(pd.read_csv(rep / "blocks.csv")) == 3 and len(pd.read_csv(rep / "folds.csv")) == 4
+    lines = (rep / "sources.md").read_text(encoding="utf-8").splitlines()
+    assert lines[2].startswith("PLACEHOLDERS NOT DECIDED: informative_source")
+    assert "k-means" in "\n".join(lines) and "from window 22" in "\n".join(lines)
+
+
+def test_before_the_runs_the_sources_are_read_as_exploratory_and_a_missing_file_says_what_to_run(tmp_path):
+    out, path = _sources_dir(tmp_path, manifest=False)
+    with pytest.raises(SystemExit, match="no campaign manifest"):
+        RD.main(["sources", "--out-dir", str(out), "--declared", str(path)])
+    RD.main(["sources", "--out-dir", str(out), "--declared", str(path), "--exploratory"])
+    assert (out / "report" / "exploratory" / "sources" / "blocks.csv").exists()
+    assert not (out / "report" / "readings_declared").exists()
+    (out / "label_reach.jsonl").unlink()
+    with pytest.raises(SystemExit, match="written by the plan step 'label reach of the real streams'"):
+        RD.main(["sources", "--out-dir", str(out), "--declared", str(path), "--exploratory"])
+
+
+def test_two_fold_rows_for_one_stream_are_refused():
+    rows = _reach_rows(FOUR) + [r for r in _reach_rows(FOUR) if r["kind"] == "fold" and r["fold"] == "shuttle"]
+    with pytest.raises(SystemExit, match="more than one fold row for shuttle"):
+        RD.source_table(rows, RULE)
+
+
+def test_reading_rows_under_another_protocol_are_refused_even_when_the_fold_row_matches():
+    rows = _reach_rows(FOUR) + [{**r, "h": 500} for r in _reach_rows(FOUR) if r["kind"] == "reading"
+                                and r["fold"] == "covtype"]
+    with pytest.raises(SystemExit, match="covtype: h is 500 on its reading rows"):
+        RD.source_table(rows, RULE)
+
+
+def test_a_repeated_reading_row_does_not_change_the_value_or_the_window_count():
+    rows = _reach_rows(FOUR)
+    once = RD.source_table(rows, RULE)["folds"].set_index("fold")
+    twice = RD.source_table(rows + [r for r in rows if r["kind"] == "reading"], RULE)["folds"].set_index("fold")
+    assert twice.loc["covtype", "n_windows"] == once.loc["covtype", "n_windows"] == 2
+    assert twice.loc["covtype", "value"] == pytest.approx(once.loc["covtype", "value"])
+
+
+def test_the_two_readers_of_the_label_reach_file_agree_on_a_stream_after_an_interrupted_write(tmp_path):
+    """A resumed write repeats a reading row: robustness and the declared reading take the same last one."""
+    from conf_pipeline import robustness as R
+
+    rows = _reach_rows({"covtype": {("kmeans", "raw"): 0.4}})
+    first = next(r for r in rows if r["kind"] == "reading" and r["window"] == 22)
+    rows.insert(rows.index(first), {**first, "ari": 0.1})               # the interrupted write, read again later
+    (tmp_path / "label_reach.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+    _, reach = R.reach_of_dir(tmp_path, pd.DataFrame({"tail_from": [22]}))
+    declared = RD.cmd_sources(tmp_path, {"informative_source": {**RULE, "folds": ["covtype"]}})["folds"]
+    assert reach.set_index("fold").loc["covtype", "reach_raw"] == pytest.approx(0.4)
+    assert declared.set_index("fold").loc["covtype", "value"] == pytest.approx(0.4)
+
+
+def _code_dir(tmp_path, fold_code, run_code):
+    rows = [{**r, **({"code_sha256": fold_code} if r["kind"] == "fold" and fold_code else {})}
+            for r in _reach_rows(FOUR)]
+    out = tmp_path / "full_v2"
+    out.mkdir()
+    (out / "label_reach.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+    if run_code:
+        (out / "manifest.json").write_text(json.dumps({"code": {"code_sha256": run_code}}), encoding="utf-8")
+    return out
+
+
+@pytest.mark.parametrize("fold_code, run_code, matches, words", [
+    ("a" * 64, "a" * 64, True, "same code"), ("a" * 64, "b" * 64, False, "DIFFERENT code"),
+    (None, "b" * 64, None, "not comparable"), ("a" * 64, None, None, "not comparable")])
+def test_the_sources_say_whether_the_label_reach_file_and_the_runs_came_from_the_same_code(
+        tmp_path, fold_code, run_code, matches, words):
+    out = _code_dir(tmp_path, fold_code, run_code)
+    path = tmp_path / "declared.json"
+    path.write_text(json.dumps({"schema": 1, "placeholders": [], "families": [FAM], "informative_source": RULE}),
+                    encoding="utf-8")
+    RD.main(["sources", "--out-dir", str(out), "--declared", str(path), "--exploratory"])
+    rep = out / "report" / "exploratory" / "sources"
+    (s,) = pd.read_csv(rep / "summary.csv", keep_default_na=False).to_dict("records")
+    assert s["label_reach_code"] == (fold_code or "not recorded")
+    assert str(s["code_matches_runs"]) == {True: "True", False: "False", None: ""}[matches]
+    md = (rep / "sources.md").read_text(encoding="utf-8")
+    assert words in md and (fold_code or "not recorded") in md and (run_code or "no run manifest") in md
+
+
+def test_the_sources_say_what_each_representation_is_and_count_whole_streams_as_integers(tmp_path):
+    out, path = _sources_dir(tmp_path)
+    rows = _reach_rows({f: v for f, v in FOUR.items() if f != "shuttle"})
+    (out / "label_reach.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+    RD.main(["sources", "--out-dir", str(out), "--declared", str(path)])
+    rep = out / "report" / "readings_declared" / "sources"
+    text = (rep / "folds.csv").read_text(encoding="utf-8")
+    assert "n_single_class_stream" in text.splitlines()[0] and ".0," not in text
+    folds = pd.read_csv(rep / "folds.csv").set_index("fold")
+    assert folds.loc["covtype", "n_single_class_stream"] == 1 and folds.loc["shuttle", "status"] == "not read"
+    md = (rep / "sources.md").read_text(encoding="utf-8")
+    assert "raw features (the features as the runs read them, after the protocol's stream scaling)" in md
+    assert "| 24 | 1 | 2 |" in md and "| shuttle | shuttle | not read |  |  | 0 |" in md
+    std = {"placeholders": [], "informative_source": {**RULE, "representation": "standardised"}}
+    assert "standardised within each window" in "\n".join(RD.notes_sources(std, path, "0" * 64, False))
+
+
+def test_a_stream_with_fewer_windows_read_than_its_region_holds_makes_its_block_incomplete():
+    rows = _reach_rows(FOUR)
+    for r in rows:
+        if r["kind"] == "fold" and r["fold"] == "insects_gradual_balanced":
+            r["n_windows"] = 30                          # region 22..29: 8 windows, at most 1 single-class
+    t = RD.source_table(rows, {**RULE, "min_ari": 0.01})
+    f = t["folds"].set_index("fold").loc["insects_gradual_balanced"]
+    assert f["status"] == "readings missing: 2 of at least 7 windows from window 22 on"
+    ins = t["blocks"].set_index("block").loc["insects"]
+    assert ins["informative"] is None and ins["status"].startswith("incomplete: insects_gradual_balanced")
+
+
+def test_run_as_a_module_the_way_the_plan_does_the_sources_step_reports_a_missing_file(tmp_path):
+    import os
+    import subprocess
+    import sys
+
+    path = tmp_path / "declared.json"
+    path.write_text(json.dumps({"schema": 1, "placeholders": [], "families": [FAM], "informative_source": RULE}),
+                    encoding="utf-8")
+    done = subprocess.run([sys.executable, "-m", "conf_pipeline.readings_declared", "sources", "--out-dir",
+                           str(tmp_path / "empty"), "--declared", str(path), "--exploratory"],
+                          cwd=C.REPO_ROOT, env={**os.environ, "PYTHONHASHSEED": "0"}, capture_output=True, text=True)
+    assert done.returncode != 0 and "label_reach.jsonl" in done.stderr

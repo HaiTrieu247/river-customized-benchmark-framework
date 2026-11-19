@@ -142,6 +142,7 @@ import numpy as np
 import pandas as pd
 
 from . import _common as C
+from . import analysis_support as AS
 from . import report
 
 #: The arm whose ranking a user would pick by (``--selecting-arm``; E1 reads ``scaled_default``),
@@ -1276,6 +1277,24 @@ def drop_scaled_default_selector() -> None:
     LOBO_CONTRASTS = (LOBO_PRIMARY,) + tuple(c for c in kept if c != LOBO_PRIMARY)
 
 
+#: The regimes whose selector the primary difference may be read against (``--lobo-comparator``).
+LOBO_COMPARATORS: tuple[str, ...] = ("default", "scaled_default")
+
+
+def set_primary_comparator(regime: str) -> None:
+    """Make ``Q_online,test(a_lobo_target) - Q_online,test(a_lobo_<regime>)`` the primary difference of this
+    process (idempotent): it moves to the head of ``LOBO_CONTRASTS``. No selector, regime or contrast is added
+    or removed, so every selector still reads the same panel."""
+    global LOBO_PRIMARY, LOBO_CONTRASTS
+    if regime not in LOBO_COMPARATORS:
+        raise SystemExit(f"--lobo-comparator must be one of {LOBO_COMPARATORS}, got {regime!r}")
+    selector = f"lobo_{regime}"
+    if selector not in LOBO_SELECTORS:
+        raise SystemExit(f"{selector} is not among the selectors of this reading ({', '.join(LOBO_SELECTORS)})")
+    LOBO_PRIMARY = ("lobo_target", selector)
+    LOBO_CONTRASTS = (LOBO_PRIMARY,) + tuple(c for c in LOBO_CONTRASTS if c != LOBO_PRIMARY)
+
+
 #: Two training scores closer than this are tied; a tie goes to the algorithm whose name sorts first.
 LOBO_TIE_TOL = 1e-12
 LOBO_TIE_POLICY = (f"highest training score; scores within {LOBO_TIE_TOL:g} are tied and the tie goes to the "
@@ -1565,10 +1584,45 @@ def _has(values: dict, regime: str, algo: str, fold: str) -> bool:
     return s is not None and not s.dropna().empty
 
 
+#: How a selector's training score combines the training blocks: the mean of the block scores as they are, or
+#: of the scores put on each block's own scale.
+TRAIN_SCORES: tuple[str, ...] = ("raw", "normalised")
+#: Whose scores give a training block its scale: the selector's own regime, or ``PRIMARY_TARGET``'s.
+TRAIN_SCALES: tuple[str, ...] = ("selector", "target")
+
+
+def _train_scores(block_scores: dict, regime: str, cands: list[str], train_score: str = "raw",
+                  train_scale: str = "selector", min_denominator: float = 0.0) -> dict[str, float]:
+    """An algorithm's training score under ``regime``: the mean over the training blocks of its block scores
+    (``raw``), or of those scores on the block's own scale (``normalised``): ``(q - mean) / (best - mean)``
+    over the candidates, the mean and the best read on the regime's own scores (``train_scale`` ``selector``)
+    or on ``PRIMARY_TARGET``'s (``target``). A block then weighs by where an algorithm stands in it, not by how
+    high the block scores. A block without spread, or with a spread below ``min_denominator``, is left out;
+    with every block left out no algorithm has a score and nothing is chosen."""
+    mine = block_scores[regime]
+    if train_score == "raw":
+        return {a: float(np.mean(list(mine[a].values()))) for a in cands if mine[a]}
+    ref = mine if train_scale == "selector" else block_scores[PRIMARY_TARGET]
+    out: dict[str, list[float]] = {a: [] for a in cands}
+    for b in sorted({b for a in cands for b in mine[a]}):
+        vals = [ref[a][b] for a in cands if b in ref[a]]
+        if len(vals) < 2:
+            continue
+        centre = float(np.mean(vals))
+        den = float(max(vals)) - centre
+        if den <= LOBO_TIE_TOL or den < min_denominator - LOBO_TIE_TOL:
+            continue
+        for a in cands:
+            if b in mine[a]:
+                out[a].append((mine[a][b] - centre) / den)
+    return {a: float(np.mean(v)) for a, v in out.items() if v}
+
+
 def lobo_once(values: dict[str, dict[tuple, pd.Series]], blocks: dict[str, list[str]], algos: list[str],
               held_out: str, band: float = BAND, test_half: str | None = None, variant: str = "same_data",
               gaps: dict[tuple, str] | None = None, via: dict[tuple, str] | None = None, reduced: bool = False,
-              plan_known: bool = True, plan_problems=()) -> tuple[list[dict], list[dict]]:
+              plan_known: bool = True, plan_problems=(), train_score: str = "raw", train_scale: str = "selector",
+              min_denominator: float = 0.0) -> tuple[list[dict], list[dict]]:
     """One held-out source block: ``(rows, training_scores)``.
 
     ``blocks`` and ``algos`` are the plan's (``lobo_plan``), never what the results hold, and ``gaps``
@@ -1589,6 +1643,7 @@ def lobo_once(values: dict[str, dict[tuple, pd.Series]], blocks: dict[str, list[
     whose test job is missing or failed, or that has no reading there, leaves the block's test quality
     ``unavailable`` with the reason (``test_missing``); the choice and the candidates stay what the
     training data made them, and nothing is imputed.
+    ``train_score``, ``train_scale`` and ``min_denominator``: how a regime's training score combines the blocks (``_train_scores``).
     """
     gaps, via = gaps or {}, via or {}
     regimes = list(LOBO_REGIMES)
@@ -1697,8 +1752,7 @@ def lobo_once(values: dict[str, dict[tuple, pd.Series]], blocks: dict[str, list[
                        train_score=np.nan)
             row["q_test"] = float(np.mean(list(defined.values()))) if test_ok else np.nan
         else:
-            scores = {a: float(np.mean(list(block_scores[regime][a].values())))
-                      for a in cands if block_scores[regime][a]}
+            scores = _train_scores(block_scores, regime, cands, train_score, train_scale, min_denominator)
             p = _lobo_pick(scores, band)
             row.update(pick=p["pick"], n_tied=len(p["tied"]), tied=";".join(p["tied"]),
                        band_set=";".join(p["band_set"]), train_score=p["train_score"])
@@ -1803,9 +1857,87 @@ def _observed_plan(tw: pd.DataFrame) -> dict:
     return lobo_plan(algos, folds, source="none: read off the results on file (no plan given)")
 
 
+LOBO_NORMALISED_COLS = ["variant", "held_out", "selector", "pick", "q_test", "q_random", "best_test",
+                        "n_candidates", "denominator", "score", "status"]
+
+
+def lobo_normalised(rows: pd.DataFrame, min_denominator: float = 0.0) -> pd.DataFrame:
+    """Each selector's test quality on the scale of its held-out block (``LOBO_NORMALISED_COLS``), from
+    ``lobo_real``'s ``folds``: ``score = (q_test - q_random) / (best_test - q_random)``, with ``q_random`` the
+    uniform pick's expected quality on the block (the ``random`` selector's ``q_test``: the mean over the
+    candidates) and ``best_test`` the best candidate's. 1 is the block's winner, 0 a uniform pick.
+    ``n_candidates``: the candidates the scale is over (the folds rows'). ``status`` says why a block has no
+    scale: no test reading, no spread among the candidates, or a spread below ``min_denominator``."""
+    out = []
+    for (variant, held), g in rows.groupby(["variant", "held_out"], sort=True):
+        rand = pd.to_numeric(g.loc[g["selector"] == "random", "q_test"], errors="coerce")
+        q_random = float(rand.iloc[0]) if len(rand) else np.nan
+        best = float(pd.to_numeric(g["best_test"], errors="coerce").iloc[0])
+        n_cands = pd.to_numeric(g["n_candidates"], errors="coerce").iloc[0] if "n_candidates" in g else np.nan
+        n_cands = int(n_cands) if n_cands == n_cands else None
+        den = best - q_random
+        if np.isnan(den):
+            status = "no test reading"
+        elif den <= _EPS:
+            status = "no spread among the candidates"
+        elif den < min_denominator - _EPS:
+            status = f"denominator {den:.4g} below {min_denominator:g}"
+        else:
+            status = "ok"
+        for r in g.to_dict("records"):
+            q = pd.to_numeric(pd.Series([r["q_test"]]), errors="coerce").iloc[0]
+            read = status == "ok" and not np.isnan(q)
+            out.append({"variant": variant, "held_out": held, "selector": r["selector"], "pick": r["pick"],
+                        "q_test": q, "q_random": q_random, "best_test": best, "n_candidates": n_cands,
+                        "denominator": den,
+                        "score": (float(q) - q_random) / den if read else np.nan, "status": status})
+    table = pd.DataFrame(out, columns=LOBO_NORMALISED_COLS)
+    table["n_candidates"] = pd.array(table["n_candidates"], dtype="Int64")
+    return table
+
+
+def lobo_normalised_tables(rows: pd.DataFrame, status: pd.DataFrame, min_denominator: float = 0.0) -> dict:
+    """The held-out reading on the scale of each block: ``normalised`` (``lobo_normalised``),
+    ``normalised_differences`` (per held-out block, every ``LOBO_CONTRASTS`` pair as a difference of scores)
+    and ``normalised_summary`` (per variant and difference: the blocks with a scale, their mean with a Student
+    interval, the blocks above and below zero, and the exact sign-flip p with the smallest p that number of
+    blocks allows). Like the raw summary, a variant whose primary reading is not eligible (``status``:
+    ``lobo_real``'s) is left undefined. Every block weighs the same whatever its level of ARI."""
+    from . import inference as I
+
+    norm = lobo_normalised(rows, min_denominator) if len(rows) else pd.DataFrame(columns=LOBO_NORMALISED_COLS)
+    eligible = set(status.loc[status["analysis_status"] == "eligible", "variant"]) if len(status) else set()
+    diffs = []
+    for (variant, held), g in norm.groupby(["variant", "held_out"], sort=True):
+        score = dict(zip(g["selector"], g["score"]))
+        row = {"variant": variant, "held_out": held, "status": g["status"].iloc[0],
+               "denominator": g["denominator"].iloc[0]}
+        for a, b in LOBO_CONTRASTS:
+            sa, sb = score.get(a, np.nan), score.get(b, np.nan)
+            row[f"{a}_minus_{b}"] = (sa - sb) if not (pd.isna(sa) or pd.isna(sb)) else np.nan
+        diffs.append(row)
+    diffs = pd.DataFrame(diffs)
+    summary = []
+    for variant, g in (diffs.groupby("variant", sort=True) if len(diffs) else ()):
+        read = variant in eligible
+        for a, b in LOBO_CONTRASTS:
+            col = f"{a}_minus_{b}"
+            v = pd.to_numeric(g[col], errors="coerce").dropna().tolist() if read else []
+            test = I.sign_flip_exact(v)
+            mean, low, high = I.t_interval(v)
+            summary.append({"variant": variant, "difference": col, "primary": (a, b) == LOBO_PRIMARY,
+                            "analysis_status": "eligible" if read else "ineligible",
+                            "n_blocks_expected": int(len(g)), "n_blocks": test["n"],
+                            "n_blocks_without_scale": int((g["status"] != "ok").sum()), "mean": mean,
+                            "t_low": low, "t_high": high, "n_above_0": int(sum(x > _EPS for x in v)),
+                            "n_below_0": int(sum(x < -_EPS for x in v)), "p": test["p"], "p_min": test["p_min"]})
+    return {"normalised": norm, "normalised_differences": diffs, "normalised_summary": pd.DataFrame(summary)}
+
+
 def lobo_real(tw: pd.DataFrame, metric: str = "lag_ari_win", band: float = BAND, folds=None,
               sensitivity_halves: bool = True, plan: dict | None = None, runs: pd.DataFrame | None = None,
-              reduced_panel: bool = False) -> dict[str, pd.DataFrame]:
+              reduced_panel: bool = False, train_score: str = "raw", train_scale: str = "selector",
+              min_denominator: float = 0.0) -> dict[str, pd.DataFrame]:
     """The LOBO reading of tail windows ``tw`` (``analysis_support.tail_windows``, identical scaled
     defaults filled): real folds only, each held out with its whole source block.
 
@@ -1839,7 +1971,7 @@ def lobo_real(tw: pd.DataFrame, metric: str = "lag_ari_win", band: float = BAND,
         for variant, half in variants:
             for held in sorted(bl):
                 r, s = lobo_once(values, bl, algos, held, band, half, variant, gaps, via, reduced, known,
-                                 plan.get("problems", ()))
+                                 plan.get("problems", ()), train_score, train_scale, min_denominator)
                 rows += r
                 scores += s
         df = pd.DataFrame(rows).reindex(columns=LOBO_FOLD_COLS)
@@ -1899,7 +2031,8 @@ def _plan_expected_jobs(plan: dict) -> dict[str, int] | None:
 
 def write_lobo(out_dir: Path, rep_dir: Path | None = None, metric: str = "ari", band: float = BAND,
                fill: bool = True, config: Path | None = None, reduced_panel: bool = False,
-               plan_from_runs: bool = False) -> list[Path]:
+               plan_from_runs: bool = False, train_score: str = "raw", train_scale: str = "selector",
+               min_denominator: float = AS.MIN_DENOMINATOR, head=()) -> list[Path]:
     """``lobo_real`` on ``out_dir``'s latest runs, into ``<rep>/lobo[_<metric>]/``: ``lobo_status.csv``,
     ``lobo_folds.csv``, ``lobo_training_scores.csv``, ``lobo_differences.csv``, ``lobo_summary.csv``,
     ``lobo_loso.csv``, ``coverage.csv`` and ``lobo.md``.
@@ -1910,9 +2043,11 @@ def write_lobo(out_dir: Path, rep_dir: Path | None = None, metric: str = "ari", 
     ``default`` windows (``analysis_support.fill_identical_windows``), before any panel.
     ``reduced_panel`` (a sensitivity, asked for by name) also writes the reduced-panel tables into
     ``<rep>/reduced_panel/``; they never replace the primary ones. ``plan_from_runs`` (asked for by name)
-    reads the panel of a dir with no plan off its runs (``lobo_plan_from_runs``); a dir with a plan keeps it."""
-    from . import analysis_support as AS
-
+    reads the panel of a dir with no plan off its runs (``lobo_plan_from_runs``); a dir with a plan keeps it.
+    ``lobo_normalised*.csv``: the same reading on the scale of each held-out block (``lobo_normalised_tables``).
+    ``train_score``, ``train_scale`` and ``min_denominator`` as in ``lobo_once`` (``min_denominator`` defaults to
+    ``analysis_support.MIN_DENOMINATOR``). ``head``: the lines ``lobo.md`` opens with below its title (what the
+    reading was checked against: ``declared.head_lines``)."""
     out_dir = Path(out_dir)
     col = AS.METRICS[metric]
     rep = (Path(rep_dir) if rep_dir is not None else out_dir / C.REPORT_DIR.name) / ("lobo" if metric == "ari" else f"lobo_{metric}")
@@ -1925,9 +2060,13 @@ def write_lobo(out_dir: Path, rep_dir: Path | None = None, metric: str = "ari", 
     filled: list[str] = []
     if fill:
         tw, filled = AS.fill_identical_windows(tw)
-    res = lobo_real(tw, col, band, plan=plan, runs=runs, reduced_panel=reduced_panel)
+    res = lobo_real(tw, col, band, plan=plan, runs=runs, reduced_panel=reduced_panel, train_score=train_score,
+                    train_scale=train_scale, min_denominator=min_denominator)
+    res.update(lobo_normalised_tables(res["folds"], res["status"], min_denominator))
+    res["settings"] = {"train_score": train_score, "train_scale": train_scale, "min_denominator": min_denominator}
     paths = []
-    for name in ("status", "folds", "training_scores", "differences", "summary", "loso"):
+    for name in ("status", "folds", "training_scores", "differences", "summary", "loso", "normalised",
+                 "normalised_differences", "normalised_summary"):
         path = rep / f"lobo_{name}.csv"
         res[name].to_csv(path, index=False)
         paths.append(path)
@@ -1945,7 +2084,7 @@ def write_lobo(out_dir: Path, rep_dir: Path | None = None, metric: str = "ari", 
     cov.to_csv(rep / "coverage.csv", index=False)
     paths.append(rep / "coverage.csv")
     md = rep / "lobo.md"
-    md.write_text(_lobo_markdown(out_dir, res, metric, band, filled, fill, runs, plan), encoding="utf-8")
+    md.write_text(_lobo_markdown(out_dir, res, metric, band, filled, fill, runs, plan, head), encoding="utf-8")
     paths.append(md)
     return paths
 
@@ -1983,11 +2122,12 @@ def _n_tuner_seeds(runs: pd.DataFrame) -> int:
     return int(pd.Series([v for v in col if v is not None and not (isinstance(v, float) and np.isnan(v))]).nunique())
 
 
-def _lobo_markdown(out_dir, res, metric, band, filled, fill, runs, plan=None) -> str:
+def _lobo_markdown(out_dir, res, metric, band, filled, fill, runs, plan=None, head=()) -> str:
     summ, diffs, rows = res["summary"], res["differences"], res["folds"]
     primary = f"{LOBO_PRIMARY[0]}_minus_{LOBO_PRIMARY[1]}"
     lines = [
         f"# LOBO selection on real sources ({metric.upper()}, tail windows)", "",
+        *([*head, ""] if head else []),
         f"Out dir `{out_dir}`. Each real source block is held out whole; the global choice is made from the "
         "other real blocks only, each block weighing the same (its variants averaged first), and every selector "
         "reads the same training panel: the same blocks, folds, windows and candidate algorithms. The held-out "
@@ -2009,6 +2149,16 @@ def _lobo_markdown(out_dir, res, metric, band, filled, fill, runs, plan=None) ->
         lines.append(f"- `scaled_default` read from `default` (no absolute-distance parameter): "
                      f"{', '.join(filled) if filled else 'none'}.")
     lines.append(f"- Practical threshold: {band:g} {metric.upper()}.")
+    st = res.get("settings") or {}
+    if st:
+        how = (f" (each training block on its own scale, read on the scores of the {st['train_scale']})"
+               if st["train_score"] == "normalised" else " (the mean of the training blocks' scores as they are)")
+        lines.append(f"- Training score: `{st['train_score']}`{how}. A block whose candidates differ by less than "
+                     f"{st['min_denominator']:g}, or not at all, has no scale.")
+        if st["train_score"] == "normalised":
+            lines.append("  A training block without a scale under a regime is left out of that regime's score, so "
+                         "the selectors may then read different training blocks; and the band "
+                         f"({band:g} {metric.upper()}) applies to a unitless score.")
     lines.append("")
     lines += _status_lines(res["status"], "## Status of the primary reading")
     if len(summ):
@@ -2022,6 +2172,18 @@ def _lobo_markdown(out_dir, res, metric, band, filled, fill, runs, plan=None) ->
                 "n_candidates", "excluded", "n_train_blocks", "n_train_folds", "train_windows", "test_status",
                 "test_windows", "q_test", "regret", "note"]
         lines += ["## Choices per fold", "", _table(rows[keep]), ""]
+    if len(res.get("normalised_summary", ())):
+        lines += ["## On the scale of each held-out block", "",
+                  "Each selector's test quality as (q - q_random) / (q_best - q_random) on its held-out block: 1 "
+                  "for the block's best candidate, 0 for a uniform pick among the candidates. The scale is over "
+                  "the candidates, the campaign's algorithms (every algorithm of the plan but the implementation "
+                  "variants): their list is `candidates` in `lobo_folds.csv`, their number `n_candidates` in "
+                  "`lobo_normalised.csv`. A difference between two selectors is then a share of that distance, and "
+                  "every block weighs the same whatever its level of ARI. `p` is the exact sign-flip test over the "
+                  "blocks with a scale and `p_min` the smallest p that number of blocks allows; where two selectors "
+                  "pick the same algorithm on a block their difference there is exactly zero, and the smallest p "
+                  "attainable is then larger than `p_min`. The Student interval is descriptive.", "",
+                  _table(res["normalised_summary"]), "", _table(res["normalised_differences"]), ""]
     if len(res["loso"]):
         lo = res["loso"]
         lines += ["## Leave one source out (the whole analysis rerun without it)", "",
@@ -2078,11 +2240,32 @@ def main(argv=None) -> None:
                         help="with --lobo, on a dir with no plan (no campaign config, campaign or run manifest): "
                              "expect every algorithm x real fold x regime of the cross product the runs hold; an "
                              "algorithm or stream never run at all cannot be seen")
+    parser.add_argument("--lobo-comparator", default=None, choices=LOBO_COMPARATORS,
+                        help="with --lobo: the regime whose selector the primary difference is read against "
+                             "(default: the scaled default, or the default where the former is left out)")
+    parser.add_argument("--lobo-score", default="raw", choices=TRAIN_SCORES,
+                        help="with --lobo: how a selector's training score combines the training blocks")
+    parser.add_argument("--lobo-train-scale", default="selector", choices=TRAIN_SCALES,
+                        help="with --lobo-score normalised: whose scores give a training block its scale")
+    parser.add_argument("--lobo-min-denominator", type=float, default=None,
+                        help="with --lobo: the smallest best-minus-uniform distance a block is normalised on "
+                             f"(a placeholder; default {AS.MIN_DENOMINATOR:g})")
+    parser.add_argument("--declared", default=None, help="with --lobo: the declared analysis (default: the campaigns' file)")
+    parser.add_argument("--exploratory", action="store_true",
+                        help="with --lobo: read with settings the dir's declared analysis does not state, into "
+                             "<out-dir>/report/exploratory/lobo/")
     args = parser.parse_args(argv)
     for flag, on in (("--lobo-without-scaled-default", args.lobo_without_scaled_default),
-                     ("--lobo-plan-from-runs", args.lobo_plan_from_runs)):
+                     ("--lobo-plan-from-runs", args.lobo_plan_from_runs),
+                     ("--lobo-comparator", args.lobo_comparator is not None),
+                     ("--lobo-score", args.lobo_score != "raw"),
+                     ("--lobo-train-scale", args.lobo_train_scale != "selector"),
+                     ("--lobo-min-denominator", args.lobo_min_denominator is not None),
+                     ("--declared", args.declared is not None),
+                     ("--exploratory", args.exploratory)):
         if on and not args.lobo:
             raise SystemExit(f"{flag} belongs to --lobo")
+    min_denominator = AS.MIN_DENOMINATOR if args.lobo_min_denominator is None else args.lobo_min_denominator
     if args.lobo_frozen_selector:
         if not args.lobo:
             raise SystemExit("--lobo-frozen-selector belongs to --lobo; the per-fold analysis reads another "
@@ -2090,10 +2273,38 @@ def main(argv=None) -> None:
         enable_frozen_selector()
     if args.lobo_without_scaled_default:
         drop_scaled_default_selector()
+    if args.lobo_comparator is not None:
+        set_primary_comparator(args.lobo_comparator)
     if args.lobo:
-        for p in write_lobo(Path(args.out_dir), metric=args.metric, band=args.band, fill=not args.no_fill_identical,
+        from . import declared as D
+
+        out_dir = Path(args.out_dir)
+        path = Path(args.declared) if args.declared else None
+        if args.exploratory:
+            head = D.head_lines(D.load(path), exploratory=True)
+        else:
+            declared = D.of_dir(out_dir, path)
+            if declared is None:
+                if path is not None:
+                    raise SystemExit(f"{out_dir} names no declared analysis, so --declared {path} cannot be checked "
+                                     "against it: read it with --exploratory, or without --declared")
+                head = [D.UNDECLARED]
+            else:
+                # the panel (the regimes every selector must read) and the band are checked too: the flags that
+                # change them would otherwise rewrite the declared reading under report/lobo/
+                for key, given in (("comparator", LOBO_PRIMARY[1].removeprefix("lobo_")),
+                                   ("train_score", args.lobo_score), ("train_scale", args.lobo_train_scale),
+                                   ("min_denominator", min_denominator), ("regimes", list(LOBO_REGIMES)),
+                                   ("band", args.band)):
+                    D.require(declared, f"heldout_choice.{key}", given)
+                head = [*D.head_lines(declared, exploratory=False), D.checked_line(path or D.DEFAULT)]
+        rep_dir = out_dir / C.REPORT_DIR.name / "exploratory" if args.exploratory else None
+        for p in write_lobo(out_dir, rep_dir=rep_dir, metric=args.metric, band=args.band,
+                            fill=not args.no_fill_identical,
                             config=Path(args.campaign_config) if args.campaign_config else None,
-                            reduced_panel=args.reduced_panel, plan_from_runs=args.lobo_plan_from_runs):
+                            reduced_panel=args.reduced_panel, plan_from_runs=args.lobo_plan_from_runs,
+                            train_score=args.lobo_score, train_scale=args.lobo_train_scale,
+                            min_denominator=min_denominator, head=head):
             print(p)
         return
     seeds = lambda s: tuple(int(x) for x in s.split(",") if x.strip()) if s else None  # noqa: E731

@@ -3,8 +3,12 @@
   "placeholders": [
     "families",
     "equivalence.relative",
+    "equivalence.scale_arm",
+    "equivalence.min_denominator",
+    "replicates.level",
     "informative_source",
     "headroom",
+    "heldout_choice",
     "axis_rule"
   ],
   "families": [
@@ -34,15 +38,57 @@
   ],
   "equivalence": {
     "absolute": 0.05,
-    "relative": 0.25
+    "relative": 0.25,
+    "scale_arm": "confstream",
+    "min_denominator": 0.02
+  },
+  "replicates": {
+    "level": 0.95
   },
   "informative_source": {
     "method": "kmeans",
-    "min_ari": 0.1
+    "representation": "raw",
+    "block_rule": "mean",
+    "min_ari": 0.1,
+    "from_window": 22,
+    "folds": [
+      "covtype",
+      "kdd99",
+      "insects_abrupt_balanced",
+      "insects_abrupt_imbalanced",
+      "insects_gradual_balanced",
+      "insects_gradual_imbalanced",
+      "insects_incremental_balanced",
+      "insects_incremental_abrupt_balanced",
+      "insects_incremental_reoccurring_balanced",
+      "electricity",
+      "shuttle",
+      "rialto",
+      "sensor"
+    ],
+    "protocol": {
+      "h": 1000,
+      "n_samples": 100000,
+      "stream_scaling": "protocol",
+      "scaling_window": null
+    }
   },
   "headroom": {
     "gap": 0.05,
     "ceiling": 0.9
+  },
+  "heldout_choice": {
+    "comparator": "default",
+    "train_score": "raw",
+    "train_scale": "selector",
+    "min_denominator": 0.02,
+    "regimes": [
+      "default",
+      "scaled_default",
+      "confstream",
+      "frozen_prefix"
+    ],
+    "band": 0.05
   },
   "axis_rule": {
     "statement": "The paper keeps algorithm choice as its main axis only if the held-out choice contrast has the same sign in at least min_blocks_same_sign of the real source blocks; otherwise its main axis is what continued tuning adds over prefix tuning and where the gain comes from.",

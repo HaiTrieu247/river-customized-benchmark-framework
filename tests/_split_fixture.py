@@ -12,7 +12,11 @@ import json
 from pathlib import Path
 
 ALGOS = ("DenStream", "HPStream", "RepStream", "SOStream")
-SEEDED = {"HPStream"}
+#: Algorithms a test may add with ``make_out_dir(algos=...)``: the label variant the v2 campaigns run in
+#: HPStream's place and the implementation variant. Their values follow the same rule, after ``ALGOS``, so
+#: the readings of ``ALGOS`` do not change.
+EXTRA_ALGOS = ("HPStreamStableLabels", "DenStreamPatchedFast")
+SEEDED = {"HPStream", "HPStreamStableLabels"}
 REAL = ("covtype", "kdd99", "electricity", "shuttle", "insects_abrupt_balanced", "insects_gradual_balanced")
 SYNTH = ("static_overlap",)
 TUNER_SEEDS = (101, 102)
@@ -33,7 +37,7 @@ MEMBER_COUNTS = {
 
 def base_value(algo: str, fold: str, arm: str) -> float:
     """A reading with structure: the regimes disagree, the sources disagree."""
-    a = ALGOS.index(algo)
+    a = (ALGOS + EXTRA_ALGOS).index(algo)
     f = (REAL + SYNTH).index(fold)
     arm_shift = {"default": 0.0, "scaled_default": 0.05, "confstream": 0.1, "frozen_prefix": 0.08,
                  "frozen_reinit": 0.09, "random_online": 0.07}[arm]

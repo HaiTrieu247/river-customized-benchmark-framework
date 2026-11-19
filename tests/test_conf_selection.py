@@ -1002,3 +1002,203 @@ def test_a_dir_without_a_manifest_reads_its_panel_off_the_runs_only_when_asked(t
 def test_the_e5_flags_belong_to_lobo(tmp_path, flag):
     with pytest.raises(SystemExit):
         S.main(["--out-dir", str(tmp_path), flag])
+
+
+# --- the held-out choice on the scale of each block, and its declared settings (plan 2 of 2026-11-19) ----
+
+def _one_high_source():
+    """SOStream wins by far on Shuttle and loses everywhere else; DenStream is the best elsewhere."""
+    def value(a, f):
+        if f == "shuttle":
+            return {"SOStream": 0.9, "DenStream": 0.5}.get(a, 0.05)
+        return {"SOStream": 0.0, "DenStream": 0.1}.get(a, 0.05)
+    return {(a, f, arm): _flat(value(a, f)) for a in FX_ALGOS for f in FX_REAL
+            for arm in ("default", "scaled_default", "confstream")}
+
+
+def _choice(res, held_out, selector="lobo_target"):
+    return res["folds"].query(f"variant == 'same_data' and held_out == '{held_out}' and selector == '{selector}'").iloc[0]
+
+
+def test_the_primary_comparator_is_named_without_changing_the_selectors_or_the_panel(monkeypatch):
+    _isolate_lobo_globals(monkeypatch)
+    before = (list(S.LOBO_SELECTORS.items()), S.LOBO_REGIMES, set(S.LOBO_CONTRASTS))
+    S.set_primary_comparator("default")
+    S.set_primary_comparator("default")  # idempotent
+    assert S.LOBO_PRIMARY == ("lobo_target", "lobo_default") and S.LOBO_CONTRASTS[0] == S.LOBO_PRIMARY
+    assert (list(S.LOBO_SELECTORS.items()), S.LOBO_REGIMES, set(S.LOBO_CONTRASTS)) == before
+    S.set_primary_comparator("scaled_default")
+    assert S.LOBO_PRIMARY == ("lobo_target", "lobo_scaled_default")
+    with pytest.raises(SystemExit, match="must be one of"):
+        S.set_primary_comparator("frozen_prefix")
+    S.drop_scaled_default_selector()
+    with pytest.raises(SystemExit, match="lobo_scaled_default is not among the selectors"):
+        S.set_primary_comparator("scaled_default")
+
+
+def test_normalised_training_scores_weigh_a_block_by_standing_not_by_how_high_it_scores(tmp_path):
+    out = make_out_dir(tmp_path / "o", override=_one_high_source())
+    raw, _ = _lobo(out)
+    assert _choice(raw, "kdd99")["pick"] == "SOStream"                  # Shuttle alone decides the raw mean
+    assert _choice(raw, "kdd99")["train_score"] == pytest.approx(0.225)
+    norm, _ = _lobo(out, train_score="normalised")
+    assert _choice(norm, "kdd99")["pick"] == "DenStream"
+    assert _choice(norm, "kdd99")["train_score"] == pytest.approx((3 + (0.5 - 0.375) / 0.525) / 4)
+    same, _ = _lobo(out, train_score="normalised", train_scale="target")
+    assert _choice(same, "kdd99")["pick"] == "DenStream"                # every regime reads the same values here
+    none, _ = _lobo(out, train_score="normalised", min_denominator=0.9)
+    assert _choice(none, "kdd99")["pick"] is None                       # no training block has a scale
+
+
+def test_the_normalised_test_score_is_one_for_the_blocks_winner_and_zero_for_a_uniform_pick(tmp_path):
+    res, _ = _lobo(make_out_dir(tmp_path / "o", override=_one_high_source()))
+    t = S.lobo_normalised_tables(res["folds"], res["status"], min_denominator=0.02)
+    n = t["normalised"].query("variant == 'same_data'")
+    shuttle = n[n["held_out"] == "shuttle"].set_index("selector")
+    assert shuttle.loc["lobo_target", "pick"] == "DenStream"
+    assert shuttle.loc["lobo_target", "score"] == pytest.approx((0.5 - 0.375) / 0.525)
+    assert shuttle.loc["random", "score"] == pytest.approx(0.0)
+    cov = n[n["held_out"] == "covtype"].set_index("selector")
+    assert cov.loc["lobo_target", "pick"] == "SOStream" and cov.loc["lobo_target", "score"] == pytest.approx(-1.0)
+    summ = t["normalised_summary"].query("variant == 'same_data'").set_index("difference")
+    primary = "_minus_".join(S.LOBO_PRIMARY)
+    assert bool(summ.loc[primary, "primary"]) and summ.loc[primary, "analysis_status"] == "eligible"
+    assert summ.loc[primary, "n_blocks"] == 5 and summ.loc[primary, "mean"] == pytest.approx(0.0)
+    assert summ.loc["lobo_target_minus_random", "p_min"] == pytest.approx(2 / 32)
+    tight = S.lobo_normalised_tables(res["folds"], res["status"], min_denominator=0.1)
+    c = tight["normalised"].query("variant == 'same_data' and held_out == 'covtype'")
+    assert c["score"].isna().all() and set(c["status"]) == {"denominator 0.05 below 0.1"}
+    left = tight["normalised_summary"].query("variant == 'same_data'").set_index("difference")
+    assert left.loc[primary, "n_blocks"] == 1 and left.loc[primary, "n_blocks_without_scale"] == 4
+
+
+def test_write_lobo_adds_the_normalised_tables_and_says_how_the_choice_was_scored(tmp_path):
+    out = make_out_dir(tmp_path / "o")
+    paths = S.write_lobo(out, plan_from_runs=True, train_score="normalised", min_denominator=0.0)
+    rep = out / "report" / "lobo"
+    for name in ("lobo_normalised.csv", "lobo_normalised_differences.csv", "lobo_normalised_summary.csv"):
+        assert rep / name in paths and (rep / name).exists()
+    md = (rep / "lobo.md").read_text()
+    assert "Training score: `normalised`" in md and "On the scale of each held-out block" in md
+    assert "may then read different training blocks" in md and "unitless score" in md
+    assert "exactly zero" in md and "larger than `p_min`" in md
+
+
+def test_a_training_scale_read_on_the_target_can_choose_otherwise_than_the_selectors_own(tmp_path):
+    """Under default, DenStream stands first on three training blocks and SOStream on INSECTS; under confstream
+    INSECTS' algorithms lie within 0.01 of their mean, so on confstream's scale default's gap there outweighs the
+    three other blocks."""
+    def value(a, f, arm):
+        if a in ("HPStream", "RepStream"):
+            return 0.5
+        insects = f.startswith("insects")
+        if arm in ("default", "scaled_default"):
+            return {"DenStream": 0.4 if insects else 0.6, "SOStream": 0.6 if insects else 0.4}[a]
+        return {"DenStream": 0.49 if insects else 1.0, "SOStream": 0.51 if insects else 0.0}[a]
+
+    over = {(a, f, arm): _flat(value(a, f, arm)) for a in FX_ALGOS for f in FX_REAL
+            for arm in ("default", "scaled_default", "confstream")}
+    out = make_out_dir(tmp_path / "o", override=over)
+    own, _ = _lobo(out, train_score="normalised", train_scale="selector")
+    target, _ = _lobo(out, train_score="normalised", train_scale="target")
+    assert _choice(own, "kdd99", "lobo_default")["pick"] == "DenStream"
+    assert _choice(own, "kdd99", "lobo_default")["train_score"] == pytest.approx(0.5)
+    assert _choice(target, "kdd99", "lobo_default")["pick"] == "SOStream"
+    assert _choice(target, "kdd99", "lobo_default")["train_score"] == pytest.approx((-0.6 + 10) / 4)
+    assert _choice(own, "kdd99", "lobo_target")["pick"] == _choice(target, "kdd99", "lobo_target")["pick"]
+
+
+def test_the_declared_regimes_and_band_are_those_of_the_plans_held_out_choice(monkeypatch):
+    from conf_pipeline.campaigns import build_v2 as B
+
+    _isolate_lobo_globals(monkeypatch)
+    S.enable_frozen_selector()                                # the plan step passes --lobo-frozen-selector
+    assert B.DECLARED["heldout_choice"]["regimes"] == list(S.LOBO_REGIMES)
+    assert B.DECLARED["heldout_choice"]["band"] == S.BAND == C.MIN_CEILING_GAIN
+
+
+def _declared_lobo_dir(tmp_path, regimes):
+    from conf_pipeline import declared as D
+
+    path = tmp_path / "declared.json"
+    path.write_text(json.dumps({"schema": 1, "placeholders": ["heldout_choice"], "families": [], "heldout_choice": {
+        "comparator": "default", "train_score": "raw", "train_scale": "selector", "min_denominator": 0.02,
+        "regimes": regimes, "band": 0.05}}))
+    out = make_out_dir(tmp_path / "full_v2")
+    runs = [json.loads(x) for x in (out / "runs.jsonl").read_text().splitlines() if x]
+    ident = ("algo", "fold", "arm", "seed", "model_seed", "config_id")
+    inventory = {"jobs": [{k: r.get(k) for k in ident} for r in runs if r["status"] == "ok"],
+                 "skipped": [{k: r.get(k) for k in ident} for r in runs if r["status"] == "skipped"]}
+    (out / "campaign").mkdir()
+    (out / "campaign" / "manifest.json").write_text(json.dumps(
+        {"config": {"declared_analysis": {"file": "declared.json", "sha256": D.sha256_of(path)}},
+         "inventory": inventory}))
+    return out, path
+
+
+def test_undeclared_panel_flags_cannot_rewrite_the_declared_held_out_choice(tmp_path, monkeypatch):
+    _isolate_lobo_globals(monkeypatch)
+    out, path = _declared_lobo_dir(tmp_path, ["default", "scaled_default", "confstream", "frozen_prefix"])
+    base = ["--out-dir", str(out), "--lobo", "--declared", str(path), "--lobo-comparator", "default",
+            "--lobo-frozen-selector"]
+    with pytest.raises(SystemExit, match="heldout_choice.band = 0.1 was asked for"):
+        S.main([*base, "--band", "0.1"])
+    with pytest.raises(SystemExit, match="heldout_choice.regimes = \\['default', 'confstream', 'frozen_prefix'\\]"):
+        S.main([*base, "--lobo-without-scaled-default"])
+    assert not (out / "report").exists()
+
+
+def test_the_held_out_choice_opens_by_saying_whether_it_was_declared_or_exploratory(tmp_path, monkeypatch):
+    from conf_pipeline import declared as D
+
+    _isolate_lobo_globals(monkeypatch)
+    out, path = _declared_lobo_dir(tmp_path, ["default", "scaled_default", "confstream"])
+    S.main(["--out-dir", str(out), "--lobo", "--declared", str(path), "--lobo-comparator", "default"])
+    lines = (out / "report" / "lobo" / "lobo.md").read_text().splitlines()
+    assert lines[2].startswith("PLACEHOLDERS NOT DECIDED: heldout_choice") and lines[3] == D.checked_line(path)
+    S.main(["--out-dir", str(out), "--lobo", "--declared", str(path), "--lobo-comparator", "default",
+            "--lobo-score", "normalised", "--exploratory"])
+    ex = (out / "report" / "exploratory" / "lobo" / "lobo.md").read_text().splitlines()
+    assert ex[2].startswith("EXPLORATORY") and ex[3].startswith("PLACEHOLDERS NOT DECIDED")
+    old = make_out_dir(tmp_path / "old")
+    with pytest.raises(SystemExit, match="names no declared analysis"):
+        S.main(["--out-dir", str(old), "--lobo", "--declared", str(path)])
+    assert not (old / "report").exists()
+    S.main(["--out-dir", str(old), "--lobo", "--lobo-plan-from-runs"])
+    assert (old / "report" / "lobo" / "lobo.md").read_text().splitlines()[2] == D.UNDECLARED
+
+
+@pytest.mark.parametrize("args", [["--lobo-score", "normalised"], ["--lobo-train-scale", "target"],
+                                  ["--lobo-min-denominator", "0.1"], ["--declared", "declared.json"]])
+def test_the_held_out_choice_settings_belong_to_lobo(tmp_path, args):
+    with pytest.raises(SystemExit, match="belongs to --lobo"):
+        S.main(["--out-dir", str(tmp_path), *args])
+
+
+def test_the_held_out_choice_checks_its_settings_against_the_declared_analysis(tmp_path, monkeypatch):
+    import json
+
+    from conf_pipeline import declared as D
+
+    _isolate_lobo_globals(monkeypatch)
+    path = tmp_path / "declared.json"
+    path.write_text(json.dumps({"schema": 1, "placeholders": [], "families": [], "heldout_choice": {
+        "comparator": "default", "train_score": "raw", "train_scale": "selector", "min_denominator": 0.02}}))
+    out = tmp_path / "full_v2"
+    (out / "campaign").mkdir(parents=True)
+    (out / "campaign" / "manifest.json").write_text(json.dumps(
+        {"config": {"declared_analysis": {"file": "declared.json", "sha256": D.sha256_of(path)}}}))
+    base = ["--out-dir", str(out), "--lobo", "--declared", str(path), "--lobo-min-denominator", "0.02"]
+    with pytest.raises(SystemExit, match="heldout_choice.comparator = 'scaled_default'"):
+        S.main(base)                                                    # the code's own primary, not the declared one
+    with pytest.raises(SystemExit, match="heldout_choice.train_score = 'normalised'"):
+        S.main([*base, "--lobo-comparator", "default", "--lobo-score", "normalised"])
+    assert not (out / "report").exists()
+
+
+def test_an_exploratory_held_out_choice_is_written_apart(tmp_path, monkeypatch):
+    _isolate_lobo_globals(monkeypatch)
+    out = make_out_dir(tmp_path / "o")
+    S.main(["--out-dir", str(out), "--lobo", "--lobo-plan-from-runs", "--lobo-comparator", "default", "--exploratory"])
+    assert (out / "report" / "exploratory" / "lobo" / "lobo.md").exists()
+    assert not (out / "report" / "lobo").exists()

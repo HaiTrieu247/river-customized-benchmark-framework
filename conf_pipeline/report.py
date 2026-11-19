@@ -1556,7 +1556,7 @@ def _scaled_changed(runs: pd.DataFrame) -> dict[tuple, bool | None]:
 
 
 def contrast_tables(out_dir: Path, threshold: float = C.MIN_CEILING_GAIN, n_boot: int = 2000,
-                    boot_seed: int = 0) -> dict[str, pd.DataFrame]:
+                    boot_seed: int = 0, level: float = 0.95) -> dict[str, pd.DataFrame]:
     """The five ``CONTRASTS`` on ``out_dir``'s latest ok runs, for ARI and (where the windows have it) NMI.
 
     ``scaled_default`` of an algorithm without a distance parameter reads its ``default`` windows in
@@ -1585,7 +1585,7 @@ def contrast_tables(out_dir: Path, threshold: float = C.MIN_CEILING_GAIN, n_boot
                 subsets.append((POINT_IDENTICAL_SUBSET, point_identical_pairs(p)))
             for subset, q in subsets:
                 tag = {"contrast": f"{a}-{b}", "metric": metric, "subset": subset}
-                agg = AS.aggregate_contrast(q, threshold, n_boot, boot_seed)
+                agg = AS.aggregate_contrast(q, threshold, n_boot, boot_seed, level)
                 pairs.append(q.assign(**tag))
                 for name, store in (("cells", cells), ("algo_blocks", algo_blocks), ("blocks", blocks),
                                     ("groups", groups)):
@@ -1656,12 +1656,13 @@ def point_support_rows(p: pd.DataFrame, contrast: str, metric: str) -> list[dict
     return rows
 
 
-def write_contrasts(out_dir: Path, rep_dir: Path | None = None, threshold: float = C.MIN_CEILING_GAIN) -> list[Path]:
+def write_contrasts(out_dir: Path, rep_dir: Path | None = None, threshold: float = C.MIN_CEILING_GAIN,
+                    level: float = 0.95) -> list[Path]:
     """``contrast_tables`` into ``<rep>/contrasts/``: one CSV per level, ``coverage.csv`` and ``contrasts.md``."""
     out_dir = Path(out_dir)
     rep = (Path(rep_dir) if rep_dir is not None else out_dir / C.REPORT_DIR.name) / "contrasts"
     rep.mkdir(parents=True, exist_ok=True)
-    t = contrast_tables(out_dir, threshold)
+    t = contrast_tables(out_dir, threshold, level=level)
     paths = []
     for name, df in t.items():
         path = rep / f"{name}.csv"
@@ -1689,6 +1690,16 @@ def write_contrasts(out_dir: Path, rep_dir: Path | None = None, threshold: float
         f"`{POINT_IDENTICAL_SUBSET}` reads the windows with verified identical points only, a supplementary "
         "reading whose coverage is `share_point_identical`. A contrast with undetermined windows is not "
         "point-matched, and nothing here is recomputed on the intersection of points.", "",
+        "**Replicates.** Per (algorithm, stream), `cells.csv` gives the standard error of the mean paired "
+        f"difference over its replicates (`se`), its Student interval at level {level:g} (`--level`, a conventional "
+        "default, not a decision) and a verdict: `above` or `below` when the interval excludes zero, `undecided` "
+        "when it holds zero. A replicate is a tuner seed on a real stream and a realisation (a data seed with its "
+        "tuner seed) on a generated one, so `se` is the tuner's noise on the former and the data's with the "
+        "tuner's on the latter. A cell with one replicate, or whose replicates all give the same difference (a "
+        "deterministic pair), has no standard error and is counted as `no replicate`, never as a tie. The counts "
+        "of cells by verdict (`n_cells_<verdict>` in `groups.csv`) are descriptive and unadjusted for the number "
+        "of cells. The mean over algorithms hides the sign of the effect for each of them: below every pooled "
+        "table stand the effect per algorithm and the pooled mean with each algorithm left out.", "",
     ]
     present = set(t["cells"]["algo"]) if len(t["cells"]) else set()
     for v, ref in sorted(C.LABEL_VARIANTS.items()):
@@ -1713,12 +1724,20 @@ def write_contrasts(out_dir: Path, rep_dir: Path | None = None, threshold: float
         lines += [f"## `{a}-{b}`", "", what, ""]
         cols = ["metric", "subset", "unit", "delta_block_mean", "delta_block_median", "ci_low", "ci_high",
                 "n_blocks", "n_blocks_above_0", "n_blocks_below_0", "n_algorithms", "n_cells",
-                "share_cells_above_threshold", "share_cells_below_threshold", "n_pair_windows"]
+                "share_cells_above_threshold", "share_cells_below_threshold", "n_pair_windows",
+                "n_cells_above", "n_cells_below", "n_cells_undecided", "n_cells_no_replicate"]
         main = sub[sub["subset"] != POINT_IDENTICAL_SUBSET] if len(sub) else sub
         if len(main):
             lines += [_md_table(main, cols, 4), ""]
         else:
             lines += ["No common reading: one of the arms did not run here.", ""]
+        by_algo = (g[(g["contrast"] == f"{a}-{b}") & g["level"].isin(["per_algorithm", "without_algorithm"])
+                     & (g["metric"] == "ari") & (g["subset"] == "all")] if len(g) else g)
+        if len(by_algo):
+            lines += ["Per algorithm (its mean over source blocks) and the pooled mean with each algorithm left "
+                      "out (ARI, every cell):", "",
+                      _md_table(by_algo, ["level", "unit", "delta_block_mean", "n_blocks", "n_blocks_above_0",
+                                          "n_blocks_below_0", "n_algorithms", "n_cells"], 4), ""]
         csub = costs[costs["contrast"] == f"{a}-{b}"] if len(costs) else costs
         if len(csub):
             lines += ["Cost after the freeze:", "", _md_table(csub, [c for c in COST_COLS if c != "contrast"], 3), ""]
@@ -1938,13 +1957,15 @@ def main(argv=None) -> None:
                              "<out-dir>/report/scaling_sensitivity/ instead of the report")
     parser.add_argument("--threshold", type=float, default=C.MIN_CEILING_GAIN,
                         help="with --contrasts: the practical-effect threshold (default the pre-declared 0.05)")
+    parser.add_argument("--level", type=float, default=0.95,
+                        help="with --contrasts: the level of the Student interval a cell's verdict is read from")
     args = parser.parse_args(argv)
     if args.scaling_sensitivity:
         for p in write_scaling_sensitivity(Path(args.out_dir)):
             print(p)
         return
     if args.contrasts:
-        for p in write_contrasts(Path(args.out_dir), threshold=args.threshold):
+        for p in write_contrasts(Path(args.out_dir), threshold=args.threshold, level=args.level):
             print(p)
         return
     for p in write_report(Path(args.out_dir)):

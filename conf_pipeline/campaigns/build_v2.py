@@ -51,16 +51,38 @@ OPERATIONAL = {"timeout_s": 172800, "workers": 16,
 #: campaign names it by its hash, and conf_pipeline.declared refuses a reading that departs from it.
 DECLARED = {
     "schema": 1,
-    "placeholders": ["families", "equivalence.relative", "informative_source", "headroom", "axis_rule"],
+    "placeholders": ["families", "equivalence.relative", "equivalence.scale_arm", "equivalence.min_denominator",
+                     "replicates.level", "informative_source", "headroom", "heldout_choice", "axis_rule"],
     "families": [
         {"name": "real", "campaign": "e3_mechanism_v2", "group": "real", "unit": "block", "metric": "ari",
          "alternative": "two-sided", "alpha": 0.05,
          "contrasts": [["confstream", "frozen_prefix"], ["confstream", "portfolio_renewal"],
                        ["frozen_ensemble", "frozen_prefix"]]},
     ],
-    "equivalence": {"absolute": PROTOCOL["equivalence_margin"], "relative": 0.25},
-    "informative_source": {"method": "kmeans", "min_ari": 0.10},
+    # absolute: in tail ARI; relative: on the scale of a source block (analysis_support.block_scales under
+    # scale_arm), where 1 is the distance from a uniform pick among the algorithms to the block's best one
+    "equivalence": {"absolute": PROTOCOL["equivalence_margin"], "relative": 0.25, "scale_arm": "confstream",
+                    "min_denominator": 0.02},
+    # the level of the Student interval a cell's verdict is read from, over its replicates (report --contrasts,
+    # analyze's paired win/tie/loss, followup equivalence's pairs)
+    "replicates": {"level": 0.95},
+    # a real source block is called informative when batch clustering given the true number of classes reaches
+    # its labels: per stream the mean window ARI of `method` (or "best": the best of label_reach's methods) on
+    # the `representation` ("raw": the features as the runs read them, after the protocol's scaling) from
+    # `from_window` on; per block the `block_rule` ("mean" or "max") of its streams; informative at `min_ari`
+    "informative_source": {
+        "method": "kmeans", "representation": "raw", "block_rule": "mean", "min_ari": 0.10,
+        "from_window": C.tail_start(PROTOCOL["freeze_after_window"]), "folds": REAL,
+        "protocol": {k: PROTOCOL[k] for k in ("h", "n_samples", "stream_scaling", "scaling_window")},
+    },
     "headroom": {"gap": 0.05, "ceiling": 0.90},
+    # the held-out choice of an algorithm (selection --lobo): the selector the online-based choice is compared
+    # with, how a selector's training score combines the training blocks, the smallest spread a block is put on
+    # its own scale with, the regimes every selector's training panel must hold (selection.LOBO_REGIMES once
+    # the plan step's flags are applied) and the band of a pick, in tail ARI
+    "heldout_choice": {"comparator": "default", "train_score": "raw", "train_scale": "selector",
+                       "min_denominator": 0.02, "regimes": ["default", "scaled_default", "confstream", "frozen_prefix"],
+                       "band": C.MIN_CEILING_GAIN},
     # a declaration only: no code reads it
     "axis_rule": {
         "statement": "The paper keeps algorithm choice as its main axis only if the held-out choice contrast has "
@@ -73,6 +95,20 @@ DECLARED_FILE = "declared_v2.json"
 DECLARED_TEXT = json.dumps(DECLARED, indent=2) + "\n"
 DECLARED_REF = {"file": f"conf_pipeline/campaigns/{DECLARED_FILE}",
                 "sha256": hashlib.sha256(DECLARED_TEXT.encode("utf-8")).hexdigest()}
+#: The declared arguments of the two readings checked against ``DECLARED`` beside the primary contrasts, built
+#: once: the plan hands the same list to the reading on full_v2's miniature (preflight) and on full_v2.
+LEVEL_ARGS = ["--level", str(DECLARED["replicates"]["level"])]
+EQUIVALENCE_ARGS = ["--margin", str(DECLARED["equivalence"]["absolute"]),
+                    "--relative-margin", str(DECLARED["equivalence"]["relative"]),
+                    "--scale-arm", DECLARED["equivalence"]["scale_arm"],
+                    "--min-denominator", str(DECLARED["equivalence"]["min_denominator"]), *LEVEL_ARGS]
+_HC = DECLARED["heldout_choice"]
+HELDOUT_CHOICE_ARGS = ["--lobo",
+                       *(["--lobo-frozen-selector"] if "frozen_prefix" in _HC["regimes"] else []),
+                       *(["--lobo-without-scaled-default"] if "scaled_default" not in _HC["regimes"] else []),
+                       "--lobo-comparator", _HC["comparator"], "--lobo-score", _HC["train_score"],
+                       "--lobo-train-scale", _HC["train_scale"], "--lobo-min-denominator", str(_HC["min_denominator"]),
+                       "--band", str(_HC["band"])]
 REFERENCE = {"n_points": C.SWEEP_N_POINTS, "sobol_seed": 1, "model_seeds": [301], "incumbents": True}
 #: The protocol's own budget (20 members, 10 challengers) is not run again as a budget: on the budget arms
 #: (online, frozen prefix, budget-matched frozen prefix) its jobs are exactly e3_mechanism_v2's, under the same
@@ -218,15 +254,34 @@ def plan() -> dict:
             steps.append({"name": f"preflight {name} {stage}", "campaign": cfg(name), "stage": stage,
                           "config_name": f"preflight_{name}", "override": preflight_override(name, c),
                           "require_ok": True})
+        if name == "full_v2":
+            # blocking: the two other readings checked against the declared file run once on full_v2's miniature,
+            # with the very arguments of their real steps, so that a crash or a refusal is found before the lock
+            mini = f"{OUT}/_preflight/full_v2"
+            steps += [{"name": "preflight equivalence", "module": "conf_pipeline.followup",
+                       "args": ["equivalence", "--out-dir", mini, *EQUIVALENCE_ARGS]},
+                      {"name": "preflight held-out choice", "module": "conf_pipeline.selection",
+                       "args": ["--out-dir", mini, *HELDOUT_CHOICE_ARGS]}]
         if name == "e3_mechanism_v2":
             # blocking: the declared reading runs once on the miniature before the lock, so that a crash of it
             # is found now; the miniature's dir is named after its campaign, which is how the reading matches
             # the family (readings_declared.families_of)
             steps.append({"name": "preflight primary contrasts", "module": "conf_pipeline.readings_declared",
                           "args": ["primary", "--out-dir", f"{OUT}/_preflight/e3_mechanism_v2"]})
+    # blocking, before the lock: the k-means reference of every real stream under the protocol's h, cap and
+    # scaling, written where robustness and the declared reading of the sources look. The file is not a
+    # campaign result (campaign.guard_out_dir does not count it), so full_v2's campaign still starts in this dir.
     steps += [
-        {"name": "label reach of rialto and sensor", "module": "conf_pipeline.label_reach", "blocking": False,
-         "args": ["--folds", "rialto,sensor", "--out-dir", f"{OUT}/full_v2_prelock", "--workers", "{workers}"]},
+        {"name": "label reach of the real streams", "module": "conf_pipeline.label_reach",
+         "args": ["--folds", ",".join(REAL), "--h", str(PROTOCOL["h"]), "--n-samples", str(PROTOCOL["n_samples"]),
+                  "--stream-scaling", PROTOCOL["stream_scaling"],
+                  *(["--scaling-window", str(PROTOCOL["scaling_window"])] if PROTOCOL["scaling_window"] is not None
+                    else []),
+                  "--out-dir", f"{OUT}/full_v2", "--workers", "{workers}"]},
+        # blocking, before the lock: the table informative_source.min_ari is decided from, read on the real
+        # streams themselves; exploratory because no campaign has made the dir yet
+        {"name": "label reach by source block (pre-lock)", "module": "conf_pipeline.readings_declared",
+         "args": ["sources", "--out-dir", f"{OUT}/full_v2", "--exploratory"]},
     ]
     for side in ("a", "b"):
         steps.append({"name": f"repeat sample {side}", "campaign": cfg("full_v2_repeat"), "stage": "runs",
@@ -260,8 +315,7 @@ def plan() -> dict:
                                    "protocol": {"freeze_after_window": k}}})
     steps.append({"name": "e8_factorial runs", "campaign": cfg("e8_factorial"), "stage": "runs"})
     # readings of the finished runs that the framework already has; none blocks, each can be rerun
-    for sub, extra in (("survivors", []), ("lagged-validity", []),
-                       ("equivalence", ["--margin", str(PROTOCOL["equivalence_margin"])])):
+    for sub, extra in (("survivors", []), ("lagged-validity", []), ("equivalence", EQUIVALENCE_ARGS)):
         steps.append({"name": f"full_v2 {sub}", "module": "conf_pipeline.followup", "blocking": False,
                       "args": [sub, "--out-dir", f"{OUT}/full_v2", *extra]})
     # E8's recovery after drift (needs the static reference: the drift streams of full_v2 have one) and E3's
@@ -274,6 +328,9 @@ def plan() -> dict:
     for campaign_name in dict.fromkeys(fam["campaign"] for fam in DECLARED["families"]):
         steps.append({"name": f"primary contrasts ({campaign_name})", "module": "conf_pipeline.readings_declared",
                       "blocking": False, "args": ["primary", "--out-dir", f"{OUT}/{campaign_name}"]})
+    # which real source blocks the declared rule calls informative, read under the declared file
+    steps.append({"name": "informative sources", "module": "conf_pipeline.readings_declared", "blocking": False,
+                  "args": ["sources", "--out-dir", f"{OUT}/full_v2"]})
     # the readings written for the review's open points (conf_pipeline.readings_v2)
     for name, args in (("replay on common windows", ["replay", "--out-dir", f"{OUT}/full_v2"]),
                        ("three scalings", ["scaling", "--rolling", f"{OUT}/full_v2", "--prefix", f"{OUT}/full_v2_prefix"]),
@@ -289,15 +346,15 @@ def plan() -> dict:
     full = f"{OUT}/full_v2"
     for name, module, args in (
             ("full_v2 report", "conf_pipeline.report", ["--out-dir", full]),
-            ("full_v2 contrasts", "conf_pipeline.report", ["--out-dir", full, "--contrasts"]),
+            ("full_v2 contrasts", "conf_pipeline.report", ["--out-dir", full, "--contrasts", *LEVEL_ARGS]),
             ("full_v2 scaling sensitivity", "conf_pipeline.report", ["--out-dir", full, "--scaling-sensitivity"]),
-            ("full_v2 analysis", "conf_pipeline.analyze", ["--out-dir", full]),
+            ("full_v2 analysis", "conf_pipeline.analyze", ["--out-dir", full, *LEVEL_ARGS]),
             ("full_v2 robustness", "conf_pipeline.robustness", ["--out-dir", full]),
             ("full_v2 selection", "conf_pipeline.selection", ["--out-dir", full]),
-            ("full_v2 held-out choice", "conf_pipeline.selection", ["--out-dir", full, "--lobo",
-                                                                    "--lobo-frozen-selector"]),
+            ("full_v2 held-out choice", "conf_pipeline.selection", ["--out-dir", full, *HELDOUT_CHOICE_ARGS]),
             ("full_v2 figure data", "conf_pipeline.followup", ["figure", "--out-dir", full]),
-            ("e3 contrasts", "conf_pipeline.report", ["--out-dir", f"{OUT}/e3_mechanism_v2", "--contrasts"]),
+            ("e3 contrasts", "conf_pipeline.report",
+             ["--out-dir", f"{OUT}/e3_mechanism_v2", "--contrasts", *LEVEL_ARGS]),
             ("quality against cost", "conf_pipeline.readings_v2",
              ["budgets", "--dirs", *[f"{tag}={budget_dir(tag)}" for tag in V.EC_GRID],
               "--out", f"{OUT}/e3_mechanism_v2"])):

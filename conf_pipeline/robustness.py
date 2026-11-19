@@ -710,7 +710,8 @@ def usable_streams(single: pd.DataFrame, reach: pd.DataFrame | None, agreement: 
 def reach_table(reach_rows: pd.DataFrame, tail_from: int = C.FREEZE_AFTER_WINDOW) -> tuple[pd.DataFrame, pd.DataFrame]:
     """From ``label_reach.jsonl``: the mean ARI of each (fold, method, representation)
     over the tail windows (the region the arms are compared on), and per fold the best of
-    the methods on raw features (``reach_raw``) and on standardised ones (``reach_std``)."""
+    the methods on raw features (``reach_raw``) and on standardised ones (``reach_std``).
+    Both tables say from which window they read (``from_window``)."""
     df = reach_rows
     if "kind" in df:
         df = df[df["kind"] == "reading"]
@@ -722,7 +723,27 @@ def reach_table(reach_rows: pd.DataFrame, tail_from: int = C.FREEZE_AFTER_WINDOW
     reach = pd.DataFrame({"fold": best.index,
                           "reach_raw": best.get("raw", pd.Series(np.nan, index=best.index)).to_numpy(),
                           "reach_std": best.get("standardised", pd.Series(np.nan, index=best.index)).to_numpy()})
-    return per_method, reach.reset_index(drop=True)
+    return per_method.assign(from_window=int(tail_from)), reach.reset_index(drop=True).assign(from_window=int(tail_from))
+
+
+def region_start(runs: pd.DataFrame) -> int:
+    """The first window of the evaluation region of ``runs``: their ``tail_from``, the smallest when they
+    disagree (the widest region), and ``_common.tail_start`` of the protocol's freeze when no run says."""
+    vals = (pd.to_numeric(runs["tail_from"], errors="coerce").dropna()
+            if len(runs) and "tail_from" in runs else pd.Series(dtype=float))
+    return int(vals.min()) if len(vals) else C.tail_start(C.FREEZE_AFTER_WINDOW)
+
+
+def reach_of_dir(out_dir: Path, runs: pd.DataFrame):
+    """``reach_table`` of ``<out_dir>/label_reach.jsonl`` on the dir's own evaluation region
+    (``region_start``), its rows read as ``readings_declared`` reads them (``label_reach.read_rows``: of a
+    repeated reading the last stands); ``(None, None)`` when the file is not there."""
+    from .label_reach import read_rows
+
+    path = Path(out_dir) / "label_reach.jsonl"
+    if not path.exists():
+        return None, None
+    return reach_table(pd.DataFrame(read_rows(path)), tail_from=region_start(runs))
 
 
 # --- P1.2: the result script's checks, as API ---------------------------------------------------
@@ -2115,9 +2136,7 @@ def write_robustness(out_dir: Path, n_boot: int = 2000, boot_seed: int = 0,
     fried, kendall = without_folds(summary, arms=ARMS)
 
     reach_path = out_dir / "label_reach.jsonl"
-    per_method = reach = None
-    if reach_path.exists():
-        per_method, reach = reach_table(pd.DataFrame(list(C.read_jsonl(reach_path))))
+    per_method, reach = reach_of_dir(out_dir, inputs.runs)
     agree = per_fold_tau[(per_fold_tau["arm"] == "confstream") & (per_fold_tau["pair"] == "ari-nmi")]
     best = cells.melt(id_vars=["algo", "fold"], value_vars=list(ARMS)).groupby("fold")["value"].max()
     usable = usable_streams(single, reach, agree.rename(columns={"tau": "tau_ari_nmi"}),
@@ -2247,9 +2266,11 @@ def _markdown(out_dir, inputs, n_boot, boot_seed, capture_losses, values, tau, a
         lines += [
             "Batch k-means and Ward with the true number of classes, and DBSCAN with its radius chosen by ARI, "
             "on raw and on window-standardised features, mean over the tail windows, best method per "
-            "representation. These are label-informed references, not upper bounds: they see one window and "
-            "(but for DBSCAN) as many clusters as classes, while a stream clusterer may keep more clusters and "
-            "the history of earlier windows.",
+            "representation. The \"raw\" features are the stream as the runs read it: after the protocol's "
+            "stream scaling when the file was read under it (its rows record `stream_scaling`). These are "
+            "label-informed references, not upper bounds: they see one window and (but for DBSCAN) as many "
+            "clusters as classes, while a stream clusterer may keep more clusters and the history of earlier "
+            "windows.",
             "",
             _table(reach),
         ]
@@ -2258,9 +2279,10 @@ def _markdown(out_dir, inputs, n_boot, boot_seed, capture_losses, values, tau, a
         "## Usable streams",
         "",
         f"`labels_usable`: at least {min_eval_windows} evaluable tail windows and a best raw-feature A5 ARI "
-        f"of at least {min_reach_ari}. Both thresholds are placeholders (`--min-eval-windows`, "
-        "`--min-reach-ari`), not findings. `tau_ari_nmi` is A1's agreement under online tuning; "
-        "`best_tail_ari` is the best tail ARI any (algo, arm) reached.",
+        f"of at least {min_reach_ari}. Both thresholds are this report's own placeholders (`--min-eval-windows`, "
+        "`--min-reach-ari`), not findings, and not the declared rule: the declared rule for an informative "
+        "source is read by `python -m conf_pipeline.readings_declared sources`. `tau_ari_nmi` is A1's agreement "
+        "under online tuning; `best_tail_ari` is the best tail ARI any (algo, arm) reached.",
         "",
         _table(usable),
         "",
