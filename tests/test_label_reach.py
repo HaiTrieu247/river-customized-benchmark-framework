@@ -165,3 +165,50 @@ def test_the_reach_of_a_dir_is_read_on_its_own_region_and_is_absent_without_the_
     (tmp_path / "label_reach.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n")
     _, reach = R.reach_of_dir(tmp_path, pd.DataFrame({"tail_from": [22]}))
     assert reach.set_index("fold").loc["covtype", "reach_raw"] == pytest.approx(0.3)
+
+
+# --- a file written by other code, a fold that was interrupted (plan 4 of 2026-11-20) --------------------
+
+def test_the_readings_of_an_interrupted_fold_are_cut_at_its_restart_row():
+    def reading(fold, window, value):
+        return {"kind": "reading", "fold": fold, "window": window, "method": "kmeans", "representation": "raw", "ari": value}
+
+    rows = [reading("a", 1, 0.1), reading("a", 2, 0.2), reading("a", 3, 0.3),          # interrupted: three windows
+            reading("b", 1, 0.9),
+            {"kind": driver.RESTART, "fold": "a"},
+            reading("a", 1, 0.5), reading("a", 2, 0.6), {"kind": "fold", "fold": "a"}]  # read again: two windows
+    kept = driver.dedup_readings(rows)
+    assert [(r["fold"], r["window"], r["ari"]) for r in kept if r["kind"] == "reading"] == [
+        ("b", 1, 0.9), ("a", 1, 0.5), ("a", 2, 0.6)]                                    # window 3 of the first read is gone
+    assert [r["kind"] for r in kept if r["kind"] != "reading"] == [driver.RESTART, "fold"]
+
+
+def test_the_driver_marks_a_fold_it_reads_again_after_an_interruption(tmp_path):
+    path = tmp_path / "label_reach.jsonl"
+    stale = {"kind": "reading", "fold": "k_drift", "window": 7, "method": "kmeans", "representation": "raw", "ari": 0.0}
+    path.write_text(json.dumps(stale) + "\n")                                           # readings, no fold row
+    driver.main(["--folds", "k_drift", "--n-samples", "3000", "--out-dir", str(tmp_path)])
+    lines = [json.loads(line) for line in path.read_text().splitlines()]
+    assert lines[1] == {"kind": driver.RESTART, "fold": "k_drift"}
+    assert {r["window"] for r in driver.read_rows(path) if r["kind"] == "reading"} == {0, 1, 2}   # window 7 is cut
+
+
+def test_a_file_written_by_other_code_is_set_aside_and_read_again_when_asked(tmp_path, monkeypatch):
+    from conf_pipeline import manifest as M
+
+    args = ["--folds", "k_drift", "--n-samples", "3000", "--out-dir", str(tmp_path)]
+    path = tmp_path / "label_reach.jsonl"
+    monkeypatch.setattr(M, "code_fingerprint", lambda: "aaaaaaaa11112222")
+    driver.main(args)
+    first = path.read_text()
+    assert driver.written_by(path) == {"aaaaaaaa11112222"} and driver.set_aside(path, "aaaaaaaa11112222") is None
+    monkeypatch.setattr(M, "code_fingerprint", lambda: "bbbbbbbb33334444")              # the code changed
+    driver.main(args)                                                                   # not asked: nothing is read again
+    assert path.read_text() == first
+    driver.main([*args, "--fresh-on-code-change"])
+    assert driver.written_by(path) == {"bbbbbbbb33334444"}
+    aside = tmp_path / "label_reach.aaaaaaaa.jsonl"
+    assert aside.read_text() == first                                                   # set aside, not deleted
+    driver.main([*args, "--fresh-on-code-change"])                                      # same code: nothing happens
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["label_reach.aaaaaaaa.jsonl", "label_reach.jsonl"]
+    assert driver.written_by(tmp_path / "none.jsonl") == set()

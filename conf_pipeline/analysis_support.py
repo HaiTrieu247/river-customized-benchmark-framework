@@ -531,7 +531,8 @@ HEADROOM_COLS = ["algo", "fold", "group", "block", "gap", "top_arm", "top_value"
 #: replicate and read on the rest (``alternate``); or each half filtering for the other, the two readings
 #: pooled (``cross``): no replicate is read on a cell it helped to choose, but a cell that only one half lets in
 #: is read on the other half alone, the half that kept it out, so not every replicate of an eligible cell is
-#: read and the pooled mean reads low (a conservative reading, not an unbiased one). The halves are the even and
+#: read: on the contrast the cells are chosen by, the pooled mean reads low (a conservative reading there, not
+#: an unbiased one), and on another contrast it can move either way. The halves are the even and
 #: the odd positions of the sorted replicate seeds (tuner seeds on a real stream, realisations on a generated
 #: one), fixed by the seed numbers before any run; a fixed run made once sits in both (``half_windows``).
 #: ``crossfit`` filters as ``cross`` does but never pools the two readings in a cell: each direction is
@@ -554,7 +555,8 @@ def crossfit_groups(directions: dict[str, dict[str, pd.DataFrame]], n_boot: int 
     filtering half lets in without the bias of that selection. The two directions read two such sets of cells:
     their mean weighs the two equally whatever their sizes, and a row that only one direction has is that
     direction alone (``n_directions`` 1). The two readings of one cell are never averaged inside the cell: that
-    pooling weighs a cell only one half let in as much as a cell both did, and reads low (the ``cross`` split).
+    pooling weighs a cell only one half let in as much as a cell both did, and reads low on the contrast the
+    cells are chosen by (the ``cross`` split).
     A fixed configuration run once sits in both halves (``half_windows``): its part in the choice of the cells
     (the ceiling check) is not split.
 

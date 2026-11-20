@@ -2252,6 +2252,9 @@ def main(argv=None) -> None:
                         help="with --lobo: the smallest best-minus-uniform distance a block is normalised on "
                              f"(a placeholder; default {AS.MIN_DENOMINATOR:g})")
     parser.add_argument("--declared", default=None, help="with --lobo: the declared analysis (default: the campaigns' file)")
+    parser.add_argument("--require-declared", action="store_true",
+                        help="with --lobo: refuse a dir that names no declared analysis instead of reading it "
+                             "unchecked (the steps of the run plan pass it)")
     parser.add_argument("--exploratory", action="store_true",
                         help="with --lobo: read with settings the dir's declared analysis does not state, into "
                              "<out-dir>/report/exploratory/lobo/")
@@ -2263,6 +2266,7 @@ def main(argv=None) -> None:
                      ("--lobo-train-scale", args.lobo_train_scale != "selector"),
                      ("--lobo-min-denominator", args.lobo_min_denominator is not None),
                      ("--declared", args.declared is not None),
+                     ("--require-declared", args.require_declared),
                      ("--exploratory", args.exploratory)):
         if on and not args.lobo:
             raise SystemExit(f"{flag} belongs to --lobo")
@@ -2284,7 +2288,7 @@ def main(argv=None) -> None:
         if args.exploratory:
             head = D.head_lines(D.load(path), exploratory=True)
         else:
-            declared = D.of_dir(out_dir, path)
+            declared = D.of_dir(out_dir, path, required=args.require_declared)
             if declared is None:
                 if path is not None:
                     raise SystemExit(f"{out_dir} names no declared analysis, so --declared {path} cannot be checked "

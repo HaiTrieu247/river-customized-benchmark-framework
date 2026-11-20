@@ -153,3 +153,48 @@ def test_a_reading_prints_the_declared_file_relative_to_the_repository_never_the
 def test_a_dir_that_names_no_declaration_says_its_values_are_those_of_its_flags():
     assert D.UNDECLARED.startswith("NOT DECLARED")
     assert "flags" in D.UNDECLARED and "placeholders" in D.UNDECLARED
+
+
+# --- a reading of the run plan refuses a dir that names no declared analysis (plan 4 of 2026-11-20) -------
+
+def test_a_required_declaration_refuses_a_dir_that_names_none(tmp_path):
+    bare = tmp_path / "bare"
+    bare.mkdir()
+    assert D.of_dir(bare) is None                                           # read as it always was
+    with pytest.raises(SystemExit, match="names no declared analysis .* --require-declared was given"):
+        D.of_dir(bare, required=True)
+    old = tmp_path / "old"                                                   # a manifest written before the declaration
+    (old / "campaign").mkdir(parents=True)
+    (old / "campaign" / "manifest.json").write_text(json.dumps({"config": {"name": "full_v2"}}), encoding="utf-8")
+    assert D.of_dir(old) is None
+    with pytest.raises(SystemExit, match="names no declared analysis"):
+        D.of_dir(old, required=True)
+    path = tmp_path / "declared.json"
+    path.write_text(json.dumps({"schema": 1, "placeholders": [], "families": []}), encoding="utf-8")
+    new = tmp_path / "new"
+    (new / "campaign").mkdir(parents=True)
+    (new / "campaign" / "manifest.json").write_text(json.dumps(
+        {"config": {"declared_analysis": {"file": "declared.json", "sha256": D.sha256_of(path)}}}), encoding="utf-8")
+    assert D.of_dir(new, path, required=True) == D.load(path)               # a declared dir is read as before
+
+
+def test_the_declared_readings_refuse_an_undeclared_dir_under_require_declared(tmp_path):
+    from conf_pipeline import followup as F
+    from conf_pipeline import report
+    from conf_pipeline import selection as S
+    from tests._split_fixture import make_out_dir
+
+    out = make_out_dir(tmp_path / "v2", arms=("default", "scaled_default", "confstream", "frozen_prefix"),
+                       algos=("DenStream", "RepStream", "SOStream", "HPStreamStableLabels"))   # no manifest: undeclared
+    calls = ((report.main, ["--out-dir", str(out), "--contrasts"]),
+             (F.main, ["equivalence", "--out-dir", str(out), "--n-boot", "20", "--min-denominator", "0"]),
+             (S.main, ["--out-dir", str(out), "--lobo", "--lobo-plan-from-runs"]))
+    for main, argv in calls:
+        with pytest.raises(SystemExit, match="names no declared analysis .* --require-declared was given"):
+            main([*argv, "--require-declared"])
+    assert not (out / "report").exists()                                     # refused before anything is written
+    for main, argv in calls:                                                 # without the flag: read as before
+        main(argv)
+    assert (out / "report" / "contrasts" / "contrasts.md").exists()
+    with pytest.raises(SystemExit, match="--require-declared belongs to --lobo"):
+        S.main(["--out-dir", str(out), "--require-declared"])

@@ -138,7 +138,8 @@ def _protocol_problems(fold_rows: dict[str, dict], rule: dict, reading_rows: lis
 def source_table(rows: list[dict], rule: dict) -> dict[str, pd.DataFrame]:
     """Which real source blocks ``rule`` (the declared ``informative_source``) calls informative.
 
-    ``rows``: the rows of ``label_reach.jsonl`` as written (``conf_pipeline.label_reach``). Per stream of
+    ``rows``: the rows of ``label_reach.jsonl`` as ``conf_pipeline.label_reach.read_rows`` returns them (the
+    readings a ``restart`` row cuts are gone before this function drops the rows that are not readings). Per stream of
     ``rule["folds"]`` (``folds``): the mean ARI of the rule's method on the rule's representation over the
     windows from ``from_window`` on (with ``best``, the method whose mean is highest; ties go to the first in
     name order). Per source block (``blocks``): the mean or the maximum of its streams (``block_rule``) and
@@ -235,10 +236,55 @@ REFERENCE_SUMMARY_COLS = ["construction", "n_cells", "n_ok", "n_too_short", "n_o
 #: blocked constructions an arm is set against one number, no window is paired with a window of the reference,
 #: and these columns are left empty rather than filled with a zero that was never read.
 UNPAIRED_COLS = ("n_point_identical", "n_point_differs", "n_point_undetermined")
+#: What the ``reference`` table says of the published configuration inside the sweep's own runs, and the columns
+#: of the table that averages it (``selection_table``).
+PUBLISHED_COLS = ["published_config_id", "published_report_value", "selection_cost"]
+SELECTION_COLS = ["construction", "group", "n_cells", "n_same_configuration", "n_blocks", "selection_cost", "t_low",
+                  "t_high"]
+
+
+def published_on_reporting(sweep_win: pd.DataFrame, published: dict, start: int, block: int, column: str) -> dict:
+    """``{(algo, fold): value}``: the sweep's own mean of ``column``, over the reporting blocks of windows, of the
+    configuration the published reference uses (``published``: ``{(algo, fold): config_id}``). The windows are
+    those ``robustness.blocked_reference`` reports on, pooled the same way; a pair whose published
+    configuration has no reading there is absent."""
+    from . import robustness as R
+
+    if not published or sweep_win.empty:
+        return {}
+    df = sweep_win[["algo", "fold", "config_id", "window", column]].copy()
+    df[column] = pd.to_numeric(df[column], errors="coerce")
+    df["window"] = pd.to_numeric(df["window"], errors="coerce")
+    df = df[(df["window"] >= int(start)) & (R.block_half(df["window"], start, block) == R.REPORT_HALF)].dropna(subset=[column])
+    means = df.groupby(["algo", "fold", "config_id"])[column].mean()
+    return {(a, f): float(means[(a, f, c)]) for (a, f), c in published.items() if (a, f, c) in means.index}
+
+
+def selection_table(reference: pd.DataFrame) -> pd.DataFrame:
+    """Per construction and stream group (``SELECTION_COLS``): the mean ``selection_cost`` of the cells that have
+    one, a source block's algorithms averaged first (its streams within an algorithm before that), then the
+    blocks; the cells whose published configuration is the very one the construction picks (cost 0 by
+    construction); a Student interval over the blocks, descriptive."""
+    rows = []
+    have = reference[reference["selection_cost"].notna()] if len(reference) else reference
+    for construction, g in (have.groupby("construction", sort=False) if len(have) else ()):
+        g = g.assign(group=g["fold"].map(C.stream_group), block=g["fold"].map(C.source_block))
+        per_algo = g.groupby(["group", "block", "algo"], sort=True)["selection_cost"].mean()
+        blocks = per_algo.groupby(["group", "block"], sort=True).mean().reset_index()
+        for group in [*C.STREAM_GROUPS, "all"]:
+            bs = blocks if group == "all" else blocks[blocks["group"] == group]
+            cs = g if group == "all" else g[g["group"] == group]
+            if bs.empty:
+                continue
+            mean, low, high = I.t_interval(bs["selection_cost"].tolist())
+            rows.append({"construction": construction, "group": group, "n_cells": int(len(cs)),
+                         "n_same_configuration": int((cs["published_config_id"] == cs["config_id"]).sum()),
+                         "n_blocks": int(len(bs)), "selection_cost": mean, "t_low": low, "t_high": high})
+    return pd.DataFrame(rows, columns=SELECTION_COLS)
 
 
 def reference_tables(tw: pd.DataFrame, sweep_win: pd.DataFrame, rule: dict, n_boot: int = 2000,
-                     boot_seed: int = 0, level: float = 0.95) -> dict[str, pd.DataFrame]:
+                     boot_seed: int = 0, level: float = 0.95, published: dict | None = None) -> dict[str, pd.DataFrame]:
     """Every arm of ``rule["arms"]`` against the static reference under four constructions, on the streams of
     ``rule["folds"]``: ``current`` (the published one: ``arm - oracle_static`` on every tail window,
     ``analysis_support.paired_contrast``), ``blocked`` and ``blocked_without_tuned``
@@ -255,7 +301,17 @@ def reference_tables(tw: pd.DataFrame, sweep_win: pd.DataFrame, rule: dict, n_bo
     (``analysis_support.aggregate_contrast`` of ``arm - reference`` per construction and arm: a replicate of
     the arm against the one reading of the reference: the reference's own noise is in no standard error, the
     window counts are the arm's reporting windows, and ``UNPAIRED_COLS`` are empty) and ``summary`` (the
-    (algorithm, stream) cells with a reference, left out for a region too short, left out for another reason)."""
+    (algorithm, stream) cells with a reference, left out for a region too short, left out for another reason).
+
+    ``published`` (``{(algo, fold): config_id}``, the configuration the published reference uses) adds
+    ``PUBLISHED_COLS`` to ``reference``: the SWEEP's own reading of that configuration on the reporting blocks
+    (``published_on_reporting``) and ``selection_cost``, that reading minus the construction's ``report_value``.
+    Both numbers come from the sweep's runs on the same windows, so the cost holds no difference between a
+    rerun and the sweep's run. Under ``blocked`` it is not negative when the two configurations are read on the
+    same windows (the published one is the best over both halves, the blocked one over the selecting half), and
+    it tends to overstate what the published configuration gains on the reporting blocks from having been
+    picked on them too; under ``blocked_without_tuned`` it also holds what the tuned configurations add, and can
+    be negative. ``selection`` (``selection_table``) averages it per stream group."""
     from . import robustness as R
 
     column = AS.METRICS["ari"]
@@ -278,8 +334,13 @@ def reference_tables(tw: pd.DataFrame, sweep_win: pd.DataFrame, rule: dict, n_bo
             keep(AS.aggregate_contrast(AS.paired_contrast(tw, arm, REFERENCE_ARM, column), n_boot=n_boot,
                                        boot_seed=boot_seed, level=level), CURRENT, arm)
     report_tw = tw[(tw["window"] >= start) & (R.block_half(tw["window"], start, block) == R.REPORT_HALF)] if len(tw) else tw
+    on_reporting = published_on_reporting(sweep_win, published or {}, start, block, column)
     for construction, incumbents in BLOCKED_CONSTRUCTIONS.items():
         ref = R.blocked_reference(sweep_win, start, block, int(rule["min_blocks_per_half"]), incumbents, column)
+        cells = list(zip(ref["algo"], ref["fold"]))
+        ref["published_config_id"] = pd.Series([(published or {}).get(k) for k in cells], index=ref.index, dtype=object)
+        ref["published_report_value"] = [on_reporting.get(k, float("nan")) for k in cells]
+        ref["selection_cost"] = (ref["published_report_value"] - ref["report_value"]).where(ref["status"] == "ok")
         refs.append(ref.assign(construction=construction))
         short = ref["status"].str.startswith("region too short")
         summary.append({"construction": construction, "n_cells": int(len(ref)), "n_ok": int((ref["status"] == "ok").sum()),
@@ -315,6 +376,7 @@ def reference_tables(tw: pd.DataFrame, sweep_win: pd.DataFrame, rule: dict, n_bo
         df = cat(store)
         out[name] = df[[*lead, *[c for c in df.columns if c not in lead]]] if len(df) else df
     out["summary"] = pd.DataFrame(summary, columns=REFERENCE_SUMMARY_COLS)
+    out["selection"] = selection_table(out["reference"])
     return out
 
 
@@ -348,6 +410,19 @@ def notes_reference(declared: dict, path: Path, sha256: str, exploratory: bool, 
         "picks, which is not zero even when the two are one configuration: `blocked` is read on the sweep's runs, "
         f"this construction on the rerun. The rows of `{CURRENT}` differ from the blocked ones by the windows and "
         "the cells as well, and are not to be set against them for that.",
+        "`selection_cost` (in `reference`, averaged in `selection`) answers the same question for every algorithm, "
+        "inside the sweep's own runs: `published_report_value` is the sweep's reading, on the reporting blocks, of "
+        "the configuration the published reference uses, and `selection_cost` is that reading minus the "
+        "`report_value` of the construction. No rerun enters it, so it is 0 wherever the published configuration "
+        "is the one the construction picks (`n_same_configuration`). Under `blocked` it is not negative when the "
+        "two configurations are read on the same windows: the published one is the best over both halves, the "
+        "blocked one the best over the selecting half. It then holds what the published configuration gains on "
+        "the reporting blocks from having been picked on them too, together with what it gains from having been "
+        "picked on both halves, not on one, and so tends to overstate the first. Under `blocked_without_tuned` it "
+        "also holds what the tuned configurations add, which that construction leaves out, and it can be "
+        "negative. `selection` averages it per stream group, a source block's algorithms first, with a Student "
+        "interval over the blocks (95%). Like `cells`, `blocks` and `groups` it is descriptive: under `blocked` "
+        "an interval above zero follows from the construction and is no finding.",
         "What the blocks remove and what they leave. A configuration is no longer read on the windows that picked "
         "it, so the optimism of a maximum over the candidates is gone. Neighbouring windows resemble each other, "
         "which is why whole blocks alternate and not single windows; the windows at the edge of a block still "
@@ -376,11 +451,16 @@ def cmd_reference(out_dir: Path, rule: dict, level: float = 0.95) -> dict[str, p
     # an algorithm without a distance parameter has no scaled_default run (it is its default): read the
     # default's windows there, as the contrast report does, so that every arm is read on the same algorithms
     tw, _ = AS.fill_identical_windows(tw)
+    from . import report
+
+    oracle = report._read_oracle(out_dir) or {}
+    published = {(algo, fold): report._cid(entry.get("config_id")) for algo, by_fold in oracle.items()
+                 for fold, entry in (by_fold or {}).items() if entry and entry.get("config_id") is not None}
     sweep_win, _, _ = R.load_sweep_measures(out_dir, columns=(AS.METRICS["ari"],))
     if sweep_win.empty:
         raise SystemExit(f"{Path(out_dir) / 'sweep_windows.jsonl'} is missing or empty: the reference is read from "
                          "the sweep's windows (the campaign's `sweep` stage)")
-    return reference_tables(tw, sweep_win, rule, level=level)
+    return reference_tables(tw, sweep_win, rule, level=level, published=published)
 
 
 def families_of(declared: dict, out_dir: Path) -> list[dict]:
@@ -470,8 +550,9 @@ def notes_sources(declared: dict, path: Path, sha256: str, exploratory: bool, co
         runs = (f"the dir's runs were made by {code['runs_code']} (`manifest.json`)" if code["runs_code"]
                 else "the dir has no run manifest (`manifest.json`) to compare with")
         notes.append(f"Code: `label_reach.jsonl` was written by {code['label_reach_code']}; {runs}: {verdict}. "
-                     "This is recorded, not checked: after a change to the code or the protocol, delete the file "
-                     f"and the markers of the step `{LABEL_REACH_STEP}` to read the streams again.")
+                     "This is recorded, not checked. The plan's step sets a file written by other code aside and "
+                     "reads the streams again by itself (`label_reach --fresh-on-code-change`); after a change to "
+                     f"the protocol, move the file and the markers of the step `{LABEL_REACH_STEP}` aside.")
     return notes
 
 

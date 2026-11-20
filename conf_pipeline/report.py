@@ -1607,7 +1607,7 @@ def contrast_tables(out_dir: Path, threshold: float = C.MIN_CEILING_GAIN, n_boot
     (where it would read 0 by construction); that contrast is also read on the cells whose scaled
     configuration actually differs (``e1_changed_only``: BIRCH's zero ``threshold`` stays zero).
 
-    ``headroom`` (``{"gap", "ceiling", "split"}``): every contrast is also read on the cells that have headroom
+    ``headroom`` (``{"gap", "ceiling", "split"}``): every contrast but ``scaled_default-default`` is also read on the cells that have headroom
     (``HEADROOM_SUBSET``), decided on ARI from the dir's ``confstream`` and ``frozen_prefix``; with ``split``
     ``alternate`` the cells are filtered on one half of the replicates and the subset is read on the other half,
     with ``cross`` each half filters for the other and the two readings are pooled
@@ -1851,9 +1851,11 @@ def write_contrasts(out_dir: Path, rep_dir: Path | None = None, threshold: float
                "cross": f"filtered twice, once on each half of the replicates (the even and the odd positions of "
                         f"{seeds}: {which}), and each half is read on the cells the other half let in; the two "
                         "readings are pooled. No replicate is read on a cell it helped to choose. But a cell that "
-                        "only one half let in is read on the other half alone, the half that kept it out, so not "
-                        "every replicate of an eligible cell is read and the pooled mean of the subset reads low: "
-                        "the reading is conservative, not unbiased",
+                        "only one half let in is read on the other half alone, the half that kept it out (or on "
+                        "nothing, when that half holds no replicate of it), so not every replicate of an eligible "
+                        "cell is read. On the contrast the cells are chosen by, the pooled mean of the subset then "
+                        "reads low: there the reading is conservative, not unbiased; on another contrast it can "
+                        "move either way",
                "crossfit": f"filtered twice, once on each half of the replicates (the even and the odd positions "
                            f"of {seeds}: {which}), and each half is read on the cells the other half let in. The "
                            f"two directions are aggregated apart (`{HEADROOM_SUBSET}_a`: the cells the even "
@@ -1879,14 +1881,17 @@ def write_contrasts(out_dir: Path, rep_dir: Path | None = None, threshold: float
             counts = " No cell reads both procedures here."
         elif headroom["split"] in AS_TWO_WAY:
             counts = (f" Of {int(every['n_cells'])} cells, {int(every['n_eligible'])} are let in by at least one "
-                      f"half ({int(every['n_eligible_every_half'])} by both) and {int(every['n_read'])} are read; ")
+                      f"half ({int(every['n_eligible_every_half'])} by both) and {int(every['n_read'])} are read "
+                      "by at least one contrast; ")
         else:
             counts = (f" Of {int(every['n_cells'])} cells, {int(every['n_eligible'])} have headroom and "
-                      f"{int(every['n_read'])} are read; ")
+                      f"{int(every['n_read'])} are read by at least one contrast; ")
         if every is not None:
             counts += (f"{int(every['n_excluded_gap'])} are out for the gap and {int(every['n_excluded_ceiling'])} "
                        "for the ceiling.")
-        top_arms = ", ".join(hs.attrs.get("ceiling_arms", [])) or "none"
+        if "ceiling_arms" not in hs.attrs:      # contrast_tables sets it on this very frame: a copy lost it
+            raise RuntimeError("the headroom summary lost the arms of its ceiling check (DataFrame.attrs)")
+        top_arms = ", ".join(hs.attrs["ceiling_arms"]) or "none"
         lines += [f"**Headroom.** A mechanism contrast can only show where there is room for it. The subset "
                   f"`{HEADROOM_SUBSET}` reads each contrast on the (algorithm, stream) cells where "
                   f"`{' - '.join(HEADROOM_ANCHOR)}` is "
@@ -2173,6 +2178,9 @@ def main(argv=None) -> None:
                              "each half filtering for the other and the readings pooled (cross), or each direction "
                              "read apart and the two averaged (crossfit)")
     parser.add_argument("--declared", default=None, help="with --contrasts: the declared analysis (default: the campaigns' file)")
+    parser.add_argument("--require-declared", action="store_true",
+                        help="with --contrasts: refuse a dir that names no declared analysis instead of reading it "
+                             "unchecked (the steps of the run plan pass it)")
     parser.add_argument("--exploratory", action="store_true",
                         help="with --contrasts: read with values the dir's declared analysis does not state, into "
                              "<out-dir>/report/exploratory/contrasts/")
@@ -2194,7 +2202,7 @@ def main(argv=None) -> None:
             head = D.head_lines(D.load(path), exploratory=True)
             rep_dir = out_dir / C.REPORT_DIR.name / "exploratory"
         else:
-            declared = D.of_dir(out_dir, path)
+            declared = D.of_dir(out_dir, path, required=args.require_declared)
             if declared is None:
                 if path is not None:
                     raise SystemExit(f"{out_dir} names no declared analysis, so --declared {path} cannot be checked "

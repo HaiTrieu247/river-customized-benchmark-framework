@@ -1110,14 +1110,16 @@ def test_the_headroom_summary_counts_the_cells_let_in_by_both_halves_and_those_r
     assert cols.index("n_read") == cols.index("n_eligible_every_half") + 1
     md = (rep / "contrasts.md").read_text(encoding="utf-8")
     # covtype in both halves, kdd99 in half a and read on half b, shuttle in half a and read on nothing
-    assert "Of 4 cells, 3 are let in by at least one half (1 by both) and 2 are read; 1 are out for the gap and " \
-           "0 for the ceiling." in md
+    assert "Of 4 cells, 3 are let in by at least one half (1 by both) and 2 are read by at least one contrast; " \
+           "1 are out for the gap and 0 for the ceiling." in md
+    assert "or on nothing, when that half holds no replicate of it" in md and "move either way" in md
     assert "conservative, not unbiased" in md
     assert "(confstream, frozen_ensemble, frozen_prefix)" in md and "`oracle_static`" in md
     assert "`scaled_default-default` is not read on the subset" in md
     report.write_contrasts(out, headroom={"gap": 0.05, "ceiling": 0.90, "split": "none"})
     md = (rep / "contrasts.md").read_text(encoding="utf-8")
-    assert "Of 4 cells, 3 have headroom and 3 are read; 1 are out for the gap and 0 for the ceiling." in md
+    assert "Of 4 cells, 3 have headroom and 3 are read by at least one contrast; 1 are out for the gap and " \
+           "0 for the ceiling." in md
 
 
 def test_the_contrast_command_takes_the_declared_headroom_rule_and_refuses_another(tmp_path):
@@ -1366,3 +1368,13 @@ def test_the_crossfit_table_prints_counts_as_counts_and_leaves_the_supplementary
     one = next(line for line in section.splitlines() if line.startswith("| ari | headroom_a | real |"))
     cells = dict(zip(names, [c.strip() for c in one.strip("|").split("|")]))
     assert (cells["n_blocks"], cells["n_algorithms"], cells["n_cells"], cells["n_directions"]) == ("2", "1", "2", "—")
+
+
+def test_a_headroom_summary_that_lost_the_arms_of_its_ceiling_check_is_an_error_not_the_word_none(tmp_path, monkeypatch):
+    out = _headroom_dir(tmp_path)
+    tables = report.contrast_tables(out, n_boot=20, headroom={**RULE, "split": "none"})
+    assert tables["headroom"].attrs["ceiling_arms"] == ["confstream", "frozen_ensemble", "frozen_prefix"]
+    rebuilt = pd.DataFrame(tables["headroom"].to_dict("records"), columns=tables["headroom"].columns)   # no attrs
+    monkeypatch.setattr(report, "contrast_tables", lambda *a, **k: {**tables, "headroom": rebuilt})
+    with pytest.raises(RuntimeError, match="lost the arms of its ceiling check"):
+        report.write_contrasts(out, rep_dir=tmp_path / "rep", headroom={**RULE, "split": "none"})

@@ -161,13 +161,20 @@ def checked_line(path: Path) -> str:
             f"(SHA-256 {sha256_of(path)}).")
 
 
-def of_dir(out_dir: Path, path: Path | None = None) -> dict | None:
+def of_dir(out_dir: Path, path: Path | None = None, required: bool = False) -> dict | None:
     """The declared analysis ``out_dir`` was made under, checked as ``check`` does; None for a dir made
     before any analysis was declared (no campaign manifest, or one that names none), which is read as it
-    always was."""
+    always was. ``required`` (``--require-declared``, which the steps of the run plan pass): such a dir is
+    refused instead. Every dir of the plan is made under the declared file, so one that names none is a
+    stale or a foreign dir, and reading it "as it always was" would check nothing."""
     manifest = Path(out_dir) / CAMPAIGN_MANIFEST
-    if not manifest.exists():
-        return None
-    if not (json.loads(manifest.read_text(encoding="utf-8")).get("config") or {}).get("declared_analysis"):
+    named = manifest.exists() and bool(
+        (json.loads(manifest.read_text(encoding="utf-8")).get("config") or {}).get("declared_analysis"))
+    if not named:
+        if required:
+            raise SystemExit(f"{out_dir} names no declared analysis (it has no campaign manifest, or one written "
+                             "before the analysis was declared) and --require-declared was given: it is not a dir "
+                             "of the declared campaigns. Move it aside and make it again under the declared file, "
+                             "or read it without --require-declared.")
         return None
     return check(out_dir, path)

@@ -1698,7 +1698,7 @@ Expected: bước 70 là `release`.
 
 ## Sửa sau các lượt rà (20/11/2026)
 
-Kế hoạch đã được thực hiện ngày 20/11/2026, mỗi task một tác tử và một lượt rà riêng, rồi một lượt rà toàn bộ, một lượt sửa và một lượt rà lại; sau lượt rà lại còn một chỗ sửa hai câu chữ do người điều phối tự làm. Cả bộ test trên trạng thái cuối: 2 524 qua, 1 bỏ qua, 19 lỗi đã biết trước. Kế hoạch chạy có 70 bước. Chưa commit. Sổ ghi đầy đủ, gồm mọi phán quyết: `.superpowers/sdd/2026-11-20-prelock-plan-3b-reference-variants-crossfit/progress.md`.
+Kế hoạch đã được thực hiện ngày 20/11/2026, mỗi task một tác tử và một lượt rà riêng, rồi một lượt rà toàn bộ, một lượt sửa và một lượt rà lại; sau lượt rà lại còn một chỗ sửa hai câu chữ do người điều phối tự làm. Cả bộ test trên trạng thái cuối: 2 524 qua, 1 bỏ qua, 19 lỗi đã biết trước. Kế hoạch chạy có 70 bước. Tác giả đã commit thành `a2f1f24`. Sổ ghi đầy đủ, gồm mọi phán quyết: `.superpowers/sdd/2026-11-20-prelock-plan-3b-reference-variants-crossfit/progress.md`.
 
 Mọi chỗ sửa dưới đây đều được chạy thử trên một bản sao của cây làm việc trước khi giao, và file trong repo sau khi sửa trùng từng byte với bản sao đó.
 

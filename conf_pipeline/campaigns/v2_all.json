@@ -1,6 +1,7 @@
 {
   "name": "v2_all",
   "state_dir": "conf_pipeline/out/_runall/v2_all",
+  "declared": "conf_pipeline/campaigns/declared_v2.json",
   "steps": [
     {
       "name": "preflight full_v2 runs",
@@ -51,7 +52,8 @@
           "n_points": 2
         }
       },
-      "require_ok": true
+      "require_ok": true,
+      "phase": "prelock"
     },
     {
       "name": "preflight full_v2 sweep",
@@ -102,7 +104,8 @@
           "n_points": 2
         }
       },
-      "require_ok": true
+      "require_ok": true,
+      "phase": "prelock"
     },
     {
       "name": "preflight full_v2 oracle",
@@ -153,7 +156,8 @@
           "n_points": 2
         }
       },
-      "require_ok": true
+      "require_ok": true,
+      "phase": "prelock"
     },
     {
       "name": "preflight equivalence",
@@ -171,8 +175,10 @@
         "--min-denominator",
         "0.02",
         "--level",
-        "0.95"
-      ]
+        "0.95",
+        "--require-declared"
+      ],
+      "phase": "prelock"
     },
     {
       "name": "preflight held-out choice",
@@ -191,8 +197,10 @@
         "--lobo-min-denominator",
         "0.02",
         "--band",
-        "0.05"
-      ]
+        "0.05",
+        "--require-declared"
+      ],
+      "phase": "prelock"
     },
     {
       "name": "preflight static reference on blocks",
@@ -208,7 +216,18 @@
         "1",
         "--min-blocks",
         "2"
-      ]
+      ],
+      "phase": "prelock"
+    },
+    {
+      "name": "preflight static reference (declared path)",
+      "module": "conf_pipeline.readings_declared",
+      "args": [
+        "reference",
+        "--out-dir",
+        "conf_pipeline/out/_preflight/full_v2"
+      ],
+      "phase": "prelock"
     },
     {
       "name": "preflight e3_mechanism_v2 runs",
@@ -220,7 +239,8 @@
         "out_dir": "conf_pipeline/out/_preflight/e3_mechanism_v2",
         "folds": [
           "covtype",
-          "scale_drift"
+          "scale_drift",
+          "k_drift"
         ],
         "groups": [
           {
@@ -255,7 +275,8 @@
           "timeout_source": "preflight: a miniature"
         }
       },
-      "require_ok": true
+      "require_ok": true,
+      "phase": "prelock"
     },
     {
       "name": "preflight primary contrasts",
@@ -264,7 +285,8 @@
         "primary",
         "--out-dir",
         "conf_pipeline/out/_preflight/e3_mechanism_v2"
-      ]
+      ],
+      "phase": "prelock"
     },
     {
       "name": "preflight e3 contrasts",
@@ -280,8 +302,10 @@
         "--headroom-ceiling",
         "0.9",
         "--headroom-split",
-        "crossfit"
-      ]
+        "crossfit",
+        "--require-declared"
+      ],
+      "phase": "prelock"
     },
     {
       "name": "preflight full_v2_prefix runs",
@@ -326,7 +350,8 @@
           "timeout_source": "preflight: a miniature"
         }
       },
-      "require_ok": true
+      "require_ok": true,
+      "phase": "prelock"
     },
     {
       "name": "preflight signals_v2 runs",
@@ -371,7 +396,8 @@
           "timeout_source": "preflight: a miniature"
         }
       },
-      "require_ok": true
+      "require_ok": true,
+      "phase": "prelock"
     },
     {
       "name": "preflight e8_factorial runs",
@@ -417,7 +443,8 @@
           "timeout_source": "preflight: a miniature"
         }
       },
-      "require_ok": true
+      "require_ok": true,
+      "phase": "prelock"
     },
     {
       "name": "preflight budgets_v2 runs",
@@ -463,7 +490,8 @@
           "timeout_source": "preflight: a miniature"
         }
       },
-      "require_ok": true
+      "require_ok": true,
+      "phase": "prelock"
     },
     {
       "name": "preflight freeze_v2 runs",
@@ -509,7 +537,8 @@
           "timeout_source": "preflight: a miniature"
         }
       },
-      "require_ok": true
+      "require_ok": true,
+      "phase": "prelock"
     },
     {
       "name": "preflight fidelity_v2_birch_global5 runs",
@@ -546,7 +575,23 @@
           "timeout_source": "preflight: a miniature"
         }
       },
-      "require_ok": true
+      "require_ok": true,
+      "phase": "prelock"
+    },
+    {
+      "name": "preflight fidelity_v2_birch_global5 beside full_v2",
+      "module": "conf_pipeline.readings_v2",
+      "args": [
+        "variant",
+        "--base",
+        "conf_pipeline/out/_preflight/full_v2",
+        "--variant",
+        "conf_pipeline/out/_preflight/fidelity_v2_birch_global5",
+        "--differs-in",
+        "pins",
+        "--strict"
+      ],
+      "phase": "prelock"
     },
     {
       "name": "preflight fidelity_v2_birch_global20 runs",
@@ -583,7 +628,23 @@
           "timeout_source": "preflight: a miniature"
         }
       },
-      "require_ok": true
+      "require_ok": true,
+      "phase": "prelock"
+    },
+    {
+      "name": "preflight fidelity_v2_birch_global20 beside full_v2",
+      "module": "conf_pipeline.readings_v2",
+      "args": [
+        "variant",
+        "--base",
+        "conf_pipeline/out/_preflight/full_v2",
+        "--variant",
+        "conf_pipeline/out/_preflight/fidelity_v2_birch_global20",
+        "--differs-in",
+        "pins",
+        "--strict"
+      ],
+      "phase": "prelock"
     },
     {
       "name": "preflight fidelity_v2_hpstream_init2000 runs",
@@ -620,10 +681,11 @@
           "timeout_source": "preflight: a miniature"
         }
       },
-      "require_ok": true
+      "require_ok": true,
+      "phase": "prelock"
     },
     {
-      "name": "preflight variant beside base",
+      "name": "preflight fidelity_v2_hpstream_init2000 beside full_v2",
       "module": "conf_pipeline.readings_v2",
       "args": [
         "variant",
@@ -634,7 +696,8 @@
         "--differs-in",
         "pins",
         "--strict"
-      ]
+      ],
+      "phase": "prelock"
     },
     {
       "name": "label reach of the real streams",
@@ -651,8 +714,10 @@
         "--out-dir",
         "conf_pipeline/out/full_v2",
         "--workers",
-        "{workers}"
-      ]
+        "{workers}",
+        "--fresh-on-code-change"
+      ],
+      "phase": "prelock"
     },
     {
       "name": "label reach by source block (pre-lock)",
@@ -662,7 +727,8 @@
         "--out-dir",
         "conf_pipeline/out/full_v2",
         "--exploratory"
-      ]
+      ],
+      "phase": "prelock"
     },
     {
       "name": "repeat sample a",
@@ -671,7 +737,8 @@
       "config_name": "full_v2_repeat_a",
       "override": {
         "out_dir": "conf_pipeline/out/full_v2_repeat_a"
-      }
+      },
+      "phase": "prelock"
     },
     {
       "name": "repeat sample b",
@@ -680,7 +747,8 @@
       "config_name": "full_v2_repeat_b",
       "override": {
         "out_dir": "conf_pipeline/out/full_v2_repeat_b"
-      }
+      },
+      "phase": "prelock"
     },
     {
       "name": "repeat check",
@@ -692,12 +760,14 @@
         "conf_pipeline/out/full_v2_repeat_b",
         "--strict",
         "--require-members"
-      ]
+      ],
+      "phase": "prelock"
     },
     {
       "name": "full_v2 runs",
       "campaign": "conf_pipeline/campaigns/full_v2.json",
-      "stage": "runs"
+      "stage": "runs",
+      "phase": "run"
     },
     {
       "name": "challenger timing audit",
@@ -709,7 +779,8 @@
         "--workers",
         "{workers}",
         "--strict"
-      ]
+      ],
+      "phase": "run"
     },
     {
       "name": "partition identity on the run",
@@ -718,47 +789,56 @@
       "args": [
         "--read-run",
         "conf_pipeline/out/full_v2"
-      ]
+      ],
+      "phase": "run"
     },
     {
       "name": "full_v2 sweep",
       "campaign": "conf_pipeline/campaigns/full_v2.json",
-      "stage": "sweep"
+      "stage": "sweep",
+      "phase": "run"
     },
     {
       "name": "full_v2 oracle",
       "campaign": "conf_pipeline/campaigns/full_v2.json",
-      "stage": "oracle"
+      "stage": "oracle",
+      "phase": "run"
     },
     {
       "name": "e3_mechanism_v2 runs",
       "campaign": "conf_pipeline/campaigns/e3_mechanism_v2.json",
-      "stage": "runs"
+      "stage": "runs",
+      "phase": "run"
     },
     {
       "name": "full_v2_prefix runs",
       "campaign": "conf_pipeline/campaigns/full_v2_prefix.json",
-      "stage": "runs"
+      "stage": "runs",
+      "phase": "run"
     },
     {
       "name": "fidelity_v2_birch_global5 runs",
       "campaign": "conf_pipeline/campaigns/fidelity_v2_birch_global5.json",
-      "stage": "runs"
+      "stage": "runs",
+      "phase": "run"
     },
     {
       "name": "fidelity_v2_birch_global20 runs",
       "campaign": "conf_pipeline/campaigns/fidelity_v2_birch_global20.json",
-      "stage": "runs"
+      "stage": "runs",
+      "phase": "run"
     },
     {
       "name": "fidelity_v2_hpstream_init2000 runs",
       "campaign": "conf_pipeline/campaigns/fidelity_v2_hpstream_init2000.json",
-      "stage": "runs"
+      "stage": "runs",
+      "phase": "run"
     },
     {
       "name": "signals_v2 runs",
       "campaign": "conf_pipeline/campaigns/signals_v2.json",
-      "stage": "runs"
+      "stage": "runs",
+      "phase": "run"
     },
     {
       "name": "budgets_v2 ec15_7",
@@ -772,7 +852,8 @@
           "e_size": 15,
           "e_test": 7
         }
-      }
+      },
+      "phase": "run"
     },
     {
       "name": "budgets_v2 ec10_5",
@@ -786,7 +867,8 @@
           "e_size": 10,
           "e_test": 5
         }
-      }
+      },
+      "phase": "run"
     },
     {
       "name": "budgets_v2 ec5_2",
@@ -800,7 +882,8 @@
           "e_size": 5,
           "e_test": 2
         }
-      }
+      },
+      "phase": "run"
     },
     {
       "name": "budgets_v2 ec20_5",
@@ -814,7 +897,8 @@
           "e_size": 20,
           "e_test": 5
         }
-      }
+      },
+      "phase": "run"
     },
     {
       "name": "budgets_v2 ec20_2",
@@ -828,7 +912,8 @@
           "e_size": 20,
           "e_test": 2
         }
-      }
+      },
+      "phase": "run"
     },
     {
       "name": "freeze_v2 k10",
@@ -936,7 +1021,8 @@
         "protocol": {
           "freeze_after_window": 10
         }
-      }
+      },
+      "phase": "run"
     },
     {
       "name": "freeze_v2 k40",
@@ -1038,7 +1124,8 @@
         "protocol": {
           "freeze_after_window": 40
         }
-      }
+      },
+      "phase": "run"
     },
     {
       "name": "freeze_v2 k60",
@@ -1136,12 +1223,14 @@
         "protocol": {
           "freeze_after_window": 60
         }
-      }
+      },
+      "phase": "run"
     },
     {
       "name": "e8_factorial runs",
       "campaign": "conf_pipeline/campaigns/e8_factorial.json",
-      "stage": "runs"
+      "stage": "runs",
+      "phase": "run"
     },
     {
       "name": "full_v2 survivors",
@@ -1151,7 +1240,8 @@
         "survivors",
         "--out-dir",
         "conf_pipeline/out/full_v2"
-      ]
+      ],
+      "phase": "run"
     },
     {
       "name": "full_v2 lagged-validity",
@@ -1161,7 +1251,8 @@
         "lagged-validity",
         "--out-dir",
         "conf_pipeline/out/full_v2"
-      ]
+      ],
+      "phase": "run"
     },
     {
       "name": "full_v2 equivalence",
@@ -1180,8 +1271,10 @@
         "--min-denominator",
         "0.02",
         "--level",
-        "0.95"
-      ]
+        "0.95",
+        "--require-declared"
+      ],
+      "phase": "run"
     },
     {
       "name": "full_v2 recovery",
@@ -1191,7 +1284,8 @@
         "recovery",
         "--out-dir",
         "conf_pipeline/out/full_v2"
-      ]
+      ],
+      "phase": "run"
     },
     {
       "name": "e3 prefix identity",
@@ -1201,7 +1295,8 @@
         "prefix-identity",
         "--out-dir",
         "conf_pipeline/out/e3_mechanism_v2"
-      ]
+      ],
+      "phase": "run"
     },
     {
       "name": "primary contrasts (e3_mechanism_v2)",
@@ -1211,7 +1306,8 @@
         "primary",
         "--out-dir",
         "conf_pipeline/out/e3_mechanism_v2"
-      ]
+      ],
+      "phase": "run"
     },
     {
       "name": "informative sources",
@@ -1221,7 +1317,8 @@
         "sources",
         "--out-dir",
         "conf_pipeline/out/full_v2"
-      ]
+      ],
+      "phase": "run"
     },
     {
       "name": "static reference on blocks",
@@ -1231,7 +1328,8 @@
         "reference",
         "--out-dir",
         "conf_pipeline/out/full_v2"
-      ]
+      ],
+      "phase": "run"
     },
     {
       "name": "replay on common windows",
@@ -1241,7 +1339,8 @@
         "replay",
         "--out-dir",
         "conf_pipeline/out/full_v2"
-      ]
+      ],
+      "phase": "run"
     },
     {
       "name": "three scalings",
@@ -1253,7 +1352,8 @@
         "conf_pipeline/out/full_v2",
         "--prefix",
         "conf_pipeline/out/full_v2_prefix"
-      ]
+      ],
+      "phase": "run"
     },
     {
       "name": "criterion choice",
@@ -1265,7 +1365,8 @@
         "conf_pipeline/out/full_v2",
         "--signals",
         "conf_pipeline/out/signals_v2"
-      ]
+      ],
+      "phase": "run"
     },
     {
       "name": "factor effects",
@@ -1275,7 +1376,8 @@
         "factors",
         "--out-dir",
         "conf_pipeline/out/e8_factorial"
-      ]
+      ],
+      "phase": "run"
     },
     {
       "name": "freeze points",
@@ -1292,7 +1394,8 @@
         "60=conf_pipeline/out/freeze_v2_k60",
         "--out",
         "conf_pipeline/out/e3_mechanism_v2"
-      ]
+      ],
+      "phase": "run"
     },
     {
       "name": "fidelity_v2_birch_global5 beside full_v2",
@@ -1307,7 +1410,8 @@
         "--differs-in",
         "pins",
         "--strict"
-      ]
+      ],
+      "phase": "run"
     },
     {
       "name": "fidelity_v2_birch_global20 beside full_v2",
@@ -1322,7 +1426,8 @@
         "--differs-in",
         "pins",
         "--strict"
-      ]
+      ],
+      "phase": "run"
     },
     {
       "name": "fidelity_v2_hpstream_init2000 beside full_v2",
@@ -1337,7 +1442,8 @@
         "--differs-in",
         "pins",
         "--strict"
-      ]
+      ],
+      "phase": "run"
     },
     {
       "name": "full_v2 report",
@@ -1346,7 +1452,8 @@
       "args": [
         "--out-dir",
         "conf_pipeline/out/full_v2"
-      ]
+      ],
+      "phase": "run"
     },
     {
       "name": "full_v2 contrasts",
@@ -1363,8 +1470,10 @@
         "--headroom-ceiling",
         "0.9",
         "--headroom-split",
-        "crossfit"
-      ]
+        "crossfit",
+        "--require-declared"
+      ],
+      "phase": "run"
     },
     {
       "name": "full_v2 scaling sensitivity",
@@ -1374,7 +1483,8 @@
         "--out-dir",
         "conf_pipeline/out/full_v2",
         "--scaling-sensitivity"
-      ]
+      ],
+      "phase": "run"
     },
     {
       "name": "full_v2 analysis",
@@ -1385,7 +1495,8 @@
         "conf_pipeline/out/full_v2",
         "--level",
         "0.95"
-      ]
+      ],
+      "phase": "run"
     },
     {
       "name": "full_v2 robustness",
@@ -1394,7 +1505,8 @@
       "args": [
         "--out-dir",
         "conf_pipeline/out/full_v2"
-      ]
+      ],
+      "phase": "run"
     },
     {
       "name": "full_v2 selection",
@@ -1403,7 +1515,8 @@
       "args": [
         "--out-dir",
         "conf_pipeline/out/full_v2"
-      ]
+      ],
+      "phase": "run"
     },
     {
       "name": "full_v2 held-out choice",
@@ -1423,8 +1536,10 @@
         "--lobo-min-denominator",
         "0.02",
         "--band",
-        "0.05"
-      ]
+        "0.05",
+        "--require-declared"
+      ],
+      "phase": "run"
     },
     {
       "name": "full_v2 figure data",
@@ -1434,7 +1549,8 @@
         "figure",
         "--out-dir",
         "conf_pipeline/out/full_v2"
-      ]
+      ],
+      "phase": "run"
     },
     {
       "name": "e3 contrasts",
@@ -1451,8 +1567,10 @@
         "--headroom-ceiling",
         "0.9",
         "--headroom-split",
-        "crossfit"
-      ]
+        "crossfit",
+        "--require-declared"
+      ],
+      "phase": "run"
     },
     {
       "name": "quality against cost",
@@ -1469,7 +1587,8 @@
         "ec20_2=conf_pipeline/out/budgets_v2_ec20_2",
         "--out",
         "conf_pipeline/out/e3_mechanism_v2"
-      ]
+      ],
+      "phase": "run"
     },
     {
       "name": "release",
@@ -1480,7 +1599,8 @@
         "conf_pipeline/campaigns/v2_all.json",
         "--into",
         "conf_pipeline/out/release_v2"
-      ]
+      ],
+      "phase": "run"
     }
   ]
 }

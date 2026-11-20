@@ -81,15 +81,23 @@ def _is_reading(row: dict) -> bool:
     return row.get("kind", "reading") == "reading"
 
 
+#: The row written before a fold that was interrupted is read again: its earlier readings no longer count.
+RESTART = "restart"
+
+
 def dedup_readings(rows: list[dict]) -> list[dict]:
     """``rows`` with, of several ``reading`` rows of one (fold, window, method, representation), only the last
-    (a resumed write repeats the readings of the fold it was interrupted in); every other row unchanged, the
-    order of the rows kept."""
+    (a resumed write repeats the readings of the fold it was interrupted in), and without the readings of a
+    fold that precede its last ``RESTART`` row (an interrupted read may have been made under another request:
+    another window length gives other windows, which the last-wins rule would leave in place); every other row
+    unchanged, the order of the rows kept."""
     def key(r):
         return r.get("fold"), int(r["window"]), r.get("method"), r.get("representation")
 
-    last = {key(r): i for i, r in enumerate(rows) if _is_reading(r)}
-    return [r for i, r in enumerate(rows) if not _is_reading(r) or last[key(r)] == i]
+    cut = {r.get("fold"): i for i, r in enumerate(rows) if r.get("kind") == RESTART}
+    live = [(i, r) for i, r in enumerate(rows) if not _is_reading(r) or i > cut.get(r.get("fold"), -1)]
+    last = {key(r): i for i, r in live if _is_reading(r)}
+    return [r for i, r in live if not _is_reading(r) or last[key(r)] == i]
 
 
 def read_rows(path: Path) -> list[dict]:
@@ -101,6 +109,31 @@ def done_folds(path: Path) -> set[str]:
     if not path.exists():
         return set()
     return {r["fold"] for r in C.read_jsonl(path) if r.get("kind") == "fold"}
+
+
+def written_by(path: Path) -> set:
+    """The ``code_sha256`` of the fold rows of ``path`` (None for a row that records none); empty for no file."""
+    if not Path(path).exists():
+        return set()
+    return {r.get("code_sha256") for r in C.read_jsonl(path) if r.get("kind") == "fold"}
+
+
+def set_aside(path: Path, code: str) -> Path | None:
+    """Rename a file of which some fold row was written by other code than ``code`` (or records none) to
+    ``label_reach.<first eight of that code>.jsonl`` beside it (a counter is added when the name is taken), so
+    that every stream is read again by the code that asks; the new path, or None when the file is absent, holds
+    no finished fold, or was all written by ``code``. Nothing is deleted."""
+    path = Path(path)
+    other = sorted(str(c) for c in written_by(path) if c != code)
+    if not other:
+        return None
+    base = f"{path.stem}.{other[0][:8]}"
+    target, n = path.with_name(f"{base}{path.suffix}"), 1
+    while target.exists():
+        n += 1
+        target = path.with_name(f"{base}-{n}{path.suffix}")
+    path.rename(target)
+    return target
 
 
 def protocol_problems(path: Path, folds: list[str], **request) -> list[str]:
@@ -139,6 +172,9 @@ def main(argv=None) -> None:
     parser.add_argument("--scaling-window", type=int, default=C.SCALING_WINDOW, help="default: one window h")
     parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("--force", action="store_true", help="override a lock left by a dead process")
+    parser.add_argument("--fresh-on-code-change", action="store_true",
+                        help="a file written by other code than the present one is set aside (renamed) and every "
+                             "stream is read again, so that the file carries the code of the runs made after it")
     args = parser.parse_args(argv)
 
     from . import manifest
@@ -149,13 +185,21 @@ def main(argv=None) -> None:
     request = dict(h=args.h, n_samples=n_samples, min_samples=args.min_samples, stream_scaling=args.stream_scaling,
                    scaling_window=args.scaling_window)
     with C.JsonlLock(path, force=args.force):
+        if args.fresh_on_code_change:
+            aside = set_aside(path, manifest.code_fingerprint())
+            if aside is not None:
+                print(f"{path} was written by other code: set aside as {aside}, every stream is read again")
         problems = protocol_problems(path, _csv(args.folds), **request)
         if problems:
             raise SystemExit(f"{path} holds folds read under another protocol than this request: "
-                             + "; ".join(problems) + ". Delete the file (and the plan's markers of this step) to "
-                             "read the streams again, or ask for the protocol it was read under.")
+                             + "; ".join(problems) + ". Move the file aside (with the plan's markers of this step) "
+                             "to read the streams again, or ask for the protocol it was read under.")
         todo = [f for f in _csv(args.folds) if f not in done_folds(path)]
         print(f"{len(todo)} folds to read ({path})")
+        begun = {r.get("fold") for r in C.read_jsonl(path) if _is_reading(r)} if path.exists() else set()
+        for fold in todo:               # an interrupted fold is read again whole: its earlier readings are cut
+            if fold in begun:
+                C.append_jsonl(path, {"kind": RESTART, "fold": fold})
         kwargs = dict(**request, eps_grid=eps_grid, code_sha256=manifest.code_fingerprint() if todo else None)
         if args.workers <= 1:
             results = ((f, fold_rows(f, **kwargs)) for f in todo)

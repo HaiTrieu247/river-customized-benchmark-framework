@@ -2029,9 +2029,12 @@ def cmd_figure(out_dir: Path, published_dir: Path = PAPER_DAT) -> list[Path]:
     algos = [*C.ALGOS, *C.shown_names(C.algos_on_file(out_dir))]
     held = {a for fold in FIGURE_FOLDS if fold in curves for a in curves[fold]["algo"]}
     averaged = [a for a in algos if a in held]
-    which = (f"the eight protocol algorithms ({', '.join(C.ALGOS)})" if averaged == list(C.ALGOS) else
-             f"the {len(averaged)} of the eight protocol algorithms that this dir holds "
-             f"({', '.join(averaged) or 'none'})")
+    # listed in the protocol's order, a label variant at its reference's place (it is printed under that name)
+    place = {a: i for i, a in enumerate(C.ALGOS)}
+    listed = sorted(averaged, key=lambda a: place.get(C.LABEL_VARIANTS.get(a, a), len(place)))
+    which = (f"the eight protocol algorithms ({', '.join(listed)})" if len(listed) == len(C.ALGOS) else
+             f"the {len(listed)} of the eight protocol algorithms that this dir holds "
+             f"({', '.join(listed) or 'none'})")
     rows, written = [], []
     for fold in FIGURE_FOLDS:
         p = figure_data(curves, fold, algos)
@@ -2240,6 +2243,9 @@ def main(argv=None) -> None:
     sp.add_argument("--level", type=float, default=LEVEL,
                     help="the level of the Student interval a pair's verdict is read from")
     sp.add_argument("--declared", type=Path, default=None, help="the declared analysis (default: the campaigns' file)")
+    sp.add_argument("--require-declared", action="store_true",
+                    help="refuse a dir that names no declared analysis instead of reading it unchecked (the steps "
+                         "of the run plan pass it)")
     sp.add_argument("--exploratory", action="store_true",
                     help="read with values the dir's declared analysis does not state; the files get the suffix "
                          "_exploratory")
@@ -2272,7 +2278,7 @@ def main(argv=None) -> None:
         if a.exploratory:
             head = D.head_lines(D.load(a.declared), exploratory=True)
         else:
-            declared = D.of_dir(out, a.declared)
+            declared = D.of_dir(out, a.declared, required=a.require_declared)
             if declared is None:
                 if a.declared is not None:
                     raise SystemExit(f"{out} names no declared analysis, so --declared {a.declared} cannot be checked "

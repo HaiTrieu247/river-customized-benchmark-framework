@@ -674,7 +674,7 @@ def test_the_figure_averages_the_label_variant_where_its_reference_never_ran(tmp
     assert value != pytest.approx(0.5 + 0.02 + (0.0 + 0.1 + 0.2) / 3, abs=1e-3)          # not without the variant
     assert value != pytest.approx(0.5 + 0.02 + sum(bias.values()) / 5, abs=1e-3)        # nor with the fast DenStream
     assert "the mean over the 4 of the eight protocol algorithms that this dir holds " \
-           "(DenStream, RepStream, SOStream, HPStream) of each arm" in md
+           "(DenStream, HPStream, RepStream, SOStream) of each arm" in md          # in the protocol's order
     assert "DenStreamPatchedFast" not in md
 
 
@@ -784,3 +784,13 @@ def test_the_older_followup_readings_keep_the_label_variant_on_a_dir_without_its
     assert "HPStreamStableLabels" in per_algo and "DenStreamPatchedFast" not in per_algo
     scales = pd.read_csv(rep / "scales.csv")
     assert set(scales["n_algorithms"]) == {4}                    # the contrasts and the scale read the same four
+
+
+def test_the_figure_names_the_eight_in_the_protocols_order_when_one_runs_under_its_label_variant(tmp_path):
+    """The v2 layout: the eight algorithms of the protocol, HPStream under the class HPStreamStableLabels."""
+    eight = [("HPStreamStableLabels" if a == "HPStream" else a) for a in C.ALGOS]
+    out = _figure_dir(tmp_path / "v2", {a: 0.0 for a in eight})
+    F.cmd_figure(out, out / "paper")                               # the function: the names are the classes'
+    md = (out / "report" / "followup" / "figure" / "figure.md").read_text(encoding="utf-8")
+    assert f"then per window the mean over the eight protocol algorithms ({', '.join(eight)}) of each arm" in md
+    assert "of the eight protocol algorithms that this dir holds" not in md

@@ -144,7 +144,9 @@ def test_the_plan_opens_with_a_preflight_of_every_campaign_that_requires_every_j
     # the preflight also runs the declared readings once on a miniature (module steps, blocking by default)
     assert [s["name"] for s in pre if "campaign" not in s] == [
         "preflight equivalence", "preflight held-out choice", "preflight static reference on blocks",
-        "preflight primary contrasts", "preflight e3 contrasts", "preflight variant beside base"]
+        "preflight static reference (declared path)", "preflight primary contrasts", "preflight e3 contrasts",
+        "preflight fidelity_v2_birch_global5 beside full_v2", "preflight fidelity_v2_birch_global20 beside full_v2",
+        "preflight fidelity_v2_hpstream_init2000 beside full_v2"]
     assert all(s.get("blocking", True) is True for s in pre if "campaign" not in s)
     pre = [s for s in pre if "campaign" in s]
     assert all(s["require_ok"] for s in pre)
@@ -267,7 +269,7 @@ def test_the_plan_reads_the_sources_before_the_lock_and_again_under_the_declared
     assert names.index("label reach of the real streams") + 1 == names.index(pre["name"]) < names.index("full_v2 runs")
     assert post["args"] == ["sources", "--out-dir", f"{B.OUT}/full_v2"] and post["blocking"] is False
     assert names.index(post["name"]) > names.index("full_v2 runs")
-    assert len(plan["steps"]) == 70
+    assert len(plan["steps"]) == 73
 
 
 def test_the_declared_rule_for_an_informative_source_is_well_formed_and_states_the_protocol():
@@ -354,7 +356,7 @@ def test_the_contrast_steps_are_handed_the_declared_headroom_rule_and_run_once_o
         assert float(arg("--level")) == B.DECLARED["replicates"]["level"]
     from conf_pipeline import analysis_support as AS
 
-    assert h["split"] in AS.HEADROOM_SPLITS and "headroom" in B.DECLARED["placeholders"]
+    assert h["split"] in AS.HEADROOM_SPLITS and "headroom.split" in B.DECLARED["placeholders"]
     pre = steps["preflight e3 contrasts"]
     assert pre.get("blocking", True) is True and pre["args"][:2] == ["--out-dir", f"{B.OUT}/_preflight/e3_mechanism_v2"]
     assert names.index("preflight e3_mechanism_v2 runs") < names.index(pre["name"]) < names.index("full_v2 runs")
@@ -371,7 +373,7 @@ def test_the_declared_file_states_what_the_headroom_rule_compares_and_on_which_m
 
 def test_only_the_miniature_of_the_mechanism_campaign_runs_two_tuner_seeds_so_that_the_headroom_split_has_a_half_to_read():
     plan = runall.load_plan(DIR / "v2_all.json")
-    assert len(plan["steps"]) == 70
+    assert len(plan["steps"]) == 73
     seeds = {}
     for s in plan["steps"]:
         if s["name"].startswith("preflight ") and "campaign" in s:
@@ -394,7 +396,8 @@ def test_the_plan_reads_the_static_reference_on_blocks_of_windows():
     names = [s["name"] for s in plan["steps"]]
     steps = {s["name"]: s for s in plan["steps"]}
     rule = B.DECLARED["static_reference"]
-    assert rule["from_window"] == 22 and rule["folds"] == B.REAL and "static_reference" in B.DECLARED["placeholders"]
+    assert rule["from_window"] == 22 and rule["folds"] == B.REAL
+    assert "static_reference.block_windows" in B.DECLARED["placeholders"]
     assert (rule["block_windows"], rule["min_blocks_per_half"]) == (5, 2)
     assert rule["arms"] == ["default", "scaled_default", "confstream", "frozen_prefix"]
     real, pre = steps["static reference on blocks"], steps["preflight static reference on blocks"]
@@ -416,10 +419,86 @@ def test_the_plan_reads_each_variant_dir_beside_full_v2():
         assert s["args"] == ["variant", "--base", f"{B.OUT}/full_v2", "--variant", f"{B.OUT}/{name}",
                              "--differs-in", "pins", "--strict"] and s["blocking"] is False
         assert names.index(f"{name} runs") < names.index(s["name"])
-    pv = steps["preflight variant beside base"]
-    assert pv.get("blocking", True) is True
-    assert pv["args"][:5] == ["variant", "--base", f"{B.OUT}/_preflight/full_v2", "--variant",
-                              f"{B.OUT}/_preflight/{B.VARIANT_PREFLIGHT}"]
-    assert names.index(f"preflight {B.VARIANT_PREFLIGHT} runs") < names.index(pv["name"]) < names.index("full_v2 runs")
-    assert names.index("preflight full_v2 oracle") < names.index(pv["name"])
-    assert set(B.VARIANT_CAMPAIGNS) <= set(B.campaigns()) and B.VARIANT_PREFLIGHT in B.VARIANT_CAMPAIGNS
+    for name in B.VARIANT_CAMPAIGNS:                    # the reader runs on the miniature of each, blocking
+        pv = steps[f"preflight {name} beside full_v2"]
+        assert pv.get("blocking", True) is True and pv["phase"] == "prelock"
+        assert pv["args"][:5] == ["variant", "--base", f"{B.OUT}/_preflight/full_v2", "--variant",
+                                  f"{B.OUT}/_preflight/{name}"]
+        assert names.index(f"preflight {name} runs") < names.index(pv["name"]) < names.index("full_v2 runs")
+        assert names.index("preflight full_v2 oracle") < names.index(pv["name"])
+    assert set(B.VARIANT_CAMPAIGNS) <= set(B.campaigns())
+
+
+def test_the_plans_declared_readings_refuse_a_dir_made_before_the_declaration():
+    steps = {s["name"]: s for s in B.plan()["steps"]}
+    for args in (B.CONTRAST_ARGS, B.EQUIVALENCE_ARGS, B.HELDOUT_CHOICE_ARGS):
+        assert args[-1] == "--require-declared"
+    for name in ("preflight equivalence", "preflight held-out choice", "preflight e3 contrasts", "full_v2 equivalence",
+                 "full_v2 held-out choice", "full_v2 contrasts", "e3 contrasts"):
+        assert "--require-declared" in steps[name]["args"], name
+
+
+def test_every_step_has_a_phase_and_the_plan_names_its_declared_analysis():
+    plan = B.plan()
+    assert plan["declared"] == f"conf_pipeline/campaigns/{B.DECLARED_FILE}"
+    assert {s["phase"] for s in plan["steps"]} == {"prelock", "run"}
+    prelock = [s["name"] for s in plan["steps"] if s["phase"] == "prelock"]
+    assert all(n.startswith(("preflight ", "label reach", "repeat ")) for n in prelock)
+    assert not [s["name"] for s in plan["steps"] if s["phase"] == "run" and s["name"].startswith(B.PRELOCK_STEPS)]
+    names = [s["name"] for s in plan["steps"]]
+    assert max(names.index(n) for n in prelock) < names.index("full_v2 runs")          # the prelock phase comes first
+    reach = next(s for s in plan["steps"] if s["name"] == "label reach of the real streams")
+    assert reach["args"][-1] == "--fresh-on-code-change"
+    assert runall.undecided(runall.load_plan(DIR / "v2_all.json")) == B.DECLARED["placeholders"]
+
+
+def test_the_declared_reading_is_preflighted_on_every_campaign_a_family_names(monkeypatch):
+    assert B.FAMILY_CAMPAIGNS == ("e3_mechanism_v2",) and B.primary_preflight_name("e3_mechanism_v2") == "preflight primary contrasts"
+    monkeypatch.setattr(B, "FAMILY_CAMPAIGNS", ("e3_mechanism_v2", "full_v2"))
+    assert B.primary_preflight_name("full_v2") == "preflight primary contrasts (full_v2)"
+    steps = {s["name"]: s for s in B.plan()["steps"]}
+    for campaign in ("e3_mechanism_v2", "full_v2"):
+        pre = steps[f"preflight primary contrasts ({campaign})"]
+        assert pre["args"] == ["primary", "--out-dir", f"{B.OUT}/_preflight/{campaign}"] and pre["phase"] == "prelock"
+        assert steps[f"primary contrasts ({campaign})"]["phase"] == "run"
+
+
+def test_the_preflight_reaches_the_block_interval_every_variant_miniature_and_the_declared_reference_path():
+    plan = B.plan()
+    names = [s["name"] for s in plan["steps"]]
+    steps = {s["name"]: s for s in plan["steps"]}
+    e3 = steps["preflight e3_mechanism_v2 runs"]["override"]
+    assert e3["folds"] == ["covtype", "scale_drift", "k_drift"]                  # three source blocks
+    assert len({C.source_block(f) for f in e3["folds"]}) == 3
+    assert steps["preflight full_v2 runs"]["override"]["folds"] == ["covtype", "covtype_raw", "scale_drift", "scale_drift_std"]
+    declared = steps["preflight static reference (declared path)"]
+    assert declared["args"] == ["reference", "--out-dir", f"{B.OUT}/_preflight/full_v2"]     # as the real step runs it
+    assert declared.get("blocking", True) is True and declared["phase"] == "prelock"
+    assert names.index("preflight static reference on blocks") + 1 == names.index(declared["name"])
+    assert steps["static reference on blocks"]["args"][0] == declared["args"][0]
+    assert not hasattr(B, "VARIANT_PREFLIGHT")
+
+
+def test_the_placeholders_name_the_values_still_to_decide_not_the_keys_that_hold_them():
+    names = B.DECLARED["placeholders"]
+    assert {"headroom.gap", "headroom.ceiling", "headroom.split", "static_reference.block_windows",
+            "static_reference.min_blocks_per_half"} <= set(names)
+    assert not {"headroom", "static_reference", "headroom.anchor", "headroom.metric", "static_reference.from_window",
+                "static_reference.folds", "static_reference.arms"} & set(names)
+    assert json.loads((DIR / B.DECLARED_FILE).read_text(encoding="utf-8"))["placeholders"] == names
+
+
+def test_the_prelock_steps_come_first_and_no_run_stage_writes_under_a_prelock_dir():
+    plan = json.loads((DIR / "v2_all.json").read_text(encoding="utf-8"))
+    assert [s["phase"] for s in plan["steps"]] == ["prelock"] * 26 + ["run"] * 47      # counted here, not derived
+
+    def out_dir(step):
+        cfg = runall.merge(json.loads((C.REPO_ROOT / step["campaign"]).read_text(encoding="utf-8")),
+                           step.get("override") or {})
+        return (C.REPO_ROOT / cfg["out_dir"]).resolve()
+
+    pre = {out_dir(s) for s in plan["steps"] if "campaign" in s and s["phase"] == "prelock"}
+    run = {out_dir(s) for s in plan["steps"] if "campaign" in s and s["phase"] == "run"}
+    assert (len(pre), len(run)) == (12, 16)
+    # a stale prelock dir is renamed: nothing of the run phase may sit in it or under it
+    assert not [(str(p), str(r)) for p in pre for r in run if r == p or p in r.parents]

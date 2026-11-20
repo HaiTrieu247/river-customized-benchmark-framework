@@ -46,13 +46,15 @@ OPERATIONAL = {"timeout_s": 172800, "workers": 16,
 #: The analysis declared before the runs (docs/ECML2027_WEAKNESSES_AND_PLAN.md, work package 1): the primary
 #: contrasts of each family, the equivalence margins, the rule that calls a real source informative, the
 #: headroom rule of the mechanism contrasts and the rule that picks the paper's main axis (``axis_rule``, read
-#: by no code). Every key listed under "placeholders" holds a runnable placeholder,
-#: not a decision: the author replaces it before the lock. The file is written beside the campaigns, every
+#: by no code). Every entry of "placeholders" names a value (``headroom.gap``) or a whole block of values
+#: (``families``) that is still a runnable placeholder, not a decision: the author decides it before the lock
+#: and takes its name off the list. The file is written beside the campaigns, every
 #: campaign names it by its hash, and conf_pipeline.declared refuses a reading that departs from it.
 DECLARED = {
     "schema": 1,
     "placeholders": ["families", "equivalence.relative", "equivalence.scale_arm", "equivalence.min_denominator",
-                     "replicates.level", "informative_source", "headroom", "static_reference", "heldout_choice",
+                     "replicates.level", "informative_source", "headroom.gap", "headroom.ceiling", "headroom.split",
+                     "static_reference.block_windows", "static_reference.min_blocks_per_half", "heldout_choice",
                      "axis_rule"],
     "families": [
         {"name": "real", "campaign": "e3_mechanism_v2", "group": "real", "unit": "block", "metric": "ari",
@@ -82,8 +84,9 @@ DECLARED = {
     # HEADROOM_METRIC, checked by report --contrasts); `split`: the cells are filtered and read on the same
     # replicates ("none"), filtered on every other replicate and read on the rest ("alternate"), or each half
     # filters for the other and both readings are pooled ("cross": no replicate is read on a cell it helped to
-    # choose, but a cell only one half lets in is read on the other half alone, so the pooled mean reads low: a
-    # conservative reading, not an unbiased one), or "crossfit": each half filters for the other, each direction
+    # choose, but a cell only one half lets in is read on the other half alone, so on the contrast the cells
+    # are chosen by the pooled mean reads low, a conservative reading there and not an unbiased one, and on
+    # another contrast it can move either way), or "crossfit": each half filters for the other, each direction
     # is aggregated apart and the two are averaged (no pooling inside a cell, so the selection adds no bias when
     # the replicates of a cell are independent draws); the halves are the even and the odd positions of the
     # sorted replicate seeds, fixed by the seed numbers before any run
@@ -123,18 +126,19 @@ LEVEL_ARGS = ["--level", str(DECLARED["replicates"]["level"])]
 #: What every step that writes the paired contrasts is handed, so that the miniature and the real dirs are read alike.
 CONTRAST_ARGS = ["--contrasts", *LEVEL_ARGS, "--headroom-gap", str(DECLARED["headroom"]["gap"]),
                  "--headroom-ceiling", str(DECLARED["headroom"]["ceiling"]),
-                 "--headroom-split", DECLARED["headroom"]["split"]]
+                 "--headroom-split", DECLARED["headroom"]["split"], "--require-declared"]
 EQUIVALENCE_ARGS = ["--margin", str(DECLARED["equivalence"]["absolute"]),
                     "--relative-margin", str(DECLARED["equivalence"]["relative"]),
                     "--scale-arm", DECLARED["equivalence"]["scale_arm"],
-                    "--min-denominator", str(DECLARED["equivalence"]["min_denominator"]), *LEVEL_ARGS]
+                    "--min-denominator", str(DECLARED["equivalence"]["min_denominator"]), *LEVEL_ARGS,
+                    "--require-declared"]
 _HC = DECLARED["heldout_choice"]
 HELDOUT_CHOICE_ARGS = ["--lobo",
                        *(["--lobo-frozen-selector"] if "frozen_prefix" in _HC["regimes"] else []),
                        *(["--lobo-without-scaled-default"] if "scaled_default" not in _HC["regimes"] else []),
                        "--lobo-comparator", _HC["comparator"], "--lobo-score", _HC["train_score"],
                        "--lobo-train-scale", _HC["train_scale"], "--lobo-min-denominator", str(_HC["min_denominator"]),
-                       "--band", str(_HC["band"])]
+                       "--band", str(_HC["band"]), "--require-declared"]
 REFERENCE = {"n_points": C.SWEEP_N_POINTS, "sobol_seed": 1, "model_seeds": [301], "incumbents": True}
 #: The protocol's own budget (20 members, 10 challengers) is not run again as a budget: on the budget arms
 #: (online, frozen prefix, budget-matched frozen prefix) its jobs are exactly e3_mechanism_v2's, under the same
@@ -261,6 +265,9 @@ PREFLIGHT_PROTOCOL = {"n_samples": 3000, "h": 300, "e_size": 4, "e_test": 2, "fr
 PREFLIGHT_SEEDS = [101]
 PREFLIGHT_SEEDS_E3 = [101, 102]
 PREFLIGHT_FOLDS = ("covtype", "covtype_raw", "scale_drift", "scale_drift_std")
+#: The mechanism miniature reads one stream more: the interval of the declared headroom reading redraws source
+#: blocks and needs three of them (analysis_support.crossfit_groups), where the two streams above give two.
+PREFLIGHT_FOLDS_E3 = (*PREFLIGHT_FOLDS, "k_drift")
 
 #: The reading of the static reference on blocks, on full_v2's miniature: its region is five windows long, so
 #: the declared blocks of five would leave every stream out and the selection would never run. The preflight
@@ -272,7 +279,8 @@ PREFLIGHT_REFERENCE_ARGS = ["--exploratory", "--from-window",
 
 
 def preflight_override(name: str, cfg: dict) -> dict:
-    folds = [f for f in cfg["folds"] if f in PREFLIGHT_FOLDS] or cfg["folds"][:2]
+    wanted = PREFLIGHT_FOLDS_E3 if name == "e3_mechanism_v2" else PREFLIGHT_FOLDS
+    folds = [f for f in cfg["folds"] if f in wanted] or cfg["folds"][:2]
     algos = list(dict.fromkeys(a for g in cfg["groups"] for a in g["algos"]))
     over = {"name": f"preflight_{name}", "out_dir": f"{OUT}/_preflight/{name}", "folds": folds,
             "groups": [{"name": "preflight", "algos": algos, "tuner_seeds": list(PREFLIGHT_SEEDS_E3 if name == "e3_mechanism_v2" else PREFLIGHT_SEEDS)}],
@@ -283,14 +291,29 @@ def preflight_override(name: str, cfg: dict) -> dict:
     return over
 
 
-#: The campaigns that rerun part of full_v2 with one constructor value pinned (review point 9), and the one
-#: whose miniature the reader of a variant dir is run on before the lock (it has an online arm).
+#: The campaigns that rerun part of full_v2 with one constructor value pinned (review point 9). The reader of a
+#: variant dir is run on the miniature of each before the lock: two hold a fixed arm of a deterministic algorithm
+#: (a run without a seed), one an online arm, and the pairing keys of the two kinds differ.
 VARIANT_CAMPAIGNS = ("fidelity_v2_birch_global5", "fidelity_v2_birch_global20", "fidelity_v2_hpstream_init2000")
-VARIANT_PREFLIGHT = "fidelity_v2_hpstream_init2000"
 
 
 def variant_args(base: str, variant: str) -> list[str]:
     return ["variant", "--base", base, "--variant", variant, "--differs-in", "pins", "--strict"]
+
+
+#: The campaigns a declared family names, in the order of the declaration: each gets the declared reading once
+#: on its miniature (preflight) and once on its runs.
+FAMILY_CAMPAIGNS = tuple(dict.fromkeys(fam["campaign"] for fam in DECLARED["families"]))
+#: A step whose name starts with one of these belongs to the phase run before the code is locked (runall.PRELOCK):
+#: the preflight, the reference of the sources, the repeat sample and its check.
+PRELOCK_STEPS = ("preflight ", "label reach", "repeat ")
+
+
+def primary_preflight_name(campaign: str) -> str:
+    """The name of the preflight step of the declared reading on ``campaign``'s miniature: the plain name while
+    the families name one campaign, the campaign's name added when they name several (a step's name is its own)."""
+    return ("preflight primary contrasts" if len(FAMILY_CAMPAIGNS) == 1
+            else f"preflight primary contrasts ({campaign})")
 
 
 def plan() -> dict:
@@ -313,17 +336,23 @@ def plan() -> dict:
                        "args": ["--out-dir", mini, *HELDOUT_CHOICE_ARGS]},
                       # the sweep and its windows exist by now: the three stages of the miniature ran above
                       {"name": "preflight static reference on blocks", "module": "conf_pipeline.readings_declared",
-                       "args": ["reference", "--out-dir", mini, *PREFLIGHT_REFERENCE_ARGS]}]
-        if name == VARIANT_PREFLIGHT:
-            # blocking: the reader of a variant dir runs once on a miniature beside full_v2's (made above)
-            steps.append({"name": "preflight variant beside base", "module": "conf_pipeline.readings_v2",
+                       "args": ["reference", "--out-dir", mini, *PREFLIGHT_REFERENCE_ARGS]},
+                      # the same reading as the real step runs it: the check against the declared file and
+                      # the declared values. The declared region starts after the miniature's last window, so
+                      # the blocked constructions have no cell here: the step answers for the declared path alone
+                      {"name": "preflight static reference (declared path)", "module": "conf_pipeline.readings_declared",
+                       "args": ["reference", "--out-dir", mini]}]
+        if name in VARIANT_CAMPAIGNS:
+            # blocking: the reader of a variant dir runs once on each miniature beside full_v2's (made above)
+            steps.append({"name": f"preflight {name} beside full_v2", "module": "conf_pipeline.readings_v2",
                           "args": variant_args(f"{OUT}/_preflight/full_v2", f"{OUT}/_preflight/{name}")})
+        if name in FAMILY_CAMPAIGNS:
+            # blocking: the declared reading runs once on the miniature of every campaign a declared family names,
+            # before the lock, so that a crash of it is found now; the miniature's dir is named after its
+            # campaign, which is how the reading matches the family (readings_declared.families_of)
+            steps.append({"name": primary_preflight_name(name), "module": "conf_pipeline.readings_declared",
+                          "args": ["primary", "--out-dir", f"{OUT}/_preflight/{name}"]})
         if name == "e3_mechanism_v2":
-            # blocking: the declared reading runs once on the miniature before the lock, so that a crash of it
-            # is found now; the miniature's dir is named after its campaign, which is how the reading matches
-            # the family (readings_declared.families_of)
-            steps.append({"name": "preflight primary contrasts", "module": "conf_pipeline.readings_declared",
-                          "args": ["primary", "--out-dir", f"{OUT}/_preflight/e3_mechanism_v2"]})
             # blocking: the contrast report checks the headroom rule against the declared file and runs it once on
             # the miniature, which has two tuner seeds so that the split reads a filtering half and a reading half
             # (half_windows, the two directions of the declared split, each aggregated apart, and their mean)
@@ -338,7 +367,7 @@ def plan() -> dict:
                   "--stream-scaling", PROTOCOL["stream_scaling"],
                   *(["--scaling-window", str(PROTOCOL["scaling_window"])] if PROTOCOL["scaling_window"] is not None
                     else []),
-                  "--out-dir", f"{OUT}/full_v2", "--workers", "{workers}"]},
+                  "--out-dir", f"{OUT}/full_v2", "--workers", "{workers}", "--fresh-on-code-change"]},
         # blocking, before the lock: the table informative_source.min_ari is decided from, read on the real
         # streams themselves; exploratory because no campaign has made the dir yet
         {"name": "label reach by source block (pre-lock)", "module": "conf_pipeline.readings_declared",
@@ -386,7 +415,7 @@ def plan() -> dict:
     steps.append({"name": "e3 prefix identity", "module": "conf_pipeline.followup", "blocking": False,
                   "args": ["prefix-identity", "--out-dir", f"{OUT}/e3_mechanism_v2"]})
     # the primary contrasts declared before the runs, one reading per campaign a family names
-    for campaign_name in dict.fromkeys(fam["campaign"] for fam in DECLARED["families"]):
+    for campaign_name in FAMILY_CAMPAIGNS:
         steps.append({"name": f"primary contrasts ({campaign_name})", "module": "conf_pipeline.readings_declared",
                       "blocking": False, "args": ["primary", "--out-dir", f"{OUT}/{campaign_name}"]})
     # which real source blocks the declared rule calls informative, read under the declared file
@@ -430,7 +459,10 @@ def plan() -> dict:
     # last: the immutable release of every out dir above (refused on a tree with uncommitted changes)
     steps.append({"name": "release", "module": "conf_pipeline.release", "blocking": False,
                   "args": ["--plan", "conf_pipeline/campaigns/v2_all.json", "--into", f"{OUT}/release_v2"]})
-    return {"name": "v2_all", "state_dir": f"{OUT}/_runall/v2_all", "steps": steps}
+    for step in steps:
+        step["phase"] = "prelock" if step["name"].startswith(PRELOCK_STEPS) else "run"
+    return {"name": "v2_all", "state_dir": f"{OUT}/_runall/v2_all",
+            "declared": f"conf_pipeline/campaigns/{DECLARED_FILE}", "steps": steps}
 
 
 def files() -> dict[str, str]:

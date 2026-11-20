@@ -499,7 +499,7 @@ def _reference_dir(tmp_path, manifest=True):
     return out, path
 
 
-def test_the_reference_reading_sets_every_arm_beside_three_constructions_of_the_reference(tmp_path):
+def test_the_reference_reading_sets_every_arm_beside_four_constructions_of_the_reference(tmp_path):
     out, _ = _reference_dir(tmp_path)
     t = RD.cmd_reference(out, REF_RULE)
     ref = t["reference"].set_index(["construction", "fold"])
@@ -543,7 +543,7 @@ def test_the_reference_command_checks_the_declared_blocks_and_reads_others_only_
     RD.main(["reference", "--out-dir", str(out), "--declared", str(path)])
     rep = out / "report" / "readings_declared" / "reference"
     assert {p.name for p in rep.iterdir()} == {"reference.csv", "cells.csv", "blocks.csv", "groups.csv",
-                                               "summary.csv", "reference.md"}
+                                               "summary.csv", "selection.csv", "reference.md"}
     md = (rep / "reference.md").read_text(encoding="utf-8")
     assert "PLACEHOLDERS NOT DECIDED: static_reference" in md and "blocks of 5" in md and "descriptive" in md
     assert "minus ONE number" in md and "the reference's own noise is in none of them" in md
@@ -631,3 +631,58 @@ def D_sha(path):
     from conf_pipeline import declared as D
 
     return D.sha256_of(path)
+
+
+# --- the published configuration inside the sweep's own runs (plan 4 of 2026-11-20) ---------------------
+
+def _publish(out, config_id):
+    """Write ``oracle_static.json``: the published reference of DBSTREAM uses ``config_id`` on both streams."""
+    (out / "oracle_static.json").write_text(json.dumps(
+        {"DBSTREAM": {fold: {"config_id": config_id} for fold in ("covtype", "shuttle")}}), encoding="utf-8")
+
+
+def test_the_selection_cost_is_read_inside_the_sweeps_own_runs(tmp_path):
+    out, _ = _reference_dir(tmp_path)
+    _publish(out, C.INCUMBENT_ID_BASE + 1)                  # the tuned configuration: best over the whole region
+    t = RD.cmd_reference(out, REF_RULE)
+    ref = t["reference"].set_index(["construction", "fold"])
+    assert set(RD.PUBLISHED_COLS) <= set(t["reference"].columns)
+    row = ref.loc[("blocked", "covtype")]                   # blocked picks that same configuration
+    assert (row["published_config_id"], row["published_report_value"]) == (C.INCUMBENT_ID_BASE + 1, pytest.approx(0.45))
+    assert row["selection_cost"] == pytest.approx(0.0)
+    plain = ref.loc[("blocked_without_tuned", "covtype")]   # config 1 reports 0.40; the published one reads 0.45 there
+    assert plain["selection_cost"] == pytest.approx(0.05) and plain["published_report_value"] == pytest.approx(0.45)
+    assert pd.isna(ref.loc[("blocked", "shuttle"), "selection_cost"])            # no blocked reference: no cost
+    s = t["selection"].set_index(["construction", "group"])
+    assert list(t["selection"].columns) == RD.SELECTION_COLS
+    assert tuple(s.loc[("blocked", "real"), ["n_cells", "n_same_configuration", "n_blocks"]]) == (1, 1, 1)
+    assert s.loc[("blocked", "real"), "selection_cost"] == pytest.approx(0.0)
+    assert s.loc[("blocked_without_tuned", "real"), "selection_cost"] == pytest.approx(0.05)
+    assert s.loc[("blocked_without_tuned", "real"), "n_same_configuration"] == 0
+
+
+def test_the_selection_cost_holds_no_difference_between_a_rerun_and_the_sweeps_run(tmp_path):
+    from tests.test_conf_report import _write_jsonl
+
+    out, _ = _reference_dir(tmp_path)
+    _publish(out, C.INCUMBENT_ID_BASE + 1)
+    rows = [json.loads(line) for line in (out / "windows.jsonl").read_text().splitlines()]
+    for r in rows:                                          # a seeded algorithm: the rerun is another run
+        if r["arm"] == "oracle_static" and r.get("lag_ari_win") is not None:
+            r["lag_ari_win"] += 0.02
+    _write_jsonl(out / "windows.jsonl", rows)
+    t = RD.cmd_reference(out, REF_RULE)
+    cells = t["cells"].set_index(["construction", "arm", "fold"])["delta"]
+    like, blocked = cells[("current_on_reporting_blocks", "confstream", "covtype")], cells[("blocked", "confstream", "covtype")]
+    assert blocked - like == pytest.approx(0.02)            # one configuration, and still the two rows differ
+    ref = t["reference"].set_index(["construction", "fold"])
+    assert ref.loc[("blocked", "covtype"), "selection_cost"] == pytest.approx(0.0)       # the sweep against itself
+
+
+def test_without_a_published_configuration_the_reference_table_keeps_its_columns_empty(tmp_path):
+    out, _ = _reference_dir(tmp_path)                       # no oracle_static.json in the dir
+    t = RD.cmd_reference(out, REF_RULE)
+    assert set(RD.PUBLISHED_COLS) <= set(t["reference"].columns)
+    assert t["reference"]["selection_cost"].isna().all() and t["selection"].empty
+    assert list(t["selection"].columns) == RD.SELECTION_COLS
+    assert RD.published_on_reporting(pd.DataFrame(), {("A", "f"): 1}, 22, 5, "lag_ari_win") == {}
