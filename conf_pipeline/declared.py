@@ -21,6 +21,18 @@ DEFAULT = Path(__file__).resolve().parent / "campaigns" / "declared_v2.json"
 #: (0.05 / 3 = 0.0167) and over no more.
 MAX_PRIMARY = 3
 CAMPAIGN_MANIFEST = Path("campaign") / "manifest.json"
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def shown(path: Path) -> str:
+    """``path`` as a reading prints it: relative to the repository when it lies inside it (a report is shipped
+    in the release, and an absolute path would carry the directories of the machine that wrote it), as given
+    otherwise."""
+    p = Path(path)
+    try:
+        return p.resolve().relative_to(REPO_ROOT).as_posix()
+    except ValueError:
+        return str(p)
 
 
 def sha256_of(path: Path) -> str:
@@ -127,7 +139,8 @@ def require(declared: dict, key: str, given=None):
 
 #: The line a reading of a dir made before any analysis was declared opens with.
 UNDECLARED = ("NOT DECLARED: this dir names no declared analysis (it was made before one was declared); nothing in "
-              "this reading was checked against one.")
+              "this reading was checked against one, and the margins and thresholds it uses are the values of its "
+              "flags: runnable placeholders unless the author set them.")
 
 
 def head_lines(declared: dict | None, exploratory: bool) -> list[str]:
@@ -144,7 +157,7 @@ def head_lines(declared: dict | None, exploratory: bool) -> list[str]:
 
 def checked_line(path: Path) -> str:
     """The line a reading checked against the declared file ``path`` adds below ``head_lines``."""
-    return (f"DECLARED: the values of this reading were checked against the declared analysis {path} "
+    return (f"DECLARED: the values of this reading were checked against the declared analysis {shown(path)} "
             f"(SHA-256 {sha256_of(path)}).")
 
 

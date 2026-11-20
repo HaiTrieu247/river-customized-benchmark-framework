@@ -87,14 +87,15 @@ def _algos(summary: pd.DataFrame | None) -> list[str]:
     """Every protocol algo in ``summary``, over all arms, sorted (no implementation variant)."""
     if summary is None or "algo" not in summary:
         return []
-    return sorted(set(summary["algo"].dropna().unique()) - set(C.variant_algos()))
+    algos = set(summary["algo"].dropna().unique())
+    return sorted(algos - set(C.unranked_algos(algos)))
 
 
 def _protocol(summary: pd.DataFrame | None) -> pd.DataFrame | None:
     """``summary`` without the rows of implementation variants."""
     if summary is None or "algo" not in summary:
         return summary
-    return summary[~summary["algo"].isin(list(C.variant_algos()))]
+    return summary[~summary["algo"].isin(list(C.unranked_algos(summary["algo"])))]
 
 
 def _arms_in(summary: pd.DataFrame | None) -> list[str]:
@@ -1023,7 +1024,9 @@ def main(argv=None) -> None:
                         help="the level of the Student interval the paired win/tie/loss reads its verdicts from")
     args = parser.parse_args(argv)
     full = Path(args.full_out_dir) if args.full_out_dir else None
-    for p in write_analysis(Path(args.out_dir), full_out_dir=full, level=args.level):
+    paths = write_analysis(Path(args.out_dir), full_out_dir=full, level=args.level)
+    C.relabel_reports(paths, args.out_dir, *([full] if full is not None else []))      # every dir read
+    for p in paths:
         print(p)
 
 

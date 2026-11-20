@@ -1117,3 +1117,108 @@ def test_seedless_pairs_count_protocol_algorithms_only():
     assert out["n_tunable"] == 2 and out["n_tunable_seedless"] == 1     # the implementation variant left out
     assert "DenStreamPatchedFast" not in out["seedless_algos"] and "CluStream" not in out["seedless_algos"]
     assert out["reference_sd_zero_on_seedless"]
+
+
+def test_robustness_reads_the_label_variant_on_a_dir_without_its_reference(tmp_path):
+    from tests._split_fixture import make_out_dir
+
+    algos = ("DenStream", "RepStream", "SOStream", "HPStreamStableLabels", "DenStreamPatchedFast")
+    v2 = make_out_dir(tmp_path / "v2", arms=("default", "scaled_default", "confstream", "frozen_prefix"), algos=algos)
+    assert set(R.load_inputs(v2).runs["algo"]) == {"DenStream", "RepStream", "SOStream", "HPStreamStableLabels"}
+    both = make_out_dir(tmp_path / "both", arms=("default", "scaled_default", "confstream", "frozen_prefix"),
+                        algos=("DenStream", "HPStream", "RepStream", "SOStream", "HPStreamStableLabels"))
+    assert set(R.load_inputs(both).runs["algo"]) == {"DenStream", "HPStream", "RepStream", "SOStream"}
+
+
+# --- a tau between regimes read beside one regime against itself (plan 3 of 2026-11-20) ---------------
+
+def _half_seeds(values, arm="confstream", fold="covtype"):
+    """values: {algo: [the reading of seeds 101, 102, ...]} -> ``Inputs.seeds`` rows of one arm on one fold."""
+    return pd.DataFrame([{"algo": a, "fold": fold, "arm": arm, "seed": 101 + i, "value": v}
+                         for a, vs in values.items() for i, v in enumerate(vs)])
+
+
+AGREE = {"A": [0.9, 0.8, 0.9, 0.8], "B": [0.5, 0.6, 0.5, 0.6], "C": [0.1, 0.2, 0.1, 0.2]}
+FLIP = {"A": [0.9, 0.1, 0.9, 0.1], "B": [0.5, 0.5, 0.5, 0.5], "C": [0.1, 0.9, 0.1, 0.9]}
+ONCE = {"A": [0.4] * 4, "B": [0.2] * 4, "C": [0.1] * 4}
+
+
+def test_split_half_tau_ranks_the_algorithms_on_two_halves_of_the_replicates():
+    (row,) = R.split_half_tau(_half_seeds(AGREE), arms=("confstream",)).to_dict("records")   # three ways of halving four seeds
+    assert (row["status"], row["tau"], row["n_algos"], row["n_seeds_a"], row["n_seeds_b"]) == ("ok", 1.0, 3, 2, 2)
+    assert row["group"] == "real" and row["n_splits"] == 3 and row["n_varying"] == 3
+    flip = R.split_half_tau(_half_seeds(FLIP), arms=("confstream",)).iloc[0]
+    # the two other splits give every algorithm a mean of 0.5: a constant ranking has no tau
+    assert flip["tau"] == pytest.approx(-1.0) and flip["n_splits"] == 1
+
+
+def test_a_configuration_run_once_has_no_split_half_agreement_to_read():
+    for frame, arm in ((_half_seeds(ONCE, arm="default"), "default"),                   # one run beside every seed
+                       (_half_seeds({"A": [0.4], "B": [0.2], "C": [0.1]}), "confstream")):   # one seed
+        (row,) = R.split_half_tau(frame, arms=(arm,)).to_dict("records")
+        assert row["status"] == "no replicate" and row["tau"] != row["tau"]            # NaN, never 1
+    two = _half_seeds({"A": [0.4, 0.5], "B": [0.2, 0.1]})
+    assert R.split_half_tau(two, arms=("confstream",)).iloc[0]["status"] == "fewer than 3 algorithms in both halves"
+
+
+def test_the_split_half_summary_averages_the_folds_that_have_a_tau_and_counts_the_others():
+    seeds = pd.concat([_half_seeds(AGREE, fold="covtype"), _half_seeds(FLIP, fold="kdd99"),
+                       _half_seeds(ONCE, fold="shuttle")], ignore_index=True)
+    per_fold = R.split_half_tau(seeds, arms=("confstream",))
+    s = R.split_half_summary(per_fold, np.random.default_rng(0), n_boot=50).set_index("group")
+    assert (s.loc["real", "n_folds"], s.loc["real", "n_no_replicate"], s.loc["real", "n_other"]) == (2, 1, 0)
+    assert s.loc["real", "tau"] == pytest.approx(0.0) and s.loc["real", "tau_spearman_brown"] == pytest.approx(0.0)
+    assert s.loc["all", "n_folds"] == 2
+    up = R.split_half_summary(R.split_half_tau(_half_seeds(AGREE), arms=("confstream",)),
+                              np.random.default_rng(0), n_boot=20).set_index("group")
+    assert up.loc["real", "tau_spearman_brown"] == pytest.approx(1.0)                  # 2 * 1 / (1 + 1)
+
+
+def test_write_robustness_writes_the_split_half_tables_and_their_section(tmp_path):
+    paths = R.write_robustness(_toy_out_dir(tmp_path / "out"), n_boot=20)
+    half = pd.read_csv(next(p for p in paths if p.name == "split_half_tau.csv"))
+    assert len(half) and set(half["arm"]) <= set(R.ARMS) and list(half.columns) == R.SPLIT_HALF_COLS
+    summary = pd.read_csv(next(p for p in paths if p.name == "split_half_tau_summary.csv"))
+    assert list(summary.columns) == R.SPLIT_HALF_SUMMARY_COLS
+    assert "one regime against itself" in next(p for p in paths if p.name == "robustness.md").read_text()
+    md = next(p for p in paths if p.name == "robustness.md").read_text()
+    assert "not a bound" in md and "n_varying" in md
+
+
+def test_the_split_half_tau_is_the_mean_over_every_split_of_an_odd_number_of_replicates():
+    odd = {"A": [0.9, 0.8, 0.2], "B": [0.5, 0.6, 0.5], "C": [0.1, 0.2, 0.7]}
+    (row,) = R.split_half_tau(_half_seeds(odd), arms=("confstream",)).to_dict("records")
+    # (101, 102 | 103): -1; (101, 103 | 102): +1; (102, 103 | 101): B > A > C against A > B > C, 1/3
+    assert (row["n_seeds_a"], row["n_seeds_b"], row["n_splits"]) == (2, 1, 3)
+    assert row["tau"] == pytest.approx(1 / 9)
+    five = {"A": [0.9, 0.8, 0.7, 0.9, 0.8], "B": [0.5, 0.6, 0.75, 0.5, 0.6], "C": [0.1, 0.2, 0.3, 0.1, 0.2]}
+    (row,) = R.split_half_tau(_half_seeds(five), arms=("confstream",)).to_dict("records")
+    assert (row["n_seeds_a"], row["n_seeds_b"], row["n_splits"], row["tau"]) == (3, 2, 10, 1.0)
+
+
+def test_the_split_half_tau_keeps_the_algorithms_whose_reading_never_changes_and_counts_the_others():
+    mixed = {"A": [0.9, 0.7], "B": [0.5, 0.5], "C": [0.3, 0.3], "D": [0.1, 0.8]}
+    (row,) = R.split_half_tau(_half_seeds(mixed), arms=("confstream",)).to_dict("records")
+    # A > B > C > D against D > A > B > C: three pairs agree (those without D), three do not
+    assert (row["status"], row["n_algos"], row["n_varying"]) == ("ok", 4, 2)
+    assert row["tau"] == pytest.approx(0.0)
+
+
+def test_two_constant_halves_are_not_an_agreement():
+    flat = {"A": [0.1, 0.2], "B": [0.1, 0.2], "C": [0.1, 0.2]}      # every algorithm the same on each seed
+    (row,) = R.split_half_tau(_half_seeds(flat), arms=("confstream",)).to_dict("records")
+    assert row["status"] == "no tau: a ranking is constant" and row["tau"] != row["tau"] and row["n_splits"] == 0
+
+
+def test_an_algorithm_with_a_run_missing_is_read_on_the_seeds_it_has():
+    three = {"A": [0.9, 0.8], "B": [0.5, 0.6], "C": [0.1]}           # C has no seed in the second half
+    (row,) = R.split_half_tau(_half_seeds(three), arms=("confstream",)).to_dict("records")
+    assert row["status"] == "fewer than 3 algorithms in both halves"
+    four = {"A": [0.9, 0.8], "B": [0.5, 0.6], "C": [0.3, 0.2], "D": [0.1]}
+    (row,) = R.split_half_tau(_half_seeds(four), arms=("confstream",)).to_dict("records")
+    assert (row["status"], row["n_algos"], row["tau"]) == ("ok", 4, 1.0)   # the split ranks A, B, C
+
+
+def test_more_seeds_than_the_cap_of_splits_fall_back_to_the_split_by_position():
+    assert [len(R._half_splits(list(range(n)))) for n in (2, 3, 4, 5, 10, 12)] == [1, 3, 3, 10, 126, 462]
+    assert R._half_splits(list(range(13))) == [(tuple(range(0, 13, 2)), tuple(range(1, 13, 2)))]

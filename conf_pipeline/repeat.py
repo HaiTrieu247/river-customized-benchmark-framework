@@ -307,7 +307,9 @@ def main(argv=None) -> None:
                         help="with --strict: also fail a job without member logs on both sides")
     args = parser.parse_args(argv)
     out = Path(args.out) if args.out else Path(args.b) / C.REPORT_DIR.name / "repeat"
-    for p in write_repeat(Path(args.a), Path(args.b), out, args.factor):
+    paths = write_repeat(Path(args.a), Path(args.b), out, args.factor)
+    C.relabel_reports(paths, args.a, args.b)
+    for p in paths:
         print(p)
     if args.strict:
         jobs, _ = compare(Path(args.a), Path(args.b), args.factor)

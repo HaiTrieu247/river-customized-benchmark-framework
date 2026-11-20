@@ -35,6 +35,8 @@ Run from the repo root::
 from __future__ import annotations
 
 import argparse
+import itertools
+import math
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -76,7 +78,7 @@ class Inputs:
 def _protocol(df: pd.DataFrame) -> pd.DataFrame:
     if df.empty or "algo" not in df:
         return df
-    return df[~df["algo"].isin(list(C.variant_algos()))].reset_index(drop=True)
+    return df[~df["algo"].isin(list(C.unranked_algos(df["algo"])))].reset_index(drop=True)
 
 
 def load_inputs(out_dir: Path) -> Inputs:
@@ -814,6 +816,111 @@ def boot_mean(values: pd.Series, rng: np.random.Generator, n_boot: int = 2000, b
     return float(v.mean()), float(np.percentile(reps, CI[0])), float(np.percentile(reps, CI[1]))
 
 
+# --- a tau between two regimes read beside one regime against itself --------------------------
+
+#: Above this many ways of halving a fold's seeds the split by position alone is read (12 seeds: 462 ways).
+MAX_HALF_SPLITS = 500
+
+SPLIT_HALF_COLS = ["arm", "fold", "group", "n_algos", "n_varying", "n_seeds_a", "n_seeds_b", "n_splits", "tau",
+                   "status"]
+SPLIT_HALF_SUMMARY_COLS = ["arm", "group", "n_folds", "n_no_replicate", "n_other", "tau", "low", "high",
+                           "tau_spearman_brown"]
+
+
+def _half_splits(order: list) -> list[tuple[tuple, tuple]]:
+    """Every way of splitting ``order`` into two halves of ceil(n/2) and floor(n/2) items, each once (an even
+    split and its mirror are one); the split by position alone (0, 2, 4, ... against 1, 3, 5, ...) when there
+    are more than ``MAX_HALF_SPLITS``."""
+    n, k = len(order), (len(order) + 1) // 2
+    if math.comb(n, k) // (2 if n % 2 == 0 else 1) > MAX_HALF_SPLITS:
+        return [(tuple(order[0::2]), tuple(order[1::2]))]
+    return [(a, tuple(s for s in order if s not in a)) for a in itertools.combinations(order, k)
+            if n % 2 or order[0] in a]
+
+
+def split_half_tau(seeds: pd.DataFrame, arms=ARMS, min_algos: int = MIN_TAU_ALGOS) -> pd.DataFrame:
+    """Per (arm, fold): the agreement of the arm with itself at half its replicates, as Kendall's tau-b between
+    the rankings of the algorithms that two halves of its seeds give (``SPLIT_HALF_COLS``).
+
+    ``seeds``: ``Inputs.seeds`` (``algo, fold, arm, seed, value``). The seeds the arm has on the fold are split
+    into two halves in every way (``_half_splits``; ``n_seeds_a`` and ``n_seeds_b`` are the sizes of the
+    halves); in each split a half ranks the algorithms by their mean over its seeds, and ``tau`` is the mean of
+    the tau-b over the ``n_splits`` splits that have one. It is the level a tau between two regimes is read
+    beside, not a bound on it: it rests on half the replicates, so it understates the agreement of rankings
+    made from all of them.
+
+    The tau is over every algorithm read in both halves, those whose reading is the same on every seed
+    included (their order among themselves is as fixed here as in the arm's own ranking); ``n_varying`` counts
+    the algorithms whose reading does change, ``n_algos`` those the arm has on the fold. An algorithm with a run
+    missing is read on the seeds it has, as the arm's own ranking reads it, and a split in which it has no
+    seed in one half ranks the others.
+
+    ``status``: ``ok``; ``no replicate`` when the fold has fewer than two seeds under the arm, or when no
+    algorithm's reading differs from one seed to another (a fixed configuration run once and set beside every
+    tuner seed: its halves are one run, and their agreement says nothing); otherwise why there is no tau: no
+    split ranks ``min_algos`` algorithms in both halves, or a half's ranking is constant in every split (two
+    constant halves are not an agreement either)."""
+    from scipy import stats
+
+    rows = []
+    for arm in arms:
+        sub = seeds[seeds["arm"] == arm]
+        for fold, g in sub.groupby("fold", sort=True):
+            wide = g.pivot_table(index="seed", columns="algo", values="value", aggfunc="mean").sort_index()
+            n = len(wide.index)
+            varying = int((wide.nunique() > 1).sum())
+            row = {"arm": arm, "fold": fold, "group": C.stream_group(fold), "n_algos": int(wide.shape[1]),
+                   "n_varying": varying, "n_seeds_a": (n + 1) // 2, "n_seeds_b": n // 2, "n_splits": 0,
+                   "tau": np.nan, "status": "ok"}
+            if n < 2 or not varying:
+                row["status"] = "no replicate"
+            else:
+                vals = wide.to_numpy(dtype=float)
+                have = np.isfinite(vals)
+                taus, read = [], 0
+                for a, b in _half_splits(list(range(n))):
+                    a, b = list(a), list(b)
+                    m = have[a].any(axis=0) & have[b].any(axis=0)
+                    if m.sum() < min_algos:
+                        continue
+                    read += 1
+                    xa = np.nansum(vals[a][:, m], axis=0) / have[a][:, m].sum(axis=0)
+                    xb = np.nansum(vals[b][:, m], axis=0) / have[b][:, m].sum(axis=0)
+                    if np.ptp(xa) > 0 and np.ptp(xb) > 0:
+                        taus.append(float(stats.kendalltau(xa, xb).statistic))
+                if taus:
+                    row["tau"], row["n_splits"] = float(np.mean(taus)), len(taus)
+                else:
+                    row["status"] = ("no tau: a ranking is constant" if read
+                                     else f"fewer than {min_algos} algorithms in both halves")
+            rows.append(row)
+    return pd.DataFrame(rows, columns=SPLIT_HALF_COLS)
+
+
+def split_half_summary(per_fold: pd.DataFrame, rng: np.random.Generator, n_boot: int = 2000) -> pd.DataFrame:
+    """Per arm and stream group (and ``all``): the mean of ``split_half_tau`` over the folds that have one,
+    with ``boot_mean``'s interval (folds drawn within stream groups for ``all``), the folds without a
+    replicate and those without a tau for another reason (``SPLIT_HALF_SUMMARY_COLS``).
+    ``tau_spearman_brown`` is ``2 tau / (1 + tau)`` of the mean: the usual step from half the replicates to all
+    of them, exact for a correlation of two equal halves and only indicative for a tau, and for the unequal halves
+    of an odd number of replicates. ``rng`` is this reading's own generator: it must not be the one the published
+    intervals are drawn from."""
+    rows = []
+    for arm, g in per_fold.groupby("arm", sort=False):
+        for group in (*C.STREAM_GROUPS, ALL):
+            sub = g if group == ALL else g[g["group"] == group]
+            if sub.empty:
+                continue
+            ok = sub[sub["status"] == "ok"].set_index("fold")["tau"]
+            mean, low, high = boot_mean(ok, rng, n_boot, by_group=group == ALL)
+            rows.append({"arm": arm, "group": group, "n_folds": int(len(ok)),
+                         "n_no_replicate": int((sub["status"] == "no replicate").sum()),
+                         "n_other": int((~sub["status"].isin(["ok", "no replicate"])).sum()),
+                         "tau": mean, "low": low, "high": high,
+                         "tau_spearman_brown": (2 * mean / (1 + mean)) if not np.isnan(mean) and mean > -1 else np.nan})
+    return pd.DataFrame(rows, columns=SPLIT_HALF_SUMMARY_COLS)
+
+
 def arm_wides(cells: pd.DataFrame, arms=ARMS) -> dict[str, pd.DataFrame]:
     """``{arm: folds x algorithms}`` of the seed means in ``cells`` (``cells_table``)."""
     algos = sorted(cells["algo"].unique())
@@ -1103,7 +1210,8 @@ def seedless_pairs(tunable: dict, summary: pd.DataFrame) -> dict:
     algorithms only: ``Inputs.tunable`` also holds the implementation variants' pairs."""
     from benchmark.algorithms.registry import accepts_seed
 
-    tunable = {k: v for k, v in tunable.items() if k[0] not in C.variant_algos()}
+    unranked = C.unranked_algos(a for a, _ in tunable)
+    tunable = {k: v for k, v in tunable.items() if k[0] not in unranked}
     algos = sorted({a for a, _ in tunable})
     seedless = [a for a in algos if not accepts_seed(a)]
     ref = summary[(summary["arm"] == "oracle_static") & summary["algo"].isin(seedless)]
@@ -2134,6 +2242,9 @@ def write_robustness(out_dir: Path, n_boot: int = 2000, boot_seed: int = 0,
     single = single_class_table(windows, tail_from)
     summary = analyze._protocol(report.summary_table(out_dir))
     fried, kendall = without_folds(summary, arms=ARMS)
+    # its own generator: the published intervals are drawn from the one handed to the P1.2 readings
+    half = split_half_tau(inputs.seeds)
+    half_summary = split_half_summary(half, np.random.default_rng(boot_seed), n_boot)
 
     reach_path = out_dir / "label_reach.jsonl"
     per_method, reach = reach_of_dir(out_dir, inputs.runs)
@@ -2149,6 +2260,7 @@ def write_robustness(out_dir: Path, n_boot: int = 2000, boot_seed: int = 0,
         "a2_reference.csv": a2_ref, "a2_capture.csv": a2_cap, "a3_tests.csv": tests,
         "a4_single_class.csv": single, "a4_friedman.csv": fried, "a4_kendall.csv": kendall,
         "usable_streams.csv": usable,
+        "split_half_tau.csv": half, "split_half_tau_summary.csv": half_summary,
     }
     if per_method is not None:
         tables["a5_label_reach.csv"] = per_method
@@ -2162,6 +2274,7 @@ def write_robustness(out_dir: Path, n_boot: int = 2000, boot_seed: int = 0,
     md = _markdown(out_dir, inputs, n_boot, boot_seed, capture_losses, values, tau, a2_ref, a2_cap, tests,
                    single, fried, kendall, reach_path, reach, usable, min_eval_windows, min_reach_ari)
     md += "\n" + _p12_markdown(p12, n_boot, boot_seed, min_denominator)
+    md += "\n" + _split_half_markdown(half_summary)
     (rep / "robustness.md").write_text(md, encoding="utf-8")
     paths.append(rep / "robustness.md")
     return paths
@@ -2321,6 +2434,36 @@ def _conclusion_pivot(conc: pd.DataFrame, group: str, subset: str = PRIMARY) -> 
     wide = wide.sort_values(["_o", "_r"]).drop(columns=["_o", "_r"]).fillna("")
     wide.columns.name = None
     return wide
+
+
+def _split_half_markdown(summary: pd.DataFrame) -> str:
+    lines = [
+        "## A tau between regimes read beside one regime against itself", "",
+        "Kendall's tau between the rankings two regimes give is read beside the agreement of one regime with "
+        "itself. For every arm and stream, the arm's replicates (tuner seeds on a real stream, realisations on a "
+        "generated one) are split into two halves in every way, each half ranks the algorithms by its mean, and "
+        "`tau` is the mean over the splits of the Kendall tau-b between the two rankings (`split_half_tau.csv`, "
+        "with the number of splits and the sizes of the halves), averaged here over the streams of each group "
+        "with a bootstrap interval over streams. It is a level to read beside, not a bound: it rests on half the "
+        "replicates, so it understates the agreement of the rankings compared elsewhere in this report, which "
+        "rest on all of them. `tau_spearman_brown` steps the mean up to the whole set of replicates "
+        "(2 tau / (1 + tau)) and is the nearer comparator for those rankings: exact for a correlation of two "
+        "equal halves, indicative for a tau and for the unequal halves of an odd number of replicates. A tau "
+        "between two regimes well below both levels is a disagreement that the noise between replicates does not "
+        "explain; one at their height or above is what that noise alone can produce (on a generated stream two "
+        "regimes share their realisations and two halves of one regime do not, so a tau between regimes can "
+        "exceed both). Where one of the two regimes has no replicate (a fixed configuration on a real stream), "
+        "the tau between them is read beside the other regime's level alone. The tau is over every algorithm read "
+        "in both halves, those whose reading is the same on every replicate included (a deterministic algorithm "
+        "under a fixed configuration: its place among its like is as fixed in the regime's own ranking); "
+        "`n_varying` in `split_half_tau.csv` counts the algorithms whose reading does change. `n_no_replicate` "
+        "counts the streams on which the arm has fewer than two replicates or no algorithm's reading changes "
+        "between them (a fixed configuration run once and set beside every tuner seed): no agreement is read "
+        "there, never a tau of 1. The row of `oracle_static` is the agreement of the choice made in hindsight "
+        "with itself across its reruns, not that of a regime one could apply.", "",
+        _table(summary), "",
+    ]
+    return "\n".join(lines)
 
 
 def _p12_markdown(p12: dict, n_boot: int, boot_seed: int, min_denominator: float) -> str:
@@ -2487,9 +2630,11 @@ def main() -> None:
         if name in CONSTRUCTIONS or name in refs:
             raise SystemExit(f"construction name {name!r} is taken")
         refs[name] = Path(path)
-    for p in write_robustness(Path(args.out_dir), n_boot=args.n_boot, boot_seed=args.boot_seed,
-                              min_eval_windows=args.min_eval_windows, min_reach_ari=args.min_reach_ari,
-                              reference_dirs=refs, min_denominator=args.min_denominator):
+    paths = write_robustness(Path(args.out_dir), n_boot=args.n_boot, boot_seed=args.boot_seed,
+                             min_eval_windows=args.min_eval_windows, min_reach_ari=args.min_reach_ari,
+                             reference_dirs=refs, min_denominator=args.min_denominator)
+    C.relabel_reports(paths, args.out_dir, *refs.values())                              # every dir read
+    for p in paths:
         print(p)
 
 

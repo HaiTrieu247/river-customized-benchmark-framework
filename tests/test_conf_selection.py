@@ -1202,3 +1202,13 @@ def test_an_exploratory_held_out_choice_is_written_apart(tmp_path, monkeypatch):
     S.main(["--out-dir", str(out), "--lobo", "--lobo-plan-from-runs", "--lobo-comparator", "default", "--exploratory"])
     assert (out / "report" / "exploratory" / "lobo" / "lobo.md").exists()
     assert not (out / "report" / "lobo").exists()
+
+
+def test_the_per_fold_selection_reads_the_label_variant_on_a_dir_without_its_reference(tmp_path):
+    algos = ("DenStream", "RepStream", "SOStream", "HPStreamStableLabels", "DenStreamPatchedFast")
+    v2 = make_out_dir(tmp_path / "v2", algos=algos)
+    values = S.seed_values(S.report.current_runs(v2), arms=("default", "confstream"))
+    assert set(values["algo"]) == {"DenStream", "RepStream", "SOStream", "HPStreamStableLabels"}
+    both = make_out_dir(tmp_path / "both", algos=(*FX_ALGOS, "HPStreamStableLabels"))
+    values = S.seed_values(S.report.current_runs(both), arms=("default", "confstream"))
+    assert set(values["algo"]) == set(FX_ALGOS)

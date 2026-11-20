@@ -429,11 +429,88 @@ LABEL_VARIANTS = {"HPStreamStableLabels": "HPStream"}
 
 
 def variant_algos() -> dict[str, str]:
-    """Every variant the OTB readers never rank (``analyze``, ``robustness``, ``variants``, P1.1
-    ``selection``): ``IMPL_VARIANTS`` and ``LABEL_VARIANTS``, read when called. The campaign readers
-    (``analysis_support.run_table``, LOBO) drop the implementation variants only: a label variant a
-    campaign names is read there under its own name."""
+    """Every variant a reader may leave unranked: ``IMPL_VARIANTS`` and ``LABEL_VARIANTS``, read when called.
+    Which of them a reader does leave out depends on what ran: see ``unranked_algos``."""
     return {**IMPL_VARIANTS, **LABEL_VARIANTS}
+
+
+def unranked_algos(present) -> dict[str, str]:
+    """The variants the OTB readers (``analyze``, ``robustness``, ``followup``, ``variants``, P1.1
+    ``selection``) do not rank among ``present``, the algorithms of the data being read: every
+    implementation variant, and a label variant only when its reference is there too. A label variant
+    whose reference never ran (the v2 runs read HPStream through HPStreamStableLabels alone) is that
+    algorithm's own reading and is ranked, under its own name. Values that are not names (None, NaN) are
+    ignored."""
+    names = {a for a in present if isinstance(a, str)}
+    return {**IMPL_VARIANTS, **{v: ref for v, ref in LABEL_VARIANTS.items() if ref in names}}
+
+#: The report files a display name is applied to: tables, markdown and the data files of figures.
+REPORT_SUFFIXES: tuple[str, ...] = (".csv", ".md", ".dat", ".txt")
+#: How the line starts that an .md report gains when display names were applied to it.
+SHOWN_NOTE = "Display names:"
+
+
+def algos_on_file(*out_dirs) -> set[str]:
+    """Every algorithm a run row of ``runs.jsonl`` names in these out dirs, whatever its status."""
+    return {r["algo"] for d in out_dirs for r in read_jsonl(Path(d) / "runs.jsonl")
+            if r.get("kind", "run") == "run" and isinstance(r.get("algo"), str)}
+
+
+def shown_names(present) -> dict[str, str]:
+    """The label variants a report prints under their reference's name among ``present`` (the algorithms of
+    the dirs read): variant -> printed name. A label variant whose reference never ran is that algorithm
+    there (the v2 runs read HPStream through HPStreamStableLabels alone) and, by the author's decision of
+    2026-11-20, a table calls it by the reference's name. Empty where the reference ran too: both then keep
+    their own names. An implementation variant always keeps its name."""
+    names = {a for a in present if isinstance(a, str)}
+    return {v: ref for v, ref in LABEL_VARIANTS.items() if v in names and ref not in names}
+
+
+def relabel_reports(paths, *out_dirs) -> list[Path]:
+    """Apply ``shown_names`` of the algorithms on file in ``out_dirs`` to the report files among ``paths``
+    (``REPORT_SUFFIXES``; a directory stands for the files in it): every whole-word occurrence of a
+    variant's name becomes the printed name, and an .md file gains a closing ``SHOWN_NOTE`` line saying which
+    class each printed name is. A name followed by a letter, a digit or an underscore is part of a longer
+    name (a log file's) and is left alone. An .md file that already carries the note is skipped, so the call
+    can be repeated. Returns the files it rewrote. The readers themselves, the run and window logs and the
+    manifests keep the class that ran."""
+    import re
+
+    names = shown_names(algos_on_file(*out_dirs))
+    if not names:
+        return []
+    variants = "|".join(re.escape(v) for v in sorted(names, key=len, reverse=True))
+    # a name inside a column name (avg_rank_<algo>) is rewritten; a name that goes on (<algo>__<fold>...) is not
+    pattern = re.compile(rf"(?<![A-Za-z0-9])({variants})(?![A-Za-z0-9_])")
+    note = SHOWN_NOTE + " " + "; ".join(f"`{ref}` is the class `{v}`, the only {ref} these runs hold"
+                                        for v, ref in sorted(names.items())) + "."
+    files: list[Path] = []
+    for p in map(Path, paths):
+        files += sorted(q for q in p.iterdir() if q.is_file()) if p.is_dir() else [p]
+    changed = []
+    for path in files:
+        if path.suffix not in REPORT_SUFFIXES or not path.is_file():
+            continue
+        text = path.read_text(encoding="utf-8")
+        if SHOWN_NOTE in text:
+            continue
+        new = pattern.sub(lambda m: names[m.group(1)], text)
+        if path.suffix == ".md":
+            new = new.rstrip("\n") + "\n\n" + note + "\n"
+        if new != text:
+            path.write_text(new, encoding="utf-8")
+            changed.append(path)
+    return changed
+
+
+def under_shown_names(frame, names: dict[str, str], column: str = "algo"):
+    """``frame`` with ``column`` under the names a report prints (``names``: ``shown_names``). A reader that
+    joins a table read back from a report file with rows named after the class that ran puts BOTH sides
+    through this: the join then holds whether or not ``relabel_reports`` has already rewritten that file."""
+    if not names or column not in frame:
+        return frame
+    return frame.assign(**{column: frame[column].replace(names)})
+
 #: ``config_id`` of a sweep point that reruns an online arm's incumbent with its
 #: exact parameters (``sweep.incumbent_candidates``): above every Sobol index.
 INCUMBENT_ID_BASE = 1_000_000

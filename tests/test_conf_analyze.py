@@ -592,3 +592,31 @@ def test_the_level_of_the_paired_reading_is_a_flag(tmp_path, monkeypatch):
     analyze.main()
     assert seen and set(seen) == {0.8}
     assert "level 0.8" in (out / "report" / "analysis.md").read_text()
+
+
+# --- a label variant whose reference never ran is that algorithm's own reading (plan 3 of 2026-11-20) ---
+
+V2_ALGOS = ("DenStream", "RepStream", "SOStream", "HPStreamStableLabels", "DenStreamPatchedFast")
+BOTH_ALGOS = ("DenStream", "HPStream", "RepStream", "SOStream", "HPStreamStableLabels", "DenStreamPatchedFast")
+
+
+def test_a_label_variant_is_unranked_only_beside_its_reference():
+    from conf_pipeline import _common as C
+
+    assert C.unranked_algos(V2_ALGOS) == {"DenStreamPatchedFast": "DenStream"}
+    assert C.unranked_algos(BOTH_ALGOS) == {"DenStreamPatchedFast": "DenStream", "HPStreamStableLabels": "HPStream"}
+    assert C.unranked_algos([]) == {"DenStreamPatchedFast": "DenStream"}      # an implementation variant: always
+    assert C.unranked_algos(pd.Series(["HPStreamStableLabels", None, float("nan")])) == {
+        "DenStreamPatchedFast": "DenStream"}
+
+
+def test_the_analysis_ranks_the_label_variant_on_a_dir_without_its_reference_and_not_beside_it(tmp_path):
+    from tests._split_fixture import make_out_dir
+
+    v2 = make_out_dir(tmp_path / "v2", arms=("default", "scaled_default", "confstream"), algos=V2_ALGOS)
+    assert analyze._algos(report.summary_table(v2)) == ["DenStream", "HPStreamStableLabels", "RepStream", "SOStream"]
+    both = make_out_dir(tmp_path / "both", arms=("default", "scaled_default", "confstream"), algos=BOTH_ALGOS)
+    assert analyze._algos(report.summary_table(both)) == ["DenStream", "HPStream", "RepStream", "SOStream"]
+    paths = analyze.write_analysis(v2)
+    ranks = pd.read_csv(next(p for p in paths if p.name == "ranks_confstream.csv"), index_col=0)
+    assert "HPStreamStableLabels" in ranks.columns and "DenStreamPatchedFast" not in ranks.columns

@@ -1,5 +1,6 @@
 """conf_pipeline.declared: what a reading may and may not do with the analysis declared before the runs."""
 import json
+from pathlib import Path
 
 import pytest
 
@@ -139,3 +140,16 @@ def test_a_key_the_declared_analysis_does_not_state_is_refused_by_name():
     with pytest.raises(SystemExit, match="states no equivalence.relative"):
         D.require(declared, "equivalence.relative", 0.25)
     assert D.require(declared, "equivalence.absolute", 0.05) == 0.05
+
+
+def test_a_reading_prints_the_declared_file_relative_to_the_repository_never_the_home_directory():
+    assert D.shown(D.DEFAULT) == "conf_pipeline/campaigns/declared_v2.json"
+    line = D.checked_line(D.DEFAULT)
+    assert "conf_pipeline/campaigns/declared_v2.json" in line and str(Path.home()) not in line
+    outside = Path("/somewhere/else/declared.json")
+    assert D.shown(outside) == str(outside)                         # a file outside the repository: as given
+
+
+def test_a_dir_that_names_no_declaration_says_its_values_are_those_of_its_flags():
+    assert D.UNDECLARED.startswith("NOT DECLARED")
+    assert "flags" in D.UNDECLARED and "placeholders" in D.UNDECLARED

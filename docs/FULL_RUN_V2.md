@@ -14,11 +14,12 @@ Spec: `docs/superpowers/specs/2026-11-12-full-run-v2-design.md`. Mọi thứ ch�
 
     PYTHONHASHSEED=0 python -m conf_pipeline.runall --plan conf_pipeline/campaigns/v2_all.json
 
-In 63 bước (15 bước preflight, 24 bước chạy, một lần đọc mốc k-means theo khối nguồn trước khi khoá, 12 phép đọc, 10 bước báo cáo và bước cuối là gói phát hành), bước nào đã xong và số job của từng giai đoạn. Không chạy gì.
-Trong 15 bước preflight có 12 campaign thu nhỏ và ba lần đọc thử: các so sánh chính đã khai báo trên bản thu nhỏ
+In 64 bước (16 bước preflight, 24 bước chạy, một lần đọc mốc k-means theo khối nguồn trước khi khoá, 12 phép đọc, 10 bước báo cáo và bước cuối là gói phát hành), bước nào đã xong và số job của từng giai đoạn. Không chạy gì.
+Trong 16 bước preflight có 12 campaign thu nhỏ và bốn lần đọc thử: báo cáo so sánh trên bản thu nhỏ của
+`e3_mechanism_v2` (`preflight e3 contrasts`), các so sánh chính đã khai báo trên bản thu nhỏ
 của `e3_mechanism_v2` (`preflight primary contrasts`), phép đọc tương đương (`preflight equivalence`) và phép chọn
-trên khối nguồn giữ riêng (`preflight held-out choice`) trên bản thu nhỏ của `full_v2`, hai bước sau nhận đúng các
-tham số đã khai báo của bước thật. Cả ba bước đều chặn, để phép đọc hỏng hay bị từ chối thì lộ ra trước khi khoá.
+trên khối nguồn giữ riêng (`preflight held-out choice`) trên bản thu nhỏ của `full_v2`, hai bước sau (và báo cáo so sánh) nhận đúng các
+tham số đã khai báo của bước thật. Cả bốn bước đều chặn, để phép đọc hỏng hay bị từ chối thì lộ ra trước khi khoá.
 (Lệnh này ghi các config dẫn xuất vào `conf_pipeline/out/_runall/v2_all/configs/`.)
 
 Số job (12/11/2026): `full_v2` 5 860, cộng sweep 9 207 điểm thiết kế và tối đa khoảng 7 560 incumbent, cộng
@@ -53,7 +54,7 @@ Chạy theo hai lượt, vì timeout phải được đặt từ số đo trư�
     PYTHONHASHSEED=0 python -m conf_pipeline.runall --plan conf_pipeline/campaigns/v2_all.json --workers N --execute \
         --only "$(python -c "import json;print(','.join(s['name'] for s in json.load(open('conf_pipeline/campaigns/v2_all.json'))['steps'] if s['name'].startswith(('preflight ','label reach','repeat '))))")"
 
-- Preflight chạy mọi campaign ở dạng thu nhỏ (3 000 điểm, cửa sổ 300, một seed) và đòi mọi job thành công.
+- Preflight chạy mọi campaign ở dạng thu nhỏ (3 000 điểm, cửa sổ 300, một seed) và đòi mọi job thành công; riêng bản thu nhỏ của `e3_mechanism_v2` chạy hai seed (101 và 102), vì báo cáo so sánh của nó lọc các ô trên một nửa số seed rồi đọc trên nửa còn lại.
   Đã chạy trên máy phát triển ngày 12/11/2026: 11 bước đều qua.
 - `repeat check` dừng nếu hai lần chạy của mẫu 12 job không khớp tuyệt đối.
 - Bảng mốc k-means theo khối nguồn nằm ở `conf_pipeline/out/full_v2/report/exploratory/sources/sources.md`; ngưỡng `informative_source.min_ari` được chốt từ bảng này, vì nó không dùng kết quả của thủ tục nào.
@@ -126,6 +127,8 @@ Mười hai bước đọc sau các campaign chỉ đọc kết quả, không ch
   chỉnh Holm trong từng họ. Phép đọc từ chối thư mục không được tạo dưới đúng file khai báo đó; `--exploratory`
   đọc được nhưng ghi vào `report/exploratory/`.
 
+Trong mọi bảng và báo cáo do các dòng lệnh ghi ra, `HPStreamStableLabels` được in là `HPStream` (quyết định của tác giả ngày 20/11/2026: các lần chạy v2 chỉ có HPStream ở bản nhãn ổn định này). Mỗi file `.md` có một dòng `Display names:` ở cuối nói rõ điều đó. `runs.jsonl`, `windows.jsonl`, log thành viên và manifest giữ tên lớp đã chạy; hình `.png` của `analyze` chưa được đổi tên. Các notebook gọi thẳng các hàm ghi bảng chứ không đi qua dòng lệnh, nên một notebook trỏ vào một thư mục v2 sẽ ghi lại các file này dưới tên lớp `HPStreamStableLabels`; muốn có lại tên in `HPStream` thì chạy lại dòng lệnh tương ứng sau khi notebook chạy xong.
+
 Bảng kết quả nằm ở `<thư mục kết quả>/report/followup/…`, `…/report/readings_v2/…` và
 `…/report/readings_declared/…`.
 
@@ -144,7 +147,11 @@ toán, luồng), sai số chuẩn của hiệu ghép cặp qua các lần lặp 
 theo dải nhiễu seed cũ. Mức của khoảng Student trong cả ba phép đọc này (và trong phép đọc tương đương) là
 `replicates.level` của file khai báo, kế hoạch truyền nó qua `--level`.
 
+Mỗi so sánh còn được đọc trên tập con `headroom`: các ô (thuật toán, luồng) còn chỗ cho một cơ chế thể hiện, tức là những ô mà tune liên tục (`confstream`) hơn tune đoạn đầu (`frozen_prefix`) quá `headroom.gap` và không thủ tục nào trong các so sánh của báo cáo vượt `headroom.ceiling`. Hai thủ tục được so để chọn ô và thước đo dùng khi chọn (ARI ở phần đuôi, kể cả khi so sánh được đọc bằng NMI) cũng nằm trong file khai báo, ở `headroom.anchor` và `headroom.metric`, và hai giá trị này không phải giá trị tạm. Tập con này không phải bảng cùng tên mà bước `report` vẫn ghi ở `report/headroom.csv` (hàm `headroom_table`): bảng cũ cho biết mỗi chế độ đạt được bao nhiêu phần của mức tăng từ default lên cấu hình tĩnh tốt nhất (`oracle_static`, hoặc điểm tốt nhất của lượt quét khi chưa chạy lại), còn tập con mới được ghi ở `report/contrasts/headroom.csv` và `report/contrasts/headroom_cells.csv`. Với `headroom.split = cross` (giá trị tạm), mỗi nửa lần lặp lọc ô cho nửa kia rồi hai phần đọc được gộp lại, nên không lần lặp nào được đọc trên ô do chính nó chọn. Tuy vậy, một ô chỉ được một nửa cho qua thì chỉ được đọc trên nửa còn lại, đúng nửa đã loại nó, nên không phải lần lặp nào của ô đó cũng được đọc và con số gộp hơi thấp: đây là một cách đọc thận trọng, không phải một cách đọc không chệch. Hai nửa là các vị trí chẵn và các vị trí lẻ của các seed lặp đã sắp xếp (seed của bộ tune trên luồng thật, lần sinh dữ liệu trên luồng sinh), nên chúng được cố định theo thứ tự seed trước mọi lần chạy chứ không theo một kết quả nào. Một cấu hình cố định chỉ chạy một lần thì đứng cạnh mọi lần lặp, nên nó nằm trong cả hai nửa. `headroom.csv` đếm số ô bị loại theo từng lý do, số ô được ít nhất một nửa cho qua, số ô được cả hai nửa cho qua (`n_eligible_every_half`) và số ô thực sự được đọc (`n_read`).
+
 Ở bước `full_v2 held-out choice`: đối chứng của hiệu chính, cách tính điểm huấn luyện, mẫu số nhỏ nhất, các chế độ mà bảng huấn luyện của mọi bộ chọn phải có và dải chọn lấy từ khoá `heldout_choice` của file khai báo (đều còn là giá trị tạm). Ngoài các bảng theo ARI, bước này ghi `lobo_normalised*.csv`: cùng phép đọc trên thang của từng khối giữ riêng, kèm p đổi dấu chính xác trên các khối có thang.
+
+Bước `full_v2 robustness` còn ghi `split_half_tau.csv` và `split_half_tau_summary.csv`: Kendall τ giữa hai nửa lần lặp của cùng một chế độ, lấy trung bình trên mọi cách chia đôi (cột `n_splits`), là mức để đặt cạnh τ giữa hai chế độ. Đây không phải cận trên: nó dựa trên một nửa số lần lặp nên thấp hơn độ ổn định của thứ hạng tính trên cả bộ, và trên luồng sinh hai chế độ dùng chung các lần sinh dữ liệu nên τ giữa hai chế độ có thể vượt nó. τ được tính trên mọi thuật toán, kể cả thuật toán có kết quả giống nhau ở mọi lần lặp; cột `n_varying` đếm số thuật toán có đổi. Chế độ không có lần lặp nào để so (một lần chạy cho mỗi ô, hoặc không thuật toán nào đổi giữa các lần lặp) được đếm ở cột `n_no_replicate`. Phép đọc này lấy trung bình trên mọi cách chia đôi các lần lặp, còn quy tắc `headroom` của `report --contrasts` chỉ dùng một cách chia, cố định từ trước theo thứ tự seed, vì ở đó hai nửa quyết định ô nào được đọc nên phải được đặt trước các lần chạy.
 
 Bước cuối ghi gói phát hành vào `conf_pipeline/out/release_v2/`:
 

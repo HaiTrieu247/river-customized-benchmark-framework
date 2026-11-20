@@ -75,7 +75,17 @@ DECLARED = {
         "from_window": C.tail_start(PROTOCOL["freeze_after_window"]), "folds": REAL,
         "protocol": {k: PROTOCOL[k] for k in ("h", "n_samples", "stream_scaling", "scaling_window")},
     },
-    "headroom": {"gap": 0.05, "ceiling": 0.90},
+    # the mechanism contrasts are also read on the (algorithm, stream) cells that have headroom: `anchor` (a - b,
+    # confstream - frozen_prefix) above `gap` and no arm a contrast compares above `ceiling`, both on `metric`
+    # (tail ARI, whatever measure the contrast read on the cells reports; report.HEADROOM_ANCHOR and
+    # HEADROOM_METRIC, checked by report --contrasts); `split`: the cells are filtered and read on the same
+    # replicates ("none"), filtered on every other replicate and read on the rest ("alternate"), or each half
+    # filters for the other and both readings are pooled ("cross": no replicate is read on a cell it helped to
+    # choose, but a cell only one half lets in is read on the other half alone, so the pooled mean reads low: a
+    # conservative reading, not an unbiased one); the halves are the even and the odd positions of the sorted
+    # replicate seeds, fixed by the seed numbers before any run
+    "headroom": {"gap": 0.05, "ceiling": 0.90, "split": "cross", "anchor": ["confstream", "frozen_prefix"],
+                 "metric": "ari"},
     # the held-out choice of an algorithm (selection --lobo): the selector the online-based choice is compared
     # with, how a selector's training score combines the training blocks, the smallest spread a block is put on
     # its own scale with, the regimes every selector's training panel must hold (selection.LOBO_REGIMES once
@@ -98,6 +108,10 @@ DECLARED_REF = {"file": f"conf_pipeline/campaigns/{DECLARED_FILE}",
 #: The declared arguments of the two readings checked against ``DECLARED`` beside the primary contrasts, built
 #: once: the plan hands the same list to the reading on full_v2's miniature (preflight) and on full_v2.
 LEVEL_ARGS = ["--level", str(DECLARED["replicates"]["level"])]
+#: What every step that writes the paired contrasts is handed, so that the miniature and the real dirs are read alike.
+CONTRAST_ARGS = ["--contrasts", *LEVEL_ARGS, "--headroom-gap", str(DECLARED["headroom"]["gap"]),
+                 "--headroom-ceiling", str(DECLARED["headroom"]["ceiling"]),
+                 "--headroom-split", DECLARED["headroom"]["split"]]
 EQUIVALENCE_ARGS = ["--margin", str(DECLARED["equivalence"]["absolute"]),
                     "--relative-margin", str(DECLARED["equivalence"]["relative"]),
                     "--scale-arm", DECLARED["equivalence"]["scale_arm"],
@@ -229,6 +243,11 @@ def campaigns() -> dict[str, dict]:
 #: The preflight: every campaign in miniature, first, every job required ok. A campaign never retries a
 #: failed job and refuses to resume after a code change, so a crash must be found before the long runs.
 PREFLIGHT_PROTOCOL = {"n_samples": 3000, "h": 300, "e_size": 4, "e_test": 2, "freeze_after_window": 3}
+#: The tuner seeds of a preflight miniature: one, except for ``e3_mechanism_v2``, whose contrast report splits the
+#: replicates of a cell into two halves (filter / read) under the declared ``headroom.split``: with one seed there
+#: is nothing to read, so its miniature runs two.
+PREFLIGHT_SEEDS = [101]
+PREFLIGHT_SEEDS_E3 = [101, 102]
 PREFLIGHT_FOLDS = ("covtype", "covtype_raw", "scale_drift", "scale_drift_std")
 
 
@@ -236,7 +255,7 @@ def preflight_override(name: str, cfg: dict) -> dict:
     folds = [f for f in cfg["folds"] if f in PREFLIGHT_FOLDS] or cfg["folds"][:2]
     algos = list(dict.fromkeys(a for g in cfg["groups"] for a in g["algos"]))
     over = {"name": f"preflight_{name}", "out_dir": f"{OUT}/_preflight/{name}", "folds": folds,
-            "groups": [{"name": "preflight", "algos": algos, "tuner_seeds": [101]}],
+            "groups": [{"name": "preflight", "algos": algos, "tuner_seeds": list(PREFLIGHT_SEEDS_E3 if name == "e3_mechanism_v2" else PREFLIGHT_SEEDS)}],
             "protocol": dict(PREFLIGHT_PROTOCOL),
             "operational": {"timeout_s": 1800, "workers": 16, "timeout_source": "preflight: a miniature"}}
     if "reference" in cfg:
@@ -268,6 +287,11 @@ def plan() -> dict:
             # the family (readings_declared.families_of)
             steps.append({"name": "preflight primary contrasts", "module": "conf_pipeline.readings_declared",
                           "args": ["primary", "--out-dir", f"{OUT}/_preflight/e3_mechanism_v2"]})
+            # blocking: the contrast report checks the headroom rule against the declared file and runs it once on
+            # the miniature, which has two tuner seeds so that the split reads a filtering half and a reading half
+            # (half_windows, the pooled readings of `cross`, the aggregation of the pooled rows)
+            steps.append({"name": "preflight e3 contrasts", "module": "conf_pipeline.report",
+                          "args": ["--out-dir", f"{OUT}/_preflight/e3_mechanism_v2", *CONTRAST_ARGS]})
     # blocking, before the lock: the k-means reference of every real stream under the protocol's h, cap and
     # scaling, written where robustness and the declared reading of the sources look. The file is not a
     # campaign result (campaign.guard_out_dir does not count it), so full_v2's campaign still starts in this dir.
@@ -346,7 +370,7 @@ def plan() -> dict:
     full = f"{OUT}/full_v2"
     for name, module, args in (
             ("full_v2 report", "conf_pipeline.report", ["--out-dir", full]),
-            ("full_v2 contrasts", "conf_pipeline.report", ["--out-dir", full, "--contrasts", *LEVEL_ARGS]),
+            ("full_v2 contrasts", "conf_pipeline.report", ["--out-dir", full, *CONTRAST_ARGS]),
             ("full_v2 scaling sensitivity", "conf_pipeline.report", ["--out-dir", full, "--scaling-sensitivity"]),
             ("full_v2 analysis", "conf_pipeline.analyze", ["--out-dir", full, *LEVEL_ARGS]),
             ("full_v2 robustness", "conf_pipeline.robustness", ["--out-dir", full]),
@@ -354,7 +378,7 @@ def plan() -> dict:
             ("full_v2 held-out choice", "conf_pipeline.selection", ["--out-dir", full, *HELDOUT_CHOICE_ARGS]),
             ("full_v2 figure data", "conf_pipeline.followup", ["figure", "--out-dir", full]),
             ("e3 contrasts", "conf_pipeline.report",
-             ["--out-dir", f"{OUT}/e3_mechanism_v2", "--contrasts", *LEVEL_ARGS]),
+             ["--out-dir", f"{OUT}/e3_mechanism_v2", *CONTRAST_ARGS]),
             ("quality against cost", "conf_pipeline.readings_v2",
              ["budgets", "--dirs", *[f"{tag}={budget_dir(tag)}" for tag in V.EC_GRID],
               "--out", f"{OUT}/e3_mechanism_v2"])):

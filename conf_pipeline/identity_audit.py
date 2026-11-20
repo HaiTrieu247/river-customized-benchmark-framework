@@ -549,6 +549,7 @@ def main(argv=None) -> Path | None:
     args = build_parser().parse_args(argv)
     if args.read_run:
         path = read_run(Path(args.read_run))
+        C.relabel_reports([path.parent], args.read_run)       # the folder of per_stream, per_group and the .md
         print(path, flush=True)
         return path
     if not args.out:

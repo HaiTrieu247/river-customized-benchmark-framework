@@ -937,6 +937,253 @@ def test_the_contrast_report_prints_replicate_verdicts_per_algorithm_effects_and
     assert "descriptive and unadjusted for the number of cells" in md
 
 
+def test_the_contrast_report_says_where_the_level_of_the_interval_comes_from(tmp_path):
+    from tests._split_fixture import make_out_dir
+
+    out = make_out_dir(tmp_path / "o", arms=("default", "scaled_default", "confstream", "frozen_prefix"))
+    report.write_contrasts(out)
+    md = (out / "report" / "contrasts" / "contrasts.md").read_text()
+    assert "the declared `replicates.level`" in md and "a conventional default" not in md
+
+
+# --- the mechanism contrasts on the cells that have headroom (plan 3 of 2026-11-20) ---------------------
+
+def _mech(values, seeds=(101, 102, 103, 104), fold="covtype"):
+    """Tail windows 20 and 21 of DBSTREAM on one stream: ``values``: arm -> the reading of every seed in order."""
+    rows = [("DBSTREAM", fold, arm, s, None, None, w, v) for arm, vs in values.items()
+            for s, v in zip(seeds, vs) for w in (20, 21)]
+    return rows
+
+
+def test_a_cell_has_headroom_when_continued_tuning_beats_prefix_tuning_and_no_procedure_is_at_the_ceiling():
+    tw = _tw(_mech({"confstream": [0.60] * 4, "frozen_prefix": [0.40] * 4, "frozen_ensemble": [0.50] * 4})
+             + _mech({"confstream": [0.42] * 4, "frozen_prefix": [0.40] * 4, "frozen_ensemble": [0.41] * 4}, fold="kdd99")
+             + _mech({"confstream": [0.99] * 4, "frozen_prefix": [0.70] * 4, "frozen_ensemble": [0.95] * 4}, fold="shuttle")
+             + _mech({"confstream": [0.50] * 4}, fold="electricity"))
+    h = AS.headroom_cells(tw, "lag_ari_win", gap=0.05, ceiling=0.90,
+                          arms=["confstream", "frozen_prefix", "frozen_ensemble"]).set_index("fold")
+    assert bool(h.loc["covtype", "eligible"]) and h.loc["covtype", "gap"] == pytest.approx(0.20)
+    assert h.loc["covtype", "top_arm"] == "confstream" and h.loc["covtype", "top_value"] == pytest.approx(0.60)
+    assert not bool(h.loc["kdd99", "eligible"]) and h.loc["kdd99", "reason"].startswith("gap 0.020 not above 0.05")
+    assert not bool(h.loc["shuttle", "eligible"]) and h.loc["shuttle", "reason"].startswith("confstream at 0.990 above 0.9")
+    assert not bool(h.loc["electricity", "eligible"]) and h.loc["electricity", "reason"] == "no reading of frozen_prefix"
+
+
+def test_the_replicates_split_into_a_half_that_filters_and_a_half_that_is_read():
+    tw = _tw(_mech({"confstream": [0.6] * 4, "frozen_prefix": [0.4] * 4})
+             + [("DBSTREAM", "covtype", "default", None, None, None, w, 0.1) for w in (20, 21)])
+    filt, read, every = AS.replicate_halves(tw)
+    assert (filt, read, every) == ({101, 103}, {102, 104}, {101, 102, 103, 104})
+    half = AS.half_windows(tw, read, every)
+    assert set(half.loc[half["arm"] == "confstream", "seed"]) == {102, 104}
+    assert len(half[half["arm"] == "default"]) == 2                    # a fixed run made once stays in both halves
+
+
+def _headroom_dir(tmp_path, split_seeds=(101, 102, 103, 104), extra=None):
+    """covtype: a clear gain on every seed. kdd99: the gain is there on seeds 101 and 103 only, so a filter on
+    those two lets the cell in while the other two, read alone, show nothing. ``extra``: more cells of
+    DBSTREAM, fold -> {arm: {seed: reading}} (seed None for a fixed run made once)."""
+    out = tmp_path / "e3_mechanism_v2"
+    cov = {"confstream": [0.60] * 4, "frozen_prefix": [0.40] * 4, "frozen_ensemble": [0.50] * 4}
+    kdd = {"confstream": [0.60, 0.40, 0.60, 0.40], "frozen_prefix": [0.40] * 4, "frozen_ensemble": [0.40] * 4}
+    cells = {fold: {arm: dict(zip(split_seeds, vs)) for arm, vs in values.items()}
+             for fold, values in (("covtype", cov), ("kdd99", kdd))}
+    runs, windows = [], []
+    for fold, values in {**cells, **(extra or {})}.items():
+        for arm, by_seed in values.items():
+            for s, v in by_seed.items():
+                runs.append(_run("DBSTREAM", arm, s, fold=fold, model_seed=None, tail_from=20))
+                windows += [_window("DBSTREAM", arm, s, w, fold=fold, model_seed=None, lag_ari_win=v) for w in (20, 21)]
+    _write_jsonl(out / "runs.jsonl", runs)
+    _write_jsonl(out / "windows.jsonl", windows)
+    return out
+
+
+def test_the_headroom_subset_reads_only_the_eligible_cells_and_counts_the_others(tmp_path):
+    out = _headroom_dir(tmp_path)
+    t = report.contrast_tables(out, n_boot=50, headroom={"gap": 0.05, "ceiling": 0.90, "split": "none"})
+    cells = t["cells"].query("contrast == 'frozen_ensemble-frozen_prefix' and metric == 'ari'")
+    assert set(cells.query("subset == 'all'")["fold"]) == {"covtype", "kdd99"}
+    assert set(cells.query("subset == 'headroom'")["fold"]) == {"covtype", "kdd99"}   # kdd99's mean gap is 0.10
+    (s,) = t["headroom"].query("group == 'real'").to_dict("records")
+    assert (s["n_cells"], s["n_eligible"], s["n_excluded_gap"], s["n_excluded_ceiling"]) == (2, 2, 0, 0)
+    assert s["split"] == "none"
+    assert "headroom" not in set(report.contrast_tables(out, n_boot=50)["cells"]["subset"])     # not asked for
+
+
+def test_with_a_split_the_cell_is_filtered_on_one_half_of_the_replicates_and_read_on_the_other(tmp_path):
+    out = _headroom_dir(tmp_path)
+    t = report.contrast_tables(out, n_boot=50, headroom={"gap": 0.05, "ceiling": 0.90, "split": "alternate"})
+    h = t["headroom_cells"].set_index("fold")
+    assert bool(h.loc["kdd99", "eligible"]) and h.loc["kdd99", "gap"] == pytest.approx(0.20)   # seeds 101 and 103
+    cells = t["cells"].query("contrast == 'confstream-frozen_prefix' and metric == 'ari' and subset == 'headroom'")
+    kdd = cells.set_index("fold").loc["kdd99"]
+    assert kdd["delta"] == pytest.approx(0.0) and kdd["n_replicates"] == 2                    # seeds 102 and 104
+    cov = cells.set_index("fold").loc["covtype"]
+    assert cov["delta"] == pytest.approx(0.20) and cov["n_replicates"] == 2
+    every = t["cells"].query("contrast == 'confstream-frozen_prefix' and metric == 'ari' and subset == 'all'")
+    assert every.set_index("fold").loc["kdd99", "n_replicates"] == 4                         # the full reading stays
+    (s,) = t["headroom"].query("group == 'real'").to_dict("records")
+    assert (s["split"], s["n_replicates_a"], s["n_replicates_b"]) == ("alternate", 2, 2)
+
+
+def test_with_a_cross_split_each_half_filters_for_the_other_and_every_seed_is_read_out_of_sample(tmp_path):
+    out = _headroom_dir(tmp_path)
+    t = report.contrast_tables(out, n_boot=50, headroom={"gap": 0.05, "ceiling": 0.90, "split": "cross"})
+    h = t["headroom_cells"].set_index(["fold", "filter_half"])
+    assert bool(h.loc[("covtype", "a"), "eligible"]) and bool(h.loc[("covtype", "b"), "eligible"])
+    assert bool(h.loc[("kdd99", "a"), "eligible"]) and not bool(h.loc[("kdd99", "b"), "eligible"])
+    cells = t["cells"].query("contrast == 'confstream-frozen_prefix' and metric == 'ari' and subset == 'headroom'")
+    cells = cells.set_index("fold")
+    assert cells.loc["covtype", "n_replicates"] == 4 and cells.loc["covtype", "delta"] == pytest.approx(0.20)
+    # kdd99 passes on seeds 101 and 103 only, so only seeds 102 and 104 are read there, and they show no gain
+    assert cells.loc["kdd99", "n_replicates"] == 2 and cells.loc["kdd99", "delta"] == pytest.approx(0.0)
+    (s,) = t["headroom"].query("group == 'real'").to_dict("records")
+    assert (s["split"], s["n_cells"], s["n_eligible"], s["n_eligible_every_half"]) == ("cross", 2, 2, 1)
+
+
+def test_a_cell_with_one_replicate_cannot_be_split_and_is_left_out_with_the_reason(tmp_path):
+    out = _headroom_dir(tmp_path, split_seeds=(101,))
+    for split in ("alternate", "cross"):
+        t = report.contrast_tables(out, n_boot=50, headroom={"gap": 0.05, "ceiling": 0.90, "split": split})
+        assert not t["headroom_cells"]["eligible"].any(), split
+        assert set(t["headroom_cells"]["reason"]) == {"no replicate left to read after the split"}, split
+        assert "headroom" not in set(t["cells"]["subset"]), split
+        (s,) = t["headroom"].query("group == 'real'").to_dict("records")
+        assert (s["n_cells"], s["n_eligible"], s["n_excluded_other"]) == (2, 0, 2), split
+
+
+#: shuttle ran on seeds 101 and 103 only: both sit at the even positions of the dir's seeds 101..104, so the
+#: half that filters first holds every replicate of it and the other half none.
+ONE_HALF = {"shuttle": {"confstream": {101: 0.60, 103: 0.60}, "frozen_prefix": {101: 0.40, 103: 0.40},
+                        "frozen_ensemble": {101: 0.50, 103: 0.50}}}
+
+
+def test_under_cross_a_cell_whose_replicates_all_fall_in_one_half_is_let_in_by_it_and_never_read(tmp_path):
+    out = _headroom_dir(tmp_path, extra=ONE_HALF)
+    t = report.contrast_tables(out, n_boot=50, headroom={"gap": 0.05, "ceiling": 0.90, "split": "cross"})
+    h = t["headroom_cells"].query("fold == 'shuttle'")
+    assert list(h["filter_half"]) == ["a"] and bool(h["eligible"].iloc[0])     # half b has no row of it at all
+    sub = t["pairs"].query("subset == 'headroom'")
+    assert "shuttle" not in set(sub["fold"]) and set(sub["fold"]) == {"covtype", "kdd99"}
+    (s,) = t["headroom"].query("group == 'real'").to_dict("records")
+    # covtype passes both halves; kdd99 passes half a and is read on half b; shuttle passes half a, read on nothing
+    assert (s["n_cells"], s["n_eligible"], s["n_eligible_every_half"], s["n_read"]) == (3, 3, 1, 2)
+
+
+def test_under_cross_a_fixed_arm_run_once_sits_in_both_halves(tmp_path):
+    """The full_v2 layout: ``scaled_default`` runs once, with no tuner seed, beside online arms on four seeds."""
+    seeds = (101, 102, 103, 104)
+    extra = {"electricity": {"confstream": dict(zip(seeds, (0.60, 0.62, 0.64, 0.66))),
+                             "frozen_prefix": dict.fromkeys(seeds, 0.40), "scaled_default": {None: 0.50}},
+             "shuttle": {"confstream": dict.fromkeys(seeds, 0.60), "frozen_prefix": dict.fromkeys(seeds, 0.40),
+                         "scaled_default": {None: 0.95}}}
+    out = _headroom_dir(tmp_path, extra=extra)
+    t = report.contrast_tables(out, n_boot=50, headroom={"gap": 0.05, "ceiling": 0.90, "split": "cross"})
+    h = t["headroom_cells"].set_index(["fold", "filter_half"])
+    # the run made once is in the ceiling check of both halves
+    assert h.loc[("shuttle", "a"), "reason"] == h.loc[("shuttle", "b"), "reason"] == "scaled_default at 0.950 above 0.9"
+    assert bool(h.loc[("electricity", "a"), "eligible"]) and bool(h.loc[("electricity", "b"), "eligible"])
+    rows = t["pairs"].query("subset == 'headroom' and contrast == 'confstream-scaled_default' and metric == 'ari' "
+                            "and fold == 'electricity'")
+    # half a (101, 103) lets the cell in for half b and half b (102, 104) for half a; the fixed run (0.50) stands
+    # beside every replicate of both: 0.60 - 0.50, 0.62 - 0.50, 0.64 - 0.50, 0.66 - 0.50
+    assert dict(zip(rows["replicate"].map(int), rows["delta"])) == pytest.approx(
+        {101: 0.10, 102: 0.12, 103: 0.14, 104: 0.16})
+    assert rows["broadcast"].all()
+    cell = t["cells"].query("subset == 'headroom' and contrast == 'confstream-scaled_default' and metric == 'ari' "
+                            "and fold == 'electricity'").iloc[0]
+    assert cell["n_replicates"] == 4 and cell["delta"] == pytest.approx(0.13)
+    assert "shuttle" not in set(t["pairs"].query("subset == 'headroom'")["fold"])
+
+
+def test_the_headroom_summary_counts_the_cells_let_in_by_both_halves_and_those_read(tmp_path):
+    # electricity: no gain on any seed
+    extra = {**ONE_HALF, "electricity": {"confstream": dict.fromkeys((101, 102, 103, 104), 0.41),
+                                         "frozen_prefix": dict.fromkeys((101, 102, 103, 104), 0.40)}}
+    out = _headroom_dir(tmp_path, extra=extra)
+    rep = out / "report" / "contrasts"
+    report.write_contrasts(out, headroom={"gap": 0.05, "ceiling": 0.90, "split": "cross"})
+    hs = pd.read_csv(rep / "headroom.csv")
+    assert list(hs.columns) == report.HEADROOM_SUMMARY_COLS
+    cols = report.HEADROOM_SUMMARY_COLS
+    assert cols.index("n_read") == cols.index("n_eligible_every_half") + 1
+    md = (rep / "contrasts.md").read_text(encoding="utf-8")
+    # covtype in both halves, kdd99 in half a and read on half b, shuttle in half a and read on nothing
+    assert "Of 4 cells, 3 are let in by at least one half (1 by both) and 2 are read; 1 are out for the gap and " \
+           "0 for the ceiling." in md
+    assert "conservative, not unbiased" in md
+    assert "(confstream, frozen_ensemble, frozen_prefix)" in md and "`oracle_static`" in md
+    assert "`scaled_default-default` is not read on the subset" in md
+    report.write_contrasts(out, headroom={"gap": 0.05, "ceiling": 0.90, "split": "none"})
+    md = (rep / "contrasts.md").read_text(encoding="utf-8")
+    assert "Of 4 cells, 3 have headroom and 3 are read; 1 are out for the gap and 0 for the ceiling." in md
+
+
+def test_the_contrast_command_takes_the_declared_headroom_rule_and_refuses_another(tmp_path):
+    import json
+    import subprocess
+    import sys
+
+    from conf_pipeline import _common as C
+    from conf_pipeline import declared as D
+
+    out = _headroom_dir(tmp_path)
+    path = tmp_path / "declared.json"
+    path.write_text(json.dumps({"schema": 1, "placeholders": ["headroom"], "families": [],
+                                "replicates": {"level": 0.95},
+                                "headroom": {"gap": 0.05, "ceiling": 0.90, "split": "cross",
+                                             "anchor": ["confstream", "frozen_prefix"], "metric": "ari"}}),
+                    encoding="utf-8")
+    (out / "campaign").mkdir()
+    (out / "campaign" / "manifest.json").write_text(json.dumps(
+        {"config": {"declared_analysis": {"file": "declared.json", "sha256": D.sha256_of(path)}}}), encoding="utf-8")
+    with pytest.raises(SystemExit, match="headroom.gap = 0.2"):
+        report.main(["--out-dir", str(out), "--contrasts", "--declared", str(path), "--headroom-gap", "0.2"])
+    assert not (out / "report").exists()
+    # run as the plan runs it; the declared values are taken when no flag names them
+    done = subprocess.run([sys.executable, "-m", "conf_pipeline.report", "--out-dir", str(out), "--contrasts",
+                           "--declared", str(path)], cwd=C.REPO_ROOT, capture_output=True, text=True,
+                          env={**__import__("os").environ, "PYTHONHASHSEED": "0"})
+    assert done.returncode == 0, done.stderr
+    rep = out / "report" / "contrasts"
+    assert set(pd.read_csv(rep / "headroom.csv")["split"]) == {"cross"}
+    lines = (rep / "contrasts.md").read_text(encoding="utf-8").splitlines()
+    assert lines[2].startswith("PLACEHOLDERS NOT DECIDED: headroom") and lines[3].startswith("DECLARED:")
+    assert "**Headroom.**" in "\n".join(lines)
+    with pytest.raises(SystemExit, match="together"):                 # an undeclared rule is given whole or not at all
+        report.main(["--out-dir", str(out), "--contrasts", "--declared", str(path), "--headroom-gap", "0.2",
+                     "--exploratory"])
+    report.main(["--out-dir", str(out), "--contrasts", "--declared", str(path), "--headroom-gap", "0.2",
+                 "--headroom-ceiling", "0.9", "--headroom-split", "none", "--exploratory"])
+    assert (out / "report" / "exploratory" / "contrasts" / "contrasts.md").read_text(encoding="utf-8").splitlines()[2] \
+        .startswith("EXPLORATORY")
+
+
+@pytest.mark.parametrize("key, other, shown", [("anchor", ["confstream", "frozen_ensemble"], "frozen_ensemble"),
+                                               ("metric", "nmi", "nmi")])
+def test_the_contrast_command_refuses_a_declared_headroom_rule_on_another_anchor_or_measure(tmp_path, key, other,
+                                                                                            shown):
+    from conf_pipeline import declared as D
+
+    out = _headroom_dir(tmp_path)
+    path = tmp_path / "declared.json"
+    rule = {"gap": 0.05, "ceiling": 0.90, "split": "cross", "anchor": ["confstream", "frozen_prefix"], "metric": "ari"}
+    path.write_text(json.dumps({"schema": 1, "placeholders": ["headroom"], "families": [],
+                                "replicates": {"level": 0.95}, "headroom": {**rule, key: other}}), encoding="utf-8")
+    (out / "campaign").mkdir()
+    (out / "campaign" / "manifest.json").write_text(json.dumps(
+        {"config": {"declared_analysis": {"file": "declared.json", "sha256": D.sha256_of(path)}}}), encoding="utf-8")
+    assert (list(report.HEADROOM_ANCHOR), report.HEADROOM_METRIC) == (rule["anchor"], rule["metric"])
+    with pytest.raises(SystemExit, match=f"headroom.{key} = .* the declared analysis says .*{shown}"):
+        report.main(["--out-dir", str(out), "--contrasts", "--declared", str(path)])
+    assert not (out / "report").exists()
+    report.main(["--out-dir", str(out), "--contrasts", "--declared", str(path), "--headroom-gap", "0.05",
+                 "--headroom-ceiling", "0.9", "--headroom-split", "cross", "--exploratory"])
+    md = (out / "report" / "exploratory" / "contrasts" / "contrasts.md").read_text(encoding="utf-8")
+    assert md.splitlines()[2].startswith("EXPLORATORY") and "**Headroom.**" in md
+
+
 def test_contrasts_end_to_end_on_a_split_dir_with_failures_and_coverage(tmp_path):
     from tests._split_fixture import make_out_dir
 

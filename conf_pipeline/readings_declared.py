@@ -233,7 +233,7 @@ def notes_for(declared: dict, path: Path, sha256: str, exploratory: bool) -> lis
     yet."""
     notes = D.head_lines(declared, exploratory)
     notes.append(f"The primary contrasts declared before the runs, one value per source block. Declared file: "
-                 f"{path} (SHA-256 {sha256}).")
+                 f"{D.shown(path)} (SHA-256 {sha256}).")
     notes += [f"family {fam['name']}: alternative {fam['alternative']}, alpha {fam['alpha']}"
               for fam in declared.get("families", [])]
     notes += ["`p`: exact sign-flip test under the family's alternative; `p_min`: the smallest p this number of "
@@ -288,7 +288,7 @@ def notes_sources(declared: dict, path: Path, sha256: str, exploratory: bool, co
               else {"kmeans": "batch k-means"}.get(rule["method"], rule["method"]))
     rep = rule["representation"]
     notes = D.head_lines(declared, exploratory) + [
-        f"How far the class labels of each real source block can be reached. Declared file: {path} (SHA-256 "
+        f"How far the class labels of each real source block can be reached. Declared file: {D.shown(path)} (SHA-256 "
         f"{sha256}).",
         f"Per stream: the mean window ARI of {method} (given the window's true number of classes) on the "
         f"{rep} features ({REPRESENTATION_WORDS.get(rep, rep)}), from window {int(rule['from_window'])} on, the "
@@ -376,7 +376,9 @@ def main(argv=None) -> None:
         tables = cmd_sources(a.out_dir, declared)
         code = {k: tables["summary"].iloc[0][k] for k in ("label_reach_code", "runs_code", "code_matches_runs")}
         notes = notes_sources(declared, path, sha, a.exploratory, code=code)
-    print(_save(a.out_dir, a.command, tables, notes, a.exploratory))
+    rep = _save(a.out_dir, a.command, tables, notes, a.exploratory)
+    C.relabel_reports([rep], a.out_dir)
+    print(rep)
 
 
 if __name__ == "__main__":

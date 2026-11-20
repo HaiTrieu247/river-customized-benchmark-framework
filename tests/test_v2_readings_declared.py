@@ -442,3 +442,16 @@ def test_run_as_a_module_the_way_the_plan_does_the_sources_step_reports_a_missin
                            str(tmp_path / "empty"), "--declared", str(path), "--exploratory"],
                           cwd=C.REPO_ROOT, env={**os.environ, "PYTHONHASHSEED": "0"}, capture_output=True, text=True)
     assert done.returncode != 0 and "label_reach.jsonl" in done.stderr
+
+
+def test_the_notes_of_both_readings_print_the_declared_file_relative_to_the_repository():
+    from pathlib import Path
+
+    from conf_pipeline import declared as D
+
+    primary = "\n".join(RD.notes_for({"placeholders": [], "families": [FAM]}, D.DEFAULT, "f" * 64, exploratory=False))
+    sources = "\n".join(RD.notes_sources({"placeholders": [], "informative_source": RULE}, D.DEFAULT, "f" * 64,
+                                         exploratory=False))
+    for text in (primary, sources):
+        assert "Declared file: conf_pipeline/campaigns/declared_v2.json" in text
+        assert str(Path.home()) not in text

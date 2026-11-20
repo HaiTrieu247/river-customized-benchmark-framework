@@ -123,13 +123,15 @@ def _table(df: pd.DataFrame | None, cols=None, digits: int = 3) -> str:
 
 def _ok_runs(out_dir: Path, protocol: bool = True) -> pd.DataFrame:
     """The current ``ok`` run rows (``report.current_runs``: deployable arms only), without the
-    implementation and label variants unless ``protocol`` is False."""
+    algorithms the dir does not rank (``_common.unranked_algos``: the implementation variants, and a label
+    variant beside its reference) unless ``protocol`` is False."""
     runs = report.current_runs(out_dir)
     if runs.empty:
         return runs
+    unranked = C.unranked_algos(runs["algo"])          # decided on every run of the dir, whatever its status
     runs = runs[runs["status"] == "ok"]
     if protocol:
-        runs = runs[~runs["algo"].isin(list(C.variant_algos()))]
+        runs = runs[~runs["algo"].isin(list(unranked))]
     return runs.reset_index(drop=True)
 
 
@@ -923,13 +925,14 @@ def survivor_summary(e: pd.DataFrame, wins: pd.DataFrame) -> pd.DataFrame:
         return pd.DataFrame(rows)
     e = e.assign(group=[C.stream_group(f) for f in e["fold"]])
     wins = wins.assign(group=[C.stream_group(f) for f in wins["fold"]])
+    unranked = C.unranked_algos(e["algo"])
     for region in ("all", "tail"):
         er = e if region == "all" else e[e["tail"]]
         wr = wins if region == "all" else wins[wins["tail"]]
         for arm in sorted(set(er["arm"])):
             ea, wa = er[er["arm"] == arm], wr[wr["arm"] == arm]
-            proto = ~ea["algo"].isin(list(C.variant_algos()))
-            wproto = ~wa["algo"].isin(list(C.variant_algos()))
+            proto = ~ea["algo"].isin(list(unranked))
+            wproto = ~wa["algo"].isin(list(unranked))
             units = [("group", g, ea[proto] if g == R.ALL else ea[proto & (ea["group"] == g)],
                       wa[wproto] if g == R.ALL else wa[wproto & (wa["group"] == g)]) for g in (*C.STREAM_GROUPS, R.ALL)]
             units += [("algo", a, ga, wa[wa["algo"] == a]) for a, ga in ea.groupby("algo")]
@@ -938,7 +941,7 @@ def survivor_summary(e: pd.DataFrame, wins: pd.DataFrame) -> pd.DataFrame:
                     continue
                 n = len(sub)
                 row = {"region": region, "arm": arm, "level": level, "unit": unit,
-                       "variant": unit in C.variant_algos(), "n_windows": len(ws), "n_eligible": n}
+                       "variant": unit in unranked, "n_windows": len(ws), "n_eligible": n}
                 for c in CATEGORIES:
                     row[f"share_{c}"] = float((sub["category"] == c).sum() / n)
                 row["share_decided_after_t"] = float(sub["category"].map(CATEGORIES).eq("decision after t").sum() / n)
@@ -1112,7 +1115,7 @@ def recovery_rows(windows: pd.DataFrame, sweep_win: pd.DataFrame, bounds: dict, 
     every reading (the run's, the sweep's level, the segment means), so a delay is at least 1 there."""
     cols = ["algo", "fold", "arm", "seed", "boundary", "tw", "next", "straddles", "level", "pre", "rec_static",
             "rec_pre", "shortfall", "n_segment_windows"]
-    win = windows[windows["fold"].isin(list(bounds)) & ~windows["algo"].isin(list(C.variant_algos()))]
+    win = windows[windows["fold"].isin(list(bounds)) & ~windows["algo"].isin(list(C.unranked_algos(windows["algo"])))]
     if win.empty:
         return pd.DataFrame(columns=cols)
     excluded = {f: {tw for _, tw, s in b if s} if drop_straddling else set() for f, b in bounds.items()}
@@ -1483,13 +1486,14 @@ def window_feasibility(m: pd.DataFrame) -> pd.DataFrame:
 
 
 def feasibility_summary(m: pd.DataFrame, w: pd.DataFrame) -> pd.DataFrame:
+    unranked = C.unranked_algos(w["algo"])
     rows = []
     for (arm, algo), g in w.groupby(["arm", "algo"]):
         mm = m[(m["arm"] == arm) & (m["algo"] == algo)]
         shed = g["n_shed_logged"] > 0
         agree = mm["replayed"] == mm["logged"].where(mm["logged"] != "infeasible, no reason", "?")
         mism = mm[~agree]
-        rows.append({"arm": arm, "algo": algo, "variant": algo in C.variant_algos(), "n_windows": len(g),
+        rows.append({"arm": arm, "algo": algo, "variant": algo in unranked, "n_windows": len(g),
                      "n_member_windows": len(mm),
                      "replay_agreement": float(agree.mean()) if len(mm) else np.nan,
                      "n_mismatch": len(mism), "n_mismatch_near_threshold": int(mism["near_threshold"].sum()),
@@ -1560,7 +1564,10 @@ def cmd_post_freeze(out_dir: Path, starts=None, n_boot: int = N_BOOT, boot_seed:
                                                   "confstream - frozen_prefix": "confstream - frozen_prefix",
                                                   "confstream - reference": "confstream - oracle_static"}))
         mine = con[(con["subset"] == "all runs") & (con["start"] == specs[0][0])]
-        j = mine.merge(p, on=["contrast", "unit", "group", "algo"], suffixes=("", "_pub"))
+        # the published table may already print HPStream for the class that ran (_common.relabel_reports)
+        names = C.shown_names(C.algos_on_file(out_dir))
+        j = C.under_shown_names(mine, names).merge(C.under_shown_names(p, names),
+                                                   on=["contrast", "unit", "group", "algo"], suffixes=("", "_pub"))
         check.append({"check": f"contrasts on {specs[0][0]} vs report/robustness/unit_statistics.csv (point, low, high)",
                       "n": len(j), "max_abs_diff": float(np.nanmax(np.abs(np.concatenate([
                           (j[c] - j[f"{c}_pub"]).to_numpy(dtype=float) for c in ("point", "low", "high")]))))
@@ -1773,11 +1780,12 @@ def cmd_lagged_validity(out_dir: Path, min_spread: float = MIN_SPREAD, min_membe
     p["age_bin"] = [_bin_label(v, AGE_BINS, "int") for v in p["age"]]
     p["micro_bin"] = [_bin_label(v, MICRO_BINS, "int") for v in p["n_micro_clusters"]]
     p["sentinel_bin"] = [_bin_label(v, SENTINEL_BINS, "share") for v in p["sentinel_share"]]
-    proto = ~p["algo"].isin(list(C.variant_algos()))
+    unranked = C.unranked_algos(p["algo"])
+    proto = ~p["algo"].isin(list(unranked))
     rhos = window_rhos(p, min_spread, min_members)
     groups, cells_all = [], []
     for region in ("tail", "all"):
-        cells = rho_cells(rhos[~rhos["algo"].isin(list(C.variant_algos()))], region)
+        cells = rho_cells(rhos[~rhos["algo"].isin(list(unranked))], region)
         cells_all.append(cells)
         for (arm, stat), c in cells.groupby(["arm", "statistic"]):
             for unit in R.UNITS:
@@ -2017,9 +2025,16 @@ def cmd_equivalence(out_dir: Path, margin: float = MARGIN, n_boot: int = N_BOOT,
 def cmd_figure(out_dir: Path, published_dir: Path = PAPER_DAT) -> list[Path]:
     rep = followup_dir(out_dir, "figure")
     curves = report.curves(out_dir)
+    # the label variant joins the protocol algorithms only where its reference never ran (_common.shown_names)
+    algos = [*C.ALGOS, *C.shown_names(C.algos_on_file(out_dir))]
+    held = {a for fold in FIGURE_FOLDS if fold in curves for a in curves[fold]["algo"]}
+    averaged = [a for a in algos if a in held]
+    which = (f"the eight protocol algorithms ({', '.join(C.ALGOS)})" if averaged == list(C.ALGOS) else
+             f"the {len(averaged)} of the eight protocol algorithms that this dir holds "
+             f"({', '.join(averaged) or 'none'})")
     rows, written = [], []
     for fold in FIGURE_FOLDS:
-        p = figure_data(curves, fold)
+        p = figure_data(curves, fold, algos)
         if p is None:
             rows.append({"file": f"f3_{fold}.dat", "column": "(file)", "note": f"no window rows of {fold}"})
             continue
@@ -2031,7 +2046,7 @@ def cmd_figure(out_dir: Path, published_dir: Path = PAPER_DAT) -> list[Path]:
     lines = _header(out_dir, "figure") + [
         "## What is read", "",
         "`make_dat.py`'s Figure 1 data (F3): `report.curves` over `windows.jsonl` (per algorithm, arm and window, the "
-        f"mean lagged ARI over seeds), then per window the mean over the eight protocol algorithms ({', '.join(C.ALGOS)}) "
+        f"mean lagged ARI over seeds), then per window the mean over {which} "
         f"of each arm ({', '.join(FIGURE_ARMS)}), for {', '.join(FIGURE_FOLDS)}; written as `make_dat.py` wrote it "
         "(space-separated, 4 decimals) into this directory only. Compared with "
         f"`{published_dir}` (never overwritten): per column the rows in both and the largest absolute difference "
@@ -2278,6 +2293,7 @@ def main(argv=None) -> None:
         paths = cmd_feasibility(out, a.workers)
     else:
         paths = cmd_substitute(out, a.variant, a.band, a.top_k)
+    C.relabel_reports(paths, out)
     for p in paths:
         print(p)
 

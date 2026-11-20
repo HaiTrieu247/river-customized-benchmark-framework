@@ -607,7 +607,7 @@ def test_the_block_scale_and_the_held_out_choice_read_the_campaigns_algorithms(t
     norm = pd.read_csv(out / "report" / "lobo" / "lobo_normalised.csv")
     real = scales[scales["group"] == "real"]
     assert len(real) and set(real["n_algorithms"]) == {4} == set(norm["n_candidates"])
-    assert set(real["algorithms"]) == {"DenStream;HPStreamStableLabels;RepStream;SOStream"}
+    assert set(real["algorithms"]) == {"DenStream;HPStream;RepStream;SOStream"}  # a report file prints HPStream for the label variant that stands for it (_common.shown_names)
     md = (out / "report" / "followup" / "equivalence" / "equivalence.md").read_text(encoding="utf-8")
     assert "the campaign's algorithms" in md and "`algorithms`" in md
     assert "the campaign's algorithms" in (out / "report" / "lobo" / "lobo.md").read_text()
@@ -640,6 +640,51 @@ def test_figure_regenerates_the_dat_files_and_compares_them(tmp_path):
     assert (s["max_abs_diff"] <= 5e-5).all()
     assert (tmp_path / "report" / "followup" / "figure" / "f3_k_drift.dat").exists()
     assert (pub / "f3_k_drift.dat").read_text() == text  # the published file is never overwritten
+
+
+def _figure_dir(root, bias):
+    """Run and window rows of every algorithm of ``bias`` (algo -> shift of its ARI) on the figure's folds."""
+    runs, wins = [], []
+    for fold in F.FIGURE_FOLDS:
+        for algo, b in bias.items():
+            for arm, a in zip(F.FIGURE_ARMS, (0.1, 0.5, 0.4, 0.6)):
+                for seed in (1, 2):
+                    runs.append(_run(algo, fold, arm, seed))
+                    wins += [_win(algo, fold, arm, seed, w, a + b + 0.01 * w) for w in range(1, 6)]
+    _write(root / "runs.jsonl", runs)
+    _write(root / "windows.jsonl", wins)
+    (root / "paper").mkdir()
+    return root
+
+
+def _figure_curve(out):
+    F.main(["figure", "--out-dir", str(out), "--published-dir", str(out / "paper")])
+    rep = out / "report" / "followup" / "figure"
+    dat = pd.read_csv(rep / "f3_k_drift.dat", sep=r"\s+").set_index("window")
+    return dat.loc[2, "confstream"], (rep / "figure.md").read_text(encoding="utf-8")
+
+
+def test_the_figure_averages_the_label_variant_where_its_reference_never_ran(tmp_path):
+    """A v2 dir runs HPStreamStableLabels and no HPStream: Figure 1 is the mean over the four ranked algorithms,
+    the variant among them, and the implementation variant stays out."""
+    bias = {"DenStream": 0.0, "RepStream": 0.1, "SOStream": 0.2, "HPStreamStableLabels": 0.4,
+            "DenStreamPatchedFast": 0.9}
+    value, md = _figure_curve(_figure_dir(tmp_path / "v2", bias))
+    assert value == pytest.approx(0.5 + 0.02 + (0.0 + 0.1 + 0.2 + 0.4) / 4, abs=1e-4)
+    assert value != pytest.approx(0.5 + 0.02 + (0.0 + 0.1 + 0.2) / 3, abs=1e-3)          # not without the variant
+    assert value != pytest.approx(0.5 + 0.02 + sum(bias.values()) / 5, abs=1e-3)        # nor with the fast DenStream
+    assert "the mean over the 4 of the eight protocol algorithms that this dir holds " \
+           "(DenStream, RepStream, SOStream, HPStream) of each arm" in md
+    assert "DenStreamPatchedFast" not in md
+
+
+def test_the_figure_averages_the_protocol_algorithms_where_the_reference_ran(tmp_path):
+    """A dir holding HPStream beside its label variant reads as before: the mean over ``C.ALGOS``, and the
+    sentence that names them is today's."""
+    bias = {**{a: 0.01 * i for i, a in enumerate(C.ALGOS)}, "HPStreamStableLabels": 0.9}
+    value, md = _figure_curve(_figure_dir(tmp_path / "both", bias))
+    assert value == pytest.approx(0.5 + 0.02 + sum(0.01 * i for i in range(len(C.ALGOS))) / len(C.ALGOS), abs=1e-4)
+    assert f"then per window the mean over the eight protocol algorithms ({', '.join(C.ALGOS)}) of each arm" in md
 
 
 # --- E10: feasibility -------------------------------------------------------------------------------------------
@@ -721,3 +766,21 @@ def test_recovery_without_drift_points_says_so(tmp_path):
     _write(tmp_path / "runs.jsonl", [_run("DenStream", "covtype", "confstream", 1)])
     F.cmd_recovery(tmp_path, published=None)
     assert "no designed drift" in (tmp_path / "report" / "followup" / "recovery" / "recovery.md").read_text()
+
+
+def test_the_older_followup_readings_keep_the_label_variant_on_a_dir_without_its_reference(tmp_path):
+    from tests._split_fixture import make_out_dir
+
+    algos = ("DenStream", "RepStream", "SOStream", "HPStreamStableLabels", "DenStreamPatchedFast")
+    v2 = make_out_dir(tmp_path / "v2", arms=("default", "scaled_default", "confstream", "frozen_prefix"), algos=algos)
+    assert set(F._ok_runs(v2)["algo"]) == {"DenStream", "RepStream", "SOStream", "HPStreamStableLabels"}
+    assert set(F._ok_runs(v2, protocol=False)["algo"]) == set(algos)
+    both = make_out_dir(tmp_path / "both", arms=("default", "scaled_default", "confstream", "frozen_prefix"),
+                        algos=("DenStream", "HPStream", "RepStream", "SOStream", "HPStreamStableLabels"))
+    assert set(F._ok_runs(both)["algo"]) == {"DenStream", "HPStream", "RepStream", "SOStream"}
+    F.cmd_equivalence(v2, n_boot=50, min_denominator=0.0)          # the function: its tables carry the class names
+    rep = v2 / "report" / "followup" / "equivalence"
+    per_algo = set(pd.read_csv(rep / "equivalence.csv")["algo"]) - {"pooled"}
+    assert "HPStreamStableLabels" in per_algo and "DenStreamPatchedFast" not in per_algo
+    scales = pd.read_csv(rep / "scales.csv")
+    assert set(scales["n_algorithms"]) == {4}                    # the contrasts and the scale read the same four

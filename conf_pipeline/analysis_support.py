@@ -21,6 +21,7 @@ are compared on, and how a difference is averaged up to a source block.
   the variants of a block averaged before the blocks -> per block, the mean over algorithms -> per
   stream group, the mean over blocks. Tuner seeds never add a block; uncertainty, when there are
   enough blocks, resamples blocks.
+- **Headroom** (``headroom_cells``, ``replicate_halves``): the cells where continued tuning beats prefix tuning and no procedure is at the ceiling, filtered on one half of the replicates and read on the other when asked.
 - **Block scales** (``block_scales``, ``normalised``): a score on the scale of its source block, the block's
   best algorithm against a uniform pick among the algorithms.
 """
@@ -520,6 +521,81 @@ def aggregate_contrast(pairs: pd.DataFrame, threshold: float = THRESHOLD, n_boot
                          "n_cells": int(len(csub[csub["algo"] != algo]))})
     out["groups"] = pd.DataFrame(rows)
     return out
+
+
+# --- headroom: the cells where a mechanism contrast has room to show ------------------------------
+
+HEADROOM_COLS = ["algo", "fold", "group", "block", "gap", "top_arm", "top_value", "eligible", "reason"]
+#: Where a cell is filtered and where it is read: on the same replicates (``none``); filtered on every other
+#: replicate and read on the rest (``alternate``); or each half filtering for the other, the two readings
+#: pooled (``cross``): no replicate is read on a cell it helped to choose, but a cell that only one half lets in
+#: is read on the other half alone, the half that kept it out, so not every replicate of an eligible cell is
+#: read and the pooled mean reads low (a conservative reading, not an unbiased one). The halves are the even and
+#: the odd positions of the sorted replicate seeds (tuner seeds on a real stream, realisations on a generated
+#: one), fixed by the seed numbers before any run; a fixed run made once sits in both (``half_windows``).
+HEADROOM_SPLITS: tuple[str, ...] = ("none", "alternate", "cross")
+
+
+def replicate_halves(tw: pd.DataFrame) -> tuple[set, set, set]:
+    """``(filter, read, every)``: the tuner seeds of the online runs of ``tw`` in ascending order, those at
+    positions 0, 2, 4, ... and those at positions 1, 3, 5, ...; ``every`` is all of them. The split is by
+    position, not by value, and never looks at a reading."""
+    online = tw[~tw["arm"].isin(list(C.FIXED_ARMS))] if len(tw) else tw
+    seeds = sorted({seed_key(s) for s in online["seed"]} - {None}) if len(online) else []
+    return set(seeds[0::2]), set(seeds[1::2]), set(seeds)
+
+
+def half_windows(tw: pd.DataFrame, keep: set, every: set) -> pd.DataFrame:
+    """``tw`` restricted to the replicates of ``keep``: a row stays when its seed is in ``keep``, or is no
+    replicate seed at all (a fixed run made once has no seed, or a model seed: it stands beside every
+    replicate and so belongs to both halves)."""
+    seed = tw["seed"].map(seed_key)
+    return tw[seed.isin(list(keep)) | ~seed.isin(list(every))]
+
+
+def headroom_cells(tw: pd.DataFrame, metric: str, gap: float, ceiling: float, arms,
+                   anchor: tuple[str, str] = ("confstream", "frozen_prefix")) -> pd.DataFrame:
+    """Per (algo, fold) that ``anchor[0]`` reads (``HEADROOM_COLS``): whether a mechanism contrast has room
+    to show there.
+
+    ``gap`` of the cell is ``anchor[0] - anchor[1]`` on their common tail windows, the mean over its
+    replicates (``paired_contrast``); ``top_value`` the highest tail mean among ``arms`` (each arm's mean
+    over its replicates of its mean over its own tail windows) and ``top_arm`` the arm that has it. A cell
+    is ``eligible`` when its gap is above ``gap`` and no arm is above ``ceiling``; ``reason`` says why it is
+    not. The mechanism contrasts add up to the anchor's gap, so a cell filtered and read on the same
+    replicates is selected on what it reports: see ``replicate_halves``."""
+    a, b = anchor
+    pairs = paired_contrast(tw, a, b, metric)
+    cells = (pairs.dropna(subset=["delta"]).groupby(["algo", "fold"], sort=True)["delta"].mean()
+             if len(pairs) else pd.Series(dtype=float))
+    means: dict[tuple, dict[str, float]] = {}
+    for arm in arms:
+        aw = arm_windows(tw, arm, metric)
+        if aw.empty:
+            continue
+        # one key per replicate as text: a missing model seed is None, which a groupby key would drop
+        aw = aw.assign(_replicate=[f"{r}|{m}" for r, m in zip(aw["replicate"], aw["model_seed"])])
+        per_rep = aw.groupby(["algo", "fold", "_replicate"], sort=True)["value"].mean()
+        for (algo, fold), v in per_rep.groupby(level=["algo", "fold"]).mean().items():
+            means.setdefault((algo, fold), {})[arm] = float(v)
+    rows = []
+    for key in sorted(k for k, m in means.items() if a in m):
+        algo, fold = key
+        group, block = _group_block(fold)
+        top_arm = max(sorted(means[key]), key=lambda arm: means[key][arm])
+        top = means[key][top_arm]
+        value = float(cells[key]) if key in cells.index else math.nan
+        if b not in means[key] or math.isnan(value):
+            reason = f"no reading of {b}" if b not in means[key] else f"no window {a} and {b} both read"
+        elif value <= gap + _EPS:
+            reason = f"gap {value:.3f} not above {gap:g}"
+        elif top > ceiling + _EPS:
+            reason = f"{top_arm} at {top:.3f} above {ceiling:g}"
+        else:
+            reason = "ok"
+        rows.append({"algo": algo, "fold": fold, "group": group, "block": block, "gap": value, "top_arm": top_arm,
+                     "top_value": top, "eligible": reason == "ok", "reason": reason})
+    return pd.DataFrame(rows, columns=HEADROOM_COLS)
 
 
 # --- scores on the scale of a source block ------------------------------------------------------

@@ -91,6 +91,6 @@
   },
   "declared_analysis": {
     "file": "conf_pipeline/campaigns/declared_v2.json",
-    "sha256": "0864a1e95188e01c084448236ad4a0ec9cc029d30800e488df59d5fb21b497bd"
+    "sha256": "0acbff25eded33a4308427c0658160b7ff00b9e6654580f418e575a64d9a995b"
   }
 }

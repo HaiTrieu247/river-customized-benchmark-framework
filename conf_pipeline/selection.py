@@ -476,7 +476,7 @@ def seed_values(runs: pd.DataFrame, arms=ARMS) -> pd.DataFrame:
     cols = ["algo", "fold", "arm", "seed", "value"]
     if runs.empty or TAIL not in runs:
         return pd.DataFrame(columns=cols)
-    ok = runs[(runs["status"] == "ok") & runs["arm"].isin(list(arms)) & ~runs["algo"].isin(list(C.variant_algos()))]
+    ok = runs[(runs["status"] == "ok") & runs["arm"].isin(list(arms)) & ~runs["algo"].isin(list(C.unranked_algos(runs["algo"])))]
     out = ok[["algo", "fold", "arm", "seed"]].copy()
     out["value"] = pd.to_numeric(ok[TAIL], errors="coerce")
     out = out.dropna(subset=["value"]).reset_index(drop=True)
@@ -593,8 +593,9 @@ def load_windows(out_dir: Path, runs: pd.DataFrame, arms=ARMS) -> pd.DataFrame |
     ok = runs[(runs["status"] == "ok") & runs["arm"].isin(list(arms))] if not runs.empty else runs
     cid = ok["config_id"] if "config_id" in ok else pd.Series([None] * len(ok), index=ok.index)
     # A deterministic fixed run has no seed (None/NaN under the split policy): keyed as None, never cast.
+    unranked = C.unranked_algos(ok["algo"])
     jobs = {(a, f, report._seed_key(s), arm, report._cid(c)) for a, f, s, arm, c in
-            zip(ok["algo"], ok["fold"], ok["seed"], ok["arm"], cid) if a not in C.variant_algos()}
+            zip(ok["algo"], ok["fold"], ok["seed"], ok["arm"], cid) if a not in unranked}
     rows = []
     with open(path, encoding="utf-8") as handle:
         for line in handle:
@@ -2299,18 +2300,22 @@ def main(argv=None) -> None:
                     D.require(declared, f"heldout_choice.{key}", given)
                 head = [*D.head_lines(declared, exploratory=False), D.checked_line(path or D.DEFAULT)]
         rep_dir = out_dir / C.REPORT_DIR.name / "exploratory" if args.exploratory else None
-        for p in write_lobo(out_dir, rep_dir=rep_dir, metric=args.metric, band=args.band,
-                            fill=not args.no_fill_identical,
-                            config=Path(args.campaign_config) if args.campaign_config else None,
-                            reduced_panel=args.reduced_panel, plan_from_runs=args.lobo_plan_from_runs,
-                            train_score=args.lobo_score, train_scale=args.lobo_train_scale,
-                            min_denominator=min_denominator, head=head):
+        paths = write_lobo(out_dir, rep_dir=rep_dir, metric=args.metric, band=args.band,
+                           fill=not args.no_fill_identical,
+                           config=Path(args.campaign_config) if args.campaign_config else None,
+                           reduced_panel=args.reduced_panel, plan_from_runs=args.lobo_plan_from_runs,
+                           train_score=args.lobo_score, train_scale=args.lobo_train_scale,
+                           min_denominator=min_denominator, head=head)
+        C.relabel_reports(paths, args.out_dir)
+        for p in paths:
             print(p)
         return
     seeds = lambda s: tuple(int(x) for x in s.split(",") if x.strip()) if s else None  # noqa: E731
-    for p in write_selection(Path(args.out_dir), band=args.band, top_k=args.top_k,
-                             select_seeds=seeds(args.select_seeds), eval_seeds=seeds(args.eval_seeds),
-                             selecting_arm=args.selecting_arm, fill=not args.no_fill_identical):
+    paths = write_selection(Path(args.out_dir), band=args.band, top_k=args.top_k,
+                            select_seeds=seeds(args.select_seeds), eval_seeds=seeds(args.eval_seeds),
+                            selecting_arm=args.selecting_arm, fill=not args.no_fill_identical)
+    C.relabel_reports(paths, args.out_dir)
+    for p in paths:
         print(p)
 
 

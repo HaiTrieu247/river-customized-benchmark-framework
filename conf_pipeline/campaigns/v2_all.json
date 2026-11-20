@@ -221,7 +221,8 @@
               "DenStreamPatchedFast"
             ],
             "tuner_seeds": [
-              101
+              101,
+              102
             ]
           }
         ],
@@ -247,6 +248,23 @@
         "primary",
         "--out-dir",
         "conf_pipeline/out/_preflight/e3_mechanism_v2"
+      ]
+    },
+    {
+      "name": "preflight e3 contrasts",
+      "module": "conf_pipeline.report",
+      "args": [
+        "--out-dir",
+        "conf_pipeline/out/_preflight/e3_mechanism_v2",
+        "--contrasts",
+        "--level",
+        "0.95",
+        "--headroom-gap",
+        "0.05",
+        "--headroom-ceiling",
+        "0.9",
+        "--headroom-split",
+        "cross"
       ]
     },
     {
@@ -1254,7 +1272,13 @@
         "conf_pipeline/out/full_v2",
         "--contrasts",
         "--level",
-        "0.95"
+        "0.95",
+        "--headroom-gap",
+        "0.05",
+        "--headroom-ceiling",
+        "0.9",
+        "--headroom-split",
+        "cross"
       ]
     },
     {
@@ -1336,7 +1360,13 @@
         "conf_pipeline/out/e3_mechanism_v2",
         "--contrasts",
         "--level",
-        "0.95"
+        "0.95",
+        "--headroom-gap",
+        "0.05",
+        "--headroom-ceiling",
+        "0.9",
+        "--headroom-split",
+        "cross"
       ]
     },
     {

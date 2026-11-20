@@ -1556,19 +1556,51 @@ def _scaled_changed(runs: pd.DataFrame) -> dict[tuple, bool | None]:
 
 
 def contrast_tables(out_dir: Path, threshold: float = C.MIN_CEILING_GAIN, n_boot: int = 2000,
-                    boot_seed: int = 0, level: float = 0.95) -> dict[str, pd.DataFrame]:
+                    boot_seed: int = 0, level: float = 0.95,
+                    headroom: dict | None = None) -> dict[str, pd.DataFrame]:
     """The five ``CONTRASTS`` on ``out_dir``'s latest ok runs, for ARI and (where the windows have it) NMI.
 
     ``scaled_default`` of an algorithm without a distance parameter reads its ``default`` windows in
     ``confstream - scaled_default`` (so every algorithm is compared), never in ``scaled_default - default``
     (where it would read 0 by construction); that contrast is also read on the cells whose scaled
-    configuration actually differs (``e1_changed_only``: BIRCH's zero ``threshold`` stays zero)."""
+    configuration actually differs (``e1_changed_only``: BIRCH's zero ``threshold`` stays zero).
+
+    ``headroom`` (``{"gap", "ceiling", "split"}``): every contrast is also read on the cells that have headroom
+    (``HEADROOM_SUBSET``), decided on ARI from the dir's ``confstream`` and ``frozen_prefix``; with ``split``
+    ``alternate`` the cells are filtered on one half of the replicates and the subset is read on the other half,
+    with ``cross`` each half filters for the other and the two readings are pooled
+    (``analysis_support.replicate_halves``). ``headroom_cells`` lists every cell per filtering half and why it is
+    in or out, ``headroom`` counts the cells per stream group."""
     from . import analysis_support as AS
 
     runs = AS.run_table(out_dir)
     tw = AS.tail_windows(out_dir, runs, extra=AS.SUPPORT_EXTRA)
     filled_tw, filled = AS.fill_identical_windows(tw)
     changed = _scaled_changed(runs)
+    head_cells, readings, halves = pd.DataFrame(columns=[*AS.HEADROOM_COLS, "filter_half"]), [], (set(), set(), set())
+    # the arms of the ceiling check, the filtering halves, and the cells the subset reads a difference on
+    arms, n_filters, read_cells = [], 0, set()
+    if headroom is not None:
+        split = headroom["split"]
+        if split not in AS.HEADROOM_SPLITS:
+            raise SystemExit(f"headroom split {split!r} is not one of {AS.HEADROOM_SPLITS}")
+        halves = AS.replicate_halves(filled_tw)
+        half = {"a": AS.half_windows(filled_tw, halves[0], halves[2]),
+                "b": AS.half_windows(filled_tw, halves[1], halves[2])}
+        # (the half that filters, the windows the cells are filtered on, the windows that are then read)
+        directions = {"none": [("all", filled_tw, filled_tw)], "alternate": [("a", half["a"], half["b"])],
+                      "cross": [("a", half["a"], half["b"]), ("b", half["b"], half["a"])]}[split]
+        arms = sorted({x for a, b, _ in CONTRASTS for x in (a, b)} & set(filled_tw["arm"])) if len(filled_tw) else []
+        n_filters = len(directions)
+        parts = []
+        for name, filter_tw, read_tw in directions:
+            hc = AS.headroom_cells(filter_tw, AS.METRICS[HEADROOM_METRIC], headroom["gap"], headroom["ceiling"], arms,
+                                   anchor=HEADROOM_ANCHOR)
+            if split != "none" and not (halves[0] and halves[1]):
+                hc = hc.assign(eligible=False, reason="no replicate left to read after the split")
+            parts.append(hc.assign(filter_half=name))
+            readings.append((read_tw, set(zip(hc.loc[hc["eligible"], "algo"], hc.loc[hc["eligible"], "fold"]))))
+        head_cells = pd.concat(parts, ignore_index=True)
     pairs, cells, algo_blocks, blocks, groups, support = [], [], [], [], [], []
     for a, b, what in CONTRASTS:
         source = filled_tw if (a, b) != ("scaled_default", "default") else tw
@@ -1583,6 +1615,15 @@ def contrast_tables(out_dir: Path, threshold: float = C.MIN_CEILING_GAIN, n_boot
             if len(p):
                 support += point_support_rows(p, f"{a}-{b}", metric)
                 subsets.append((POINT_IDENTICAL_SUBSET, point_identical_pairs(p)))
+            if any(ok for _, ok in readings) and (a, b) != ("scaled_default", "default"):
+                kept = []
+                for read_tw, ok in readings:        # one reading per filtering half; their replicates are disjoint
+                    q = p if read_tw is filled_tw else AS.paired_contrast(read_tw, a, b, col)
+                    kept.append(q[[(al, f) in ok for al, f in zip(q["algo"], q["fold"])]])
+                    # the cells this reading keeps a difference of (a row without one reads nothing)
+                    read_cells |= {(al, f) for al, f, d in zip(q["algo"], q["fold"], q["delta"])
+                                   if (al, f) in ok and pd.notna(d)}
+                subsets.append((HEADROOM_SUBSET, pd.concat(kept, ignore_index=True)))
             for subset, q in subsets:
                 tag = {"contrast": f"{a}-{b}", "metric": metric, "subset": subset}
                 agg = AS.aggregate_contrast(q, threshold, n_boot, boot_seed, level)
@@ -1599,16 +1640,52 @@ def contrast_tables(out_dir: Path, threshold: float = C.MIN_CEILING_GAIN, n_boot
         expected = {}
         for j in inv.get("jobs", []):
             expected[j["arm"]] = expected.get(j["arm"], 0) + 1
+    summary = []
+    if headroom is not None and len(head_cells):
+        by_cell = head_cells.assign(group=head_cells["group"].astype(object)).groupby(["algo", "fold"], sort=True)
+        # a cell is let in by every half only when every filtering half has a row of it and all are eligible
+        every = by_cell["eligible"].all() & (by_cell["filter_half"].nunique() == n_filters)
+        per = pd.DataFrame({"group": by_cell["group"].first(), "some": by_cell["eligible"].any(),
+                            "every": every, "reason": by_cell["reason"].first()}).reset_index()
+        per["read"] = [(al, f) in read_cells for al, f in zip(per["algo"], per["fold"])]
+        for group in [*C.STREAM_GROUPS, "all"]:
+            sub = per if group == "all" else per[per["group"] == group]
+            if sub.empty:
+                continue
+            out = sub[~sub["some"]]                       # in no reading; counted by the first half's reason
+            out_gap = out["reason"].str.startswith("gap ")
+            out_top = out["reason"].str.contains(" above ") & ~out_gap
+            whole = headroom["split"] == "none"
+            summary.append({"group": group, "n_cells": int(len(sub)), "n_eligible": int(sub["some"].sum()),
+                            "n_eligible_every_half": int(sub["every"].sum()), "n_read": int(sub["read"].sum()),
+                            "n_excluded_gap": int(out_gap.sum()), "n_excluded_ceiling": int(out_top.sum()),
+                            "n_excluded_other": int(len(out) - out_gap.sum() - out_top.sum()),
+                            "gap": headroom["gap"], "ceiling": headroom["ceiling"], "split": headroom["split"],
+                            "n_replicates_a": len(halves[2]) if whole else len(halves[0]),
+                            "n_replicates_b": len(halves[2]) if whole else len(halves[1])})
+    head_summary = pd.DataFrame(summary, columns=HEADROOM_SUMMARY_COLS)
+    head_summary.attrs["ceiling_arms"] = arms          # for contrasts.md; not a column of headroom.csv
     return {"pairs": cat(pairs), "cells": cat(cells), "algo_blocks": cat(algo_blocks), "blocks": cat(blocks),
             "groups": cat(groups), "point_support": pd.DataFrame(support, columns=POINT_SUPPORT_COLS),
             "costs": contrast_costs(out_dir),
             "coverage": AS.coverage(runs, tw, expected),
-            "filled": pd.DataFrame({"algo": filled, "scaled_default_read_from": "default"})}
+            "filled": pd.DataFrame({"algo": filled, "scaled_default_read_from": "default"}),
+            "headroom_cells": head_cells, "headroom": head_summary}
 
 
 #: The subset of a contrast read only on the windows whose points are verified identical on both
 #: sides: a supplementary reading, never the primary one (which is the common window support).
 POINT_IDENTICAL_SUBSET = "point_identical_only"
+#: The subset of a contrast read on the cells that have headroom (``analysis_support.headroom_cells``).
+HEADROOM_SUBSET = "headroom"
+#: The contrast whose gap lets a cell into ``HEADROOM_SUBSET``, and the measure (a key of
+#: ``analysis_support.METRICS``) the cells are chosen on, whatever measure the contrast read on them reports.
+#: The declared file states both (``headroom.anchor``, ``headroom.metric``) and ``main`` checks them.
+HEADROOM_ANCHOR: tuple[str, str] = ("confstream", "frozen_prefix")
+HEADROOM_METRIC = "ari"
+HEADROOM_SUMMARY_COLS = ["group", "n_cells", "n_eligible", "n_eligible_every_half", "n_read", "n_excluded_gap",
+                         "n_excluded_ceiling", "n_excluded_other", "gap", "ceiling", "split", "n_replicates_a",
+                         "n_replicates_b"]
 POINT_SUPPORT_COLS = [
     "contrast", "metric", "group", "n_replicate_pairs", "n_pair_windows", "n_point_identical", "n_point_differs",
     "n_point_undetermined", "n_window_id_differs", "share_point_identical", "share_point_undetermined",
@@ -1657,20 +1734,23 @@ def point_support_rows(p: pd.DataFrame, contrast: str, metric: str) -> list[dict
 
 
 def write_contrasts(out_dir: Path, rep_dir: Path | None = None, threshold: float = C.MIN_CEILING_GAIN,
-                    level: float = 0.95) -> list[Path]:
+                    level: float = 0.95, headroom: dict | None = None, head: tuple[str, ...] = ()) -> list[Path]:
     """``contrast_tables`` into ``<rep>/contrasts/``: one CSV per level, ``coverage.csv`` and ``contrasts.md``."""
     out_dir = Path(out_dir)
     rep = (Path(rep_dir) if rep_dir is not None else out_dir / C.REPORT_DIR.name) / "contrasts"
     rep.mkdir(parents=True, exist_ok=True)
-    t = contrast_tables(out_dir, threshold, level=level)
+    t = contrast_tables(out_dir, threshold, level=level, headroom=headroom)
     paths = []
     for name, df in t.items():
+        if headroom is None and name in ("headroom_cells", "headroom"):
+            continue                        # the rule was not asked for: no table of it
         path = rep / f"{name}.csv"
         df.to_csv(path, index=False)
         paths.append(path)
     g = t["groups"]
     lines = [
         "# Paired contrasts of the mechanism campaign (E1, E2, E5)", "",
+        *head, *([""] if head else []),
         f"Out dir `{out_dir}`. Each contrast `a-b` is read per replicate on the tail windows both arms read "
         "(the common support): two online arms pair by tuner seed and model seed, a fixed arm's window mean (over its runs) "
         "stands beside every replicate of the online arm, two fixed arms are one replicate. Then per "
@@ -1691,8 +1771,9 @@ def write_contrasts(out_dir: Path, rep_dir: Path | None = None, threshold: float
         "reading whose coverage is `share_point_identical`. A contrast with undetermined windows is not "
         "point-matched, and nothing here is recomputed on the intersection of points.", "",
         "**Replicates.** Per (algorithm, stream), `cells.csv` gives the standard error of the mean paired "
-        f"difference over its replicates (`se`), its Student interval at level {level:g} (`--level`, a conventional "
-        "default, not a decision) and a verdict: `above` or `below` when the interval excludes zero, `undecided` "
+        f"difference over its replicates (`se`), its Student interval at level {level:g} (`--level`; the steps of "
+        "the plan pass the declared `replicates.level`) and a verdict: `above` or `below` when the interval "
+        "excludes zero, `undecided` "
         "when it holds zero. A replicate is a tuner seed on a real stream and a realisation (a data seed with its "
         "tuner seed) on a generated one, so `se` is the tuner's noise on the former and the data's with the "
         "tuner's on the latter. A cell with one replicate, or whose replicates all give the same difference (a "
@@ -1701,6 +1782,47 @@ def write_contrasts(out_dir: Path, rep_dir: Path | None = None, threshold: float
         "of cells. The mean over algorithms hides the sign of the effect for each of them: below every pooled "
         "table stand the effect per algorithm and the pooled mean with each algorithm left out.", "",
     ]
+    if headroom is not None:
+        hs = t["headroom"]
+        every = hs[hs["group"] == "all"].iloc[0] if len(hs) and (hs["group"] == "all").any() else None
+        seeds = "the dir's sorted replicate seeds"
+        which = "tuner seeds on a real stream, realisations on a generated one"
+        how = {"alternate": f"filtered on the replicates at the even positions of {seeds} ({which}) and read on those "
+                            "at the odd positions, so the cells are not selected on the readings they report",
+               "cross": f"filtered twice, once on each half of the replicates (the even and the odd positions of "
+                        f"{seeds}: {which}), and each half is read on the cells the other half let in; the two "
+                        "readings are pooled. No replicate is read on a cell it helped to choose. But a cell that "
+                        "only one half let in is read on the other half alone, the half that kept it out, so not "
+                        "every replicate of an eligible cell is read and the pooled mean of the subset reads low: "
+                        "the reading is conservative, not unbiased",
+               "none": "filtered and read on the same replicates, so the subset is selected on what it reports and "
+                       "reads high"}[headroom["split"]]
+        halves_text = ("" if headroom["split"] == "none" else
+                       " The halves are fixed by the seed numbers before any run, never by a reading. A fixed "
+                       "configuration run once stands beside every replicate and so sits in both halves (in the "
+                       "ceiling check and in a contrast against it).")
+        if every is None:
+            counts = " No cell reads both procedures here."
+        elif headroom["split"] == "cross":
+            counts = (f" Of {int(every['n_cells'])} cells, {int(every['n_eligible'])} are let in by at least one "
+                      f"half ({int(every['n_eligible_every_half'])} by both) and {int(every['n_read'])} are read; ")
+        else:
+            counts = (f" Of {int(every['n_cells'])} cells, {int(every['n_eligible'])} have headroom and "
+                      f"{int(every['n_read'])} are read; ")
+        if every is not None:
+            counts += (f"{int(every['n_excluded_gap'])} are out for the gap and {int(every['n_excluded_ceiling'])} "
+                       "for the ceiling.")
+        top_arms = ", ".join(hs.attrs.get("ceiling_arms", [])) or "none"
+        lines += [f"**Headroom.** A mechanism contrast can only show where there is room for it. The subset "
+                  f"`{HEADROOM_SUBSET}` reads each contrast on the (algorithm, stream) cells where "
+                  f"`{' - '.join(HEADROOM_ANCHOR)}` is "
+                  f"above {headroom['gap']:g} {HEADROOM_METRIC.upper()} and no arm of the ceiling check is above "
+                  f"{headroom['ceiling']:g} (`headroom_cells.csv`, with the reason a cell is out; `headroom.csv` "
+                  f"counts them per stream group). The cells are chosen on {HEADROOM_METRIC.upper()}, for the NMI "
+                  "readings too. The ceiling check is over the arms of the dir that a contrast of this report "
+                  f"compares ({top_arms}), each on its tail mean; an arm that no contrast compares, such as "
+                  "`oracle_static`, is not in it. `scaled_default-default` is not read on the subset, and no "
+                  f"contrast is read on it where no cell is let in. The cells are {how}.{halves_text}{counts}", ""]
     present = set(t["cells"]["algo"]) if len(t["cells"]) else set()
     for v, ref in sorted(C.LABEL_VARIANTS.items()):
         if v in present and ref in present:
@@ -1959,16 +2081,62 @@ def main(argv=None) -> None:
                         help="with --contrasts: the practical-effect threshold (default the pre-declared 0.05)")
     parser.add_argument("--level", type=float, default=0.95,
                         help="with --contrasts: the level of the Student interval a cell's verdict is read from")
+    parser.add_argument("--headroom-gap", type=float, default=None,
+                        help="with --contrasts: also read the cells where confstream - frozen_prefix is above this")
+    parser.add_argument("--headroom-ceiling", type=float, default=None,
+                        help="with --contrasts: ... and where no procedure's tail ARI is above this")
+    parser.add_argument("--headroom-split", default=None, choices=("none", "alternate", "cross"),
+                        help="with --contrasts: filter and read the cells on the same replicates, on alternate ones, "
+                             "or each half filtering for the other")
+    parser.add_argument("--declared", default=None, help="with --contrasts: the declared analysis (default: the campaigns' file)")
+    parser.add_argument("--exploratory", action="store_true",
+                        help="with --contrasts: read with values the dir's declared analysis does not state, into "
+                             "<out-dir>/report/exploratory/contrasts/")
     args = parser.parse_args(argv)
     if args.scaling_sensitivity:
-        for p in write_scaling_sensitivity(Path(args.out_dir)):
+        paths = write_scaling_sensitivity(Path(args.out_dir))
+        C.relabel_reports(paths, args.out_dir)
+        for p in paths:
             print(p)
         return
     if args.contrasts:
-        for p in write_contrasts(Path(args.out_dir), threshold=args.threshold, level=args.level):
+        from . import declared as D
+
+        out_dir = Path(args.out_dir)
+        given = {"gap": args.headroom_gap, "ceiling": args.headroom_ceiling, "split": args.headroom_split}
+        path = Path(args.declared) if args.declared else None
+        rep_dir = None
+        if args.exploratory:
+            head = D.head_lines(D.load(path), exploratory=True)
+            rep_dir = out_dir / C.REPORT_DIR.name / "exploratory"
+        else:
+            declared = D.of_dir(out_dir, path)
+            if declared is None:
+                if path is not None:
+                    raise SystemExit(f"{out_dir} names no declared analysis, so --declared {path} cannot be checked "
+                                     "against it: read it with --exploratory, or without --declared")
+                head = [D.UNDECLARED]
+            else:
+                # a flag that is not given takes the declared value; one that is given must equal it
+                given = {k: D.require(declared, f"headroom.{k}", v) for k, v in given.items()}
+                # what the rule compares and on which measure are the code's: the declaration must say the same
+                D.require(declared, "headroom.anchor", list(HEADROOM_ANCHOR))
+                D.require(declared, "headroom.metric", HEADROOM_METRIC)
+                D.require(declared, "replicates.level", args.level)
+                head = [*D.head_lines(declared, exploratory=False), D.checked_line(path or D.DEFAULT)]
+        some = [k for k, v in given.items() if v is not None]
+        if some and len(some) < len(given):
+            raise SystemExit(f"the headroom rule needs --headroom-gap, --headroom-ceiling and --headroom-split "
+                             f"together; given: {some}")
+        paths = write_contrasts(out_dir, rep_dir=rep_dir, threshold=args.threshold, level=args.level,
+                                headroom=given if some else None, head=tuple(head))
+        C.relabel_reports(paths, args.out_dir)
+        for p in paths:
             print(p)
         return
-    for p in write_report(Path(args.out_dir)):
+    paths = write_report(Path(args.out_dir))
+    C.relabel_reports(paths, args.out_dir)
+    for p in paths:
         print(p)
 
 

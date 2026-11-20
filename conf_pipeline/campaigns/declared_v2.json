@@ -75,7 +75,13 @@
   },
   "headroom": {
     "gap": 0.05,
-    "ceiling": 0.9
+    "ceiling": 0.9,
+    "split": "cross",
+    "anchor": [
+      "confstream",
+      "frozen_prefix"
+    ],
+    "metric": "ari"
   },
   "heldout_choice": {
     "comparator": "default",

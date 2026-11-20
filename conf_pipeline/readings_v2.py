@@ -535,6 +535,11 @@ def main(argv=None) -> None:
                                            "stationary": stationary_controls(runs)}, [
             "Online minus frozen-prefix at each level of each design factor, and on the stationary controls; "
             "intervals redraw the realisations."])
+    read = {"replay": lambda: [a.out_dir], "factors": lambda: [a.out_dir],
+            "scaling": lambda: [a.rolling, a.prefix], "criterion": lambda: [a.silhouette, a.signals],
+            "budgets": lambda: [d.split("=", 1)[1] for d in a.dirs],
+            "freeze": lambda: [a.online, *[d.split("=", 1)[1] for d in a.dirs]]}[a.command]()
+    C.relabel_reports([rep], *read)
     print(rep)
 
 

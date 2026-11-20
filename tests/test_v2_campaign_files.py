@@ -143,7 +143,7 @@ def test_the_plan_opens_with_a_preflight_of_every_campaign_that_requires_every_j
     assert plan["steps"][:len(pre)] == pre
     # the preflight also runs the declared readings once on a miniature (module steps, blocking by default)
     assert [s["name"] for s in pre if "campaign" not in s] == ["preflight equivalence", "preflight held-out choice",
-                                                               "preflight primary contrasts"]
+                                                               "preflight primary contrasts", "preflight e3 contrasts"]
     assert all(s.get("blocking", True) is True for s in pre if "campaign" not in s)
     pre = [s for s in pre if "campaign" in s]
     assert all(s["require_ok"] for s in pre)
@@ -266,7 +266,7 @@ def test_the_plan_reads_the_sources_before_the_lock_and_again_under_the_declared
     assert names.index("label reach of the real streams") + 1 == names.index(pre["name"]) < names.index("full_v2 runs")
     assert post["args"] == ["sources", "--out-dir", f"{B.OUT}/full_v2"] and post["blocking"] is False
     assert names.index(post["name"]) > names.index("full_v2 runs")
-    assert len(plan["steps"]) == 63
+    assert len(plan["steps"]) == 64
 
 
 def test_the_declared_rule_for_an_informative_source_is_well_formed_and_states_the_protocol():
@@ -337,3 +337,44 @@ def test_every_reading_of_the_replicate_interval_is_handed_the_declared_level():
                  "preflight equivalence"):
         args = steps[name]["args"]
         assert float(args[args.index("--level") + 1]) == level, name
+
+
+def test_the_contrast_steps_are_handed_the_declared_headroom_rule_and_run_once_on_the_miniature():
+    plan = runall.load_plan(DIR / "v2_all.json")
+    names = [s["name"] for s in plan["steps"]]
+    steps = {s["name"]: s for s in plan["steps"] if s.get("module") == "conf_pipeline.report"
+             and "--contrasts" in s["args"]}
+    assert set(steps) == {"preflight e3 contrasts", "full_v2 contrasts", "e3 contrasts"}
+    h = B.DECLARED["headroom"]
+    for s in steps.values():
+        arg = lambda flag: s["args"][s["args"].index(flag) + 1]  # noqa: E731
+        assert (float(arg("--headroom-gap")), float(arg("--headroom-ceiling")), arg("--headroom-split")) == (
+            h["gap"], h["ceiling"], h["split"])
+        assert float(arg("--level")) == B.DECLARED["replicates"]["level"]
+    from conf_pipeline import analysis_support as AS
+
+    assert h["split"] in AS.HEADROOM_SPLITS and "headroom" in B.DECLARED["placeholders"]
+    pre = steps["preflight e3 contrasts"]
+    assert pre.get("blocking", True) is True and pre["args"][:2] == ["--out-dir", f"{B.OUT}/_preflight/e3_mechanism_v2"]
+    assert names.index("preflight e3_mechanism_v2 runs") < names.index(pre["name"]) < names.index("full_v2 runs")
+
+
+def test_the_declared_file_states_what_the_headroom_rule_compares_and_on_which_measure():
+    from conf_pipeline import report
+
+    h = json.loads((DIR / B.DECLARED_FILE).read_text(encoding="utf-8"))["headroom"]
+    assert (h["anchor"], h["metric"]) == (list(report.HEADROOM_ANCHOR), report.HEADROOM_METRIC) == (
+        ["confstream", "frozen_prefix"], "ari")
+    assert not {"headroom.anchor", "headroom.metric"} & set(B.DECLARED["placeholders"])   # decisions, not placeholders
+
+
+def test_only_the_miniature_of_the_mechanism_campaign_runs_two_tuner_seeds_so_that_the_headroom_split_has_a_half_to_read():
+    plan = runall.load_plan(DIR / "v2_all.json")
+    assert len(plan["steps"]) == 64
+    seeds = {}
+    for s in plan["steps"]:
+        if s["name"].startswith("preflight ") and "campaign" in s:
+            cfg = K.load_config(runall.step_config(plan, s))
+            seeds[s["name"]] = {tuple(g["tuner_seeds"]) for g in cfg["groups"]}
+    assert seeds["preflight e3_mechanism_v2 runs"] == {(101, 102)}
+    assert all(v == {(101,)} for k, v in seeds.items() if k != "preflight e3_mechanism_v2 runs"), seeds
