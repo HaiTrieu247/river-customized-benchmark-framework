@@ -52,7 +52,8 @@ OPERATIONAL = {"timeout_s": 172800, "workers": 16,
 DECLARED = {
     "schema": 1,
     "placeholders": ["families", "equivalence.relative", "equivalence.scale_arm", "equivalence.min_denominator",
-                     "replicates.level", "informative_source", "headroom", "heldout_choice", "axis_rule"],
+                     "replicates.level", "informative_source", "headroom", "static_reference", "heldout_choice",
+                     "axis_rule"],
     "families": [
         {"name": "real", "campaign": "e3_mechanism_v2", "group": "real", "unit": "block", "metric": "ari",
          "alternative": "two-sided", "alpha": 0.05,
@@ -82,10 +83,21 @@ DECLARED = {
     # replicates ("none"), filtered on every other replicate and read on the rest ("alternate"), or each half
     # filters for the other and both readings are pooled ("cross": no replicate is read on a cell it helped to
     # choose, but a cell only one half lets in is read on the other half alone, so the pooled mean reads low: a
-    # conservative reading, not an unbiased one); the halves are the even and the odd positions of the sorted
-    # replicate seeds, fixed by the seed numbers before any run
-    "headroom": {"gap": 0.05, "ceiling": 0.90, "split": "cross", "anchor": ["confstream", "frozen_prefix"],
+    # conservative reading, not an unbiased one), or "crossfit": each half filters for the other, each direction
+    # is aggregated apart and the two are averaged (no pooling inside a cell, so the selection adds no bias when
+    # the replicates of a cell are independent draws); the halves are the even and the odd positions of the
+    # sorted replicate seeds, fixed by the seed numbers before any run
+    "headroom": {"gap": 0.05, "ceiling": 0.90, "split": "crossfit", "anchor": ["confstream", "frozen_prefix"],
                  "metric": "ari"},
+    # the static reference read without the windows it was picked on (readings_declared reference): the windows
+    # of a real stream from `from_window` on are cut into blocks of `block_windows`; the blocks at even positions
+    # pick the swept configuration, those at odd positions report it, and each of `arms` is read on the reporting
+    # blocks; a stream needs `min_blocks_per_half` blocks in each half. `block_windows` and `min_blocks_per_half`
+    # are the placeholders; the region, the streams and the arms are the protocol's
+    "static_reference": {"block_windows": 5, "min_blocks_per_half": 2,
+                         "from_window": C.tail_start(PROTOCOL["freeze_after_window"]), "folds": REAL,
+                         "arms": ["default", "scaled_default", "confstream", "frozen_prefix"]},
+
     # the held-out choice of an algorithm (selection --lobo): the selector the online-based choice is compared
     # with, how a selector's training score combines the training blocks, the smallest spread a block is put on
     # its own scale with, the regimes every selector's training panel must hold (selection.LOBO_REGIMES once
@@ -250,6 +262,14 @@ PREFLIGHT_SEEDS = [101]
 PREFLIGHT_SEEDS_E3 = [101, 102]
 PREFLIGHT_FOLDS = ("covtype", "covtype_raw", "scale_drift", "scale_drift_std")
 
+#: The reading of the static reference on blocks, on full_v2's miniature: its region is five windows long, so
+#: the declared blocks of five would leave every stream out and the selection would never run. The preflight
+#: reads blocks of one window from the miniature's own region start, as an exploratory reading (the declared
+#: values are not the ones read; the check of a declared value is a unit test's matter).
+PREFLIGHT_REFERENCE_ARGS = ["--exploratory", "--from-window",
+                            str(C.tail_start(PREFLIGHT_PROTOCOL["freeze_after_window"])),
+                            "--block-windows", "1", "--min-blocks", "2"]
+
 
 def preflight_override(name: str, cfg: dict) -> dict:
     folds = [f for f in cfg["folds"] if f in PREFLIGHT_FOLDS] or cfg["folds"][:2]
@@ -261,6 +281,16 @@ def preflight_override(name: str, cfg: dict) -> dict:
     if "reference" in cfg:
         over["reference"] = {"n_points": 2}
     return over
+
+
+#: The campaigns that rerun part of full_v2 with one constructor value pinned (review point 9), and the one
+#: whose miniature the reader of a variant dir is run on before the lock (it has an online arm).
+VARIANT_CAMPAIGNS = ("fidelity_v2_birch_global5", "fidelity_v2_birch_global20", "fidelity_v2_hpstream_init2000")
+VARIANT_PREFLIGHT = "fidelity_v2_hpstream_init2000"
+
+
+def variant_args(base: str, variant: str) -> list[str]:
+    return ["variant", "--base", base, "--variant", variant, "--differs-in", "pins", "--strict"]
 
 
 def plan() -> dict:
@@ -280,7 +310,14 @@ def plan() -> dict:
             steps += [{"name": "preflight equivalence", "module": "conf_pipeline.followup",
                        "args": ["equivalence", "--out-dir", mini, *EQUIVALENCE_ARGS]},
                       {"name": "preflight held-out choice", "module": "conf_pipeline.selection",
-                       "args": ["--out-dir", mini, *HELDOUT_CHOICE_ARGS]}]
+                       "args": ["--out-dir", mini, *HELDOUT_CHOICE_ARGS]},
+                      # the sweep and its windows exist by now: the three stages of the miniature ran above
+                      {"name": "preflight static reference on blocks", "module": "conf_pipeline.readings_declared",
+                       "args": ["reference", "--out-dir", mini, *PREFLIGHT_REFERENCE_ARGS]}]
+        if name == VARIANT_PREFLIGHT:
+            # blocking: the reader of a variant dir runs once on a miniature beside full_v2's (made above)
+            steps.append({"name": "preflight variant beside base", "module": "conf_pipeline.readings_v2",
+                          "args": variant_args(f"{OUT}/_preflight/full_v2", f"{OUT}/_preflight/{name}")})
         if name == "e3_mechanism_v2":
             # blocking: the declared reading runs once on the miniature before the lock, so that a crash of it
             # is found now; the miniature's dir is named after its campaign, which is how the reading matches
@@ -289,7 +326,7 @@ def plan() -> dict:
                           "args": ["primary", "--out-dir", f"{OUT}/_preflight/e3_mechanism_v2"]})
             # blocking: the contrast report checks the headroom rule against the declared file and runs it once on
             # the miniature, which has two tuner seeds so that the split reads a filtering half and a reading half
-            # (half_windows, the pooled readings of `cross`, the aggregation of the pooled rows)
+            # (half_windows, the two directions of the declared split, each aggregated apart, and their mean)
             steps.append({"name": "preflight e3 contrasts", "module": "conf_pipeline.report",
                           "args": ["--out-dir", f"{OUT}/_preflight/e3_mechanism_v2", *CONTRAST_ARGS]})
     # blocking, before the lock: the k-means reference of every real stream under the protocol's h, cap and
@@ -355,6 +392,9 @@ def plan() -> dict:
     # which real source blocks the declared rule calls informative, read under the declared file
     steps.append({"name": "informative sources", "module": "conf_pipeline.readings_declared", "blocking": False,
                   "args": ["sources", "--out-dir", f"{OUT}/full_v2"]})
+    # the static reference of the real streams picked on every other block of windows and read on the rest
+    steps.append({"name": "static reference on blocks", "module": "conf_pipeline.readings_declared",
+                  "blocking": False, "args": ["reference", "--out-dir", f"{OUT}/full_v2"]})
     # the readings written for the review's open points (conf_pipeline.readings_v2)
     for name, args in (("replay on common windows", ["replay", "--out-dir", f"{OUT}/full_v2"]),
                        ("three scalings", ["scaling", "--rolling", f"{OUT}/full_v2", "--prefix", f"{OUT}/full_v2_prefix"]),
@@ -366,6 +406,10 @@ def plan() -> dict:
                                             for k in sorted([*FREEZE_POINTS, C.FREEZE_AFTER_WINDOW])],
                                           "--out", f"{OUT}/e3_mechanism_v2"])):
         steps.append({"name": name, "module": "conf_pipeline.readings_v2", "blocking": False, "args": args})
+    # each fidelity variant beside the protocol's runs of full_v2: the same algorithm, stream, arm and seeds
+    for name in VARIANT_CAMPAIGNS:
+        steps.append({"name": f"{name} beside full_v2", "module": "conf_pipeline.readings_v2", "blocking": False,
+                      "args": variant_args(f"{OUT}/full_v2", f"{OUT}/{name}")})
     # the reports the paper's tables and figures are read from; none blocks, each can be rerun
     full = f"{OUT}/full_v2"
     for name, module, args in (

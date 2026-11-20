@@ -195,6 +195,22 @@
       ]
     },
     {
+      "name": "preflight static reference on blocks",
+      "module": "conf_pipeline.readings_declared",
+      "args": [
+        "reference",
+        "--out-dir",
+        "conf_pipeline/out/_preflight/full_v2",
+        "--exploratory",
+        "--from-window",
+        "5",
+        "--block-windows",
+        "1",
+        "--min-blocks",
+        "2"
+      ]
+    },
+    {
       "name": "preflight e3_mechanism_v2 runs",
       "campaign": "conf_pipeline/campaigns/e3_mechanism_v2.json",
       "stage": "runs",
@@ -264,7 +280,7 @@
         "--headroom-ceiling",
         "0.9",
         "--headroom-split",
-        "cross"
+        "crossfit"
       ]
     },
     {
@@ -605,6 +621,20 @@
         }
       },
       "require_ok": true
+    },
+    {
+      "name": "preflight variant beside base",
+      "module": "conf_pipeline.readings_v2",
+      "args": [
+        "variant",
+        "--base",
+        "conf_pipeline/out/_preflight/full_v2",
+        "--variant",
+        "conf_pipeline/out/_preflight/fidelity_v2_hpstream_init2000",
+        "--differs-in",
+        "pins",
+        "--strict"
+      ]
     },
     {
       "name": "label reach of the real streams",
@@ -1194,6 +1224,16 @@
       ]
     },
     {
+      "name": "static reference on blocks",
+      "module": "conf_pipeline.readings_declared",
+      "blocking": false,
+      "args": [
+        "reference",
+        "--out-dir",
+        "conf_pipeline/out/full_v2"
+      ]
+    },
+    {
       "name": "replay on common windows",
       "module": "conf_pipeline.readings_v2",
       "blocking": false,
@@ -1255,6 +1295,51 @@
       ]
     },
     {
+      "name": "fidelity_v2_birch_global5 beside full_v2",
+      "module": "conf_pipeline.readings_v2",
+      "blocking": false,
+      "args": [
+        "variant",
+        "--base",
+        "conf_pipeline/out/full_v2",
+        "--variant",
+        "conf_pipeline/out/fidelity_v2_birch_global5",
+        "--differs-in",
+        "pins",
+        "--strict"
+      ]
+    },
+    {
+      "name": "fidelity_v2_birch_global20 beside full_v2",
+      "module": "conf_pipeline.readings_v2",
+      "blocking": false,
+      "args": [
+        "variant",
+        "--base",
+        "conf_pipeline/out/full_v2",
+        "--variant",
+        "conf_pipeline/out/fidelity_v2_birch_global20",
+        "--differs-in",
+        "pins",
+        "--strict"
+      ]
+    },
+    {
+      "name": "fidelity_v2_hpstream_init2000 beside full_v2",
+      "module": "conf_pipeline.readings_v2",
+      "blocking": false,
+      "args": [
+        "variant",
+        "--base",
+        "conf_pipeline/out/full_v2",
+        "--variant",
+        "conf_pipeline/out/fidelity_v2_hpstream_init2000",
+        "--differs-in",
+        "pins",
+        "--strict"
+      ]
+    },
+    {
       "name": "full_v2 report",
       "module": "conf_pipeline.report",
       "blocking": false,
@@ -1278,7 +1363,7 @@
         "--headroom-ceiling",
         "0.9",
         "--headroom-split",
-        "cross"
+        "crossfit"
       ]
     },
     {
@@ -1366,7 +1451,7 @@
         "--headroom-ceiling",
         "0.9",
         "--headroom-split",
-        "cross"
+        "crossfit"
       ]
     },
     {

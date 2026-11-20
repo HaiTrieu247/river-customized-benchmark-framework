@@ -8,6 +8,7 @@
     "replicates.level",
     "informative_source",
     "headroom",
+    "static_reference",
     "heldout_choice",
     "axis_rule"
   ],
@@ -76,12 +77,38 @@
   "headroom": {
     "gap": 0.05,
     "ceiling": 0.9,
-    "split": "cross",
+    "split": "crossfit",
     "anchor": [
       "confstream",
       "frozen_prefix"
     ],
     "metric": "ari"
+  },
+  "static_reference": {
+    "block_windows": 5,
+    "min_blocks_per_half": 2,
+    "from_window": 22,
+    "folds": [
+      "covtype",
+      "kdd99",
+      "insects_abrupt_balanced",
+      "insects_abrupt_imbalanced",
+      "insects_gradual_balanced",
+      "insects_gradual_imbalanced",
+      "insects_incremental_balanced",
+      "insects_incremental_abrupt_balanced",
+      "insects_incremental_reoccurring_balanced",
+      "electricity",
+      "shuttle",
+      "rialto",
+      "sensor"
+    ],
+    "arms": [
+      "default",
+      "scaled_default",
+      "confstream",
+      "frozen_prefix"
+    ]
   },
   "heldout_choice": {
     "comparator": "default",

@@ -2,6 +2,7 @@
 
     python -m conf_pipeline.readings_declared primary --out-dir conf_pipeline/out/e3_mechanism_v2
     python -m conf_pipeline.readings_declared sources --out-dir conf_pipeline/out/full_v2
+    python -m conf_pipeline.readings_declared reference --out-dir conf_pipeline/out/full_v2
 
 ``primary``: every primary contrast of the families whose campaign made ``--out-dir``, at the family's
 unit of inference (the source block), with an exact sign-flip test, Holm's correction within the family,
@@ -218,6 +219,170 @@ def source_table(rows: list[dict], rule: dict) -> dict[str, pd.DataFrame]:
     return {"summary": summary, "blocks": bt, "folds": ft}
 
 
+#: The reference constructions of the ``reference`` reading: name -> whether the configurations taken from
+#: the tuned runs are among the candidates.
+BLOCKED_CONSTRUCTIONS: dict[str, bool] = {"blocked": True, "blocked_without_tuned": False}
+#: The published reference: selected on the whole region and read on it (``oracle_static``).
+CURRENT = "current"
+#: The published reference read on the reporting blocks of the cells that have a ``blocked`` reference: the
+#: same windows and the same cells as the blocked constructions, so that what stands between its rows and
+#: theirs is the reference alone.
+CURRENT_ON_REPORTING = "current_on_reporting_blocks"
+REFERENCE_ARM = "oracle_static"
+REFERENCE_SUMMARY_COLS = ["construction", "n_cells", "n_ok", "n_too_short", "n_other", "block_windows",
+                          "min_blocks_per_half", "from_window"]
+#: The columns of ``analysis_support.aggregate_contrast`` that count the points two paired runs share. Under the
+#: blocked constructions an arm is set against one number, no window is paired with a window of the reference,
+#: and these columns are left empty rather than filled with a zero that was never read.
+UNPAIRED_COLS = ("n_point_identical", "n_point_differs", "n_point_undetermined")
+
+
+def reference_tables(tw: pd.DataFrame, sweep_win: pd.DataFrame, rule: dict, n_boot: int = 2000,
+                     boot_seed: int = 0, level: float = 0.95) -> dict[str, pd.DataFrame]:
+    """Every arm of ``rule["arms"]`` against the static reference under four constructions, on the streams of
+    ``rule["folds"]``: ``current`` (the published one: ``arm - oracle_static`` on every tail window,
+    ``analysis_support.paired_contrast``), ``blocked`` and ``blocked_without_tuned``
+    (``robustness.blocked_reference`` with and without the configurations taken from the tuned runs; the arm
+    is then read on the reporting blocks only, the windows the reference was not picked on), and
+    ``current_on_reporting_blocks`` (the published reference again, paired as ``current`` is, but on the
+    reporting blocks and on the cells that have a ``blocked`` reference: the windows and the cells the blocked
+    constructions read, so that the difference between its rows and theirs is the reference alone and the same
+    for every arm, where ``current`` differs from them by the windows and the streams as well).
+
+    ``tw``: ``analysis_support.tail_windows``; ``sweep_win``: ``robustness.load_sweep_measures``. Tables:
+    ``reference`` (per construction and (algo, fold): the configuration, the reading it was picked on, the
+    one it reports, the blocks in each half, the status), ``cells``, ``blocks`` and ``groups``
+    (``analysis_support.aggregate_contrast`` of ``arm - reference`` per construction and arm: a replicate of
+    the arm against the one reading of the reference: the reference's own noise is in no standard error, the
+    window counts are the arm's reporting windows, and ``UNPAIRED_COLS`` are empty) and ``summary`` (the
+    (algorithm, stream) cells with a reference, left out for a region too short, left out for another reason)."""
+    from . import robustness as R
+
+    column = AS.METRICS["ari"]
+    folds, start, block = list(rule["folds"]), int(rule["from_window"]), int(rule["block_windows"])
+    tw = tw[tw["fold"].isin(folds)] if len(tw) else tw
+    sweep_win = sweep_win[sweep_win["fold"].isin(folds)] if len(sweep_win) else sweep_win
+    refs, levels, summary = [], {"cells": [], "blocks": [], "groups": []}, []
+
+    def keep(agg, construction, arm, paired=True):
+        for name, store in levels.items():
+            df = agg[name]
+            if not len(df):
+                continue
+            if not paired:
+                df = df.assign(**{c: float("nan") for c in UNPAIRED_COLS if c in df})
+            store.append(df.assign(construction=construction, arm=arm))
+
+    for arm in rule["arms"]:
+        if len(tw) and {arm, REFERENCE_ARM} <= set(tw["arm"]):
+            keep(AS.aggregate_contrast(AS.paired_contrast(tw, arm, REFERENCE_ARM, column), n_boot=n_boot,
+                                       boot_seed=boot_seed, level=level), CURRENT, arm)
+    report_tw = tw[(tw["window"] >= start) & (R.block_half(tw["window"], start, block) == R.REPORT_HALF)] if len(tw) else tw
+    for construction, incumbents in BLOCKED_CONSTRUCTIONS.items():
+        ref = R.blocked_reference(sweep_win, start, block, int(rule["min_blocks_per_half"]), incumbents, column)
+        refs.append(ref.assign(construction=construction))
+        short = ref["status"].str.startswith("region too short")
+        summary.append({"construction": construction, "n_cells": int(len(ref)), "n_ok": int((ref["status"] == "ok").sum()),
+                        "n_too_short": int(short.sum()), "n_other": int((~short & (ref["status"] != "ok")).sum()),
+                        "block_windows": block, "min_blocks_per_half": int(rule["min_blocks_per_half"]),
+                        "from_window": start})
+        value = {(a, f): v for a, f, v, s in zip(ref["algo"], ref["fold"], ref["report_value"], ref["status"]) if s == "ok"}
+        for arm in rule["arms"]:
+            sub = report_tw[report_tw["arm"] == arm] if len(report_tw) else report_tw
+            if not len(sub):
+                continue
+            runs = (sub.dropna(subset=[column]).groupby(["algo", "fold", "seed", "model_seed"], dropna=False, sort=True)[column]
+                    .agg(a_mean="mean", n_common="size").reset_index())
+            runs = runs[[(a, f) in value for a, f in zip(runs["algo"], runs["fold"])]]
+            if not len(runs):
+                continue
+            runs["delta"] = runs["a_mean"] - [value[(a, f)] for a, f in zip(runs["algo"], runs["fold"])]
+            runs["group"] = runs["fold"].map(C.stream_group)
+            runs["block"] = runs["fold"].map(C.source_block)
+            keep(AS.aggregate_contrast(runs, n_boot=n_boot, boot_seed=boot_seed, level=level), construction, arm,
+                 paired=False)
+        if construction == "blocked":
+            # the published reference on the very windows and cells this construction reads
+            like = report_tw[[(a, f) in value for a, f in zip(report_tw["algo"], report_tw["fold"])]] if len(report_tw) else report_tw
+            for arm in rule["arms"]:
+                if len(like) and {arm, REFERENCE_ARM} <= set(like["arm"]):
+                    keep(AS.aggregate_contrast(AS.paired_contrast(like, arm, REFERENCE_ARM, column), n_boot=n_boot,
+                                               boot_seed=boot_seed, level=level), CURRENT_ON_REPORTING, arm)
+    cat = lambda xs: pd.concat(xs, ignore_index=True) if xs else pd.DataFrame()  # noqa: E731
+    lead = ["construction", "arm"]
+    out = {"reference": cat(refs)}
+    for name, store in levels.items():
+        df = cat(store)
+        out[name] = df[[*lead, *[c for c in df.columns if c not in lead]]] if len(df) else df
+    out["summary"] = pd.DataFrame(summary, columns=REFERENCE_SUMMARY_COLS)
+    return out
+
+
+def notes_reference(declared: dict, path: Path, sha256: str, exploratory: bool, rule: dict,
+                    level: float = 0.95) -> list[str]:
+    notes = D.head_lines(declared, exploratory)
+    notes += [
+        f"The static reference read without the windows it was picked on. Declared file: {D.shown(path)} "
+        f"(SHA-256 {sha256}).",
+        f"`{CURRENT}`: the published reference (the arm `{REFERENCE_ARM}`), the swept configuration with the best "
+        "tail mean, rerun and read on the same windows: on a real stream it is picked on the windows it reports, "
+        "and a deterministic algorithm's rerun is the very run it was picked on. Here `delta` is the arm minus "
+        "that rerun on every tail window the two read, paired as every contrast of the reports is.",
+        f"`blocked` and `blocked_without_tuned`: the windows from {rule['from_window']} on are cut into blocks of "
+        f"{rule['block_windows']}; the blocks at even positions (the first one included) pick the configuration, "
+        "those at odd positions report it, and under these two constructions an arm is read on the reporting "
+        "blocks only. `blocked_without_tuned` leaves the configurations taken from the tuned runs out of the "
+        "candidates. Here `delta` is a run of the arm, on its reporting windows, minus ONE number: the "
+        "reference's mean over the reporting windows (`report_value`: every window weighs the same, and the "
+        "windows of every seed the sweep ran are pooled). The standard error, the replicate count and the "
+        "interval are the arm's alone: the reference's own noise is in none of them. `n_common` and "
+        "`n_pair_windows` count the arm's reporting windows, and the point-support columns are empty, since no "
+        "window is paired with a window of the reference.",
+        f"`{CURRENT_ON_REPORTING}`: the published reference once more, paired with the arm as `{CURRENT}` is, but "
+        "on the reporting blocks only and on the (algorithm, stream) cells that have a `blocked` reference. It "
+        "reads the very windows and cells `blocked` reads, so the difference between its rows and the `blocked` "
+        "rows is the reference alone, the same for every arm. For an algorithm that takes no model seed that "
+        "difference is what the published reference loses when it is not read where it was picked (0 when both "
+        "pick the same configuration). For an algorithm that takes a model seed it also holds the difference "
+        "between the rerun of the published configuration and the sweep's own run of the configuration `blocked` "
+        "picks, which is not zero even when the two are one configuration: `blocked` is read on the sweep's runs, "
+        f"this construction on the rerun. The rows of `{CURRENT}` differ from the blocked ones by the windows and "
+        "the cells as well, and are not to be set against them for that.",
+        "What the blocks remove and what they leave. A configuration is no longer read on the windows that picked "
+        "it, so the optimism of a maximum over the candidates is gone. Neighbouring windows resemble each other, "
+        "which is why whole blocks alternate and not single windows; the windows at the edge of a block still "
+        "neighbour a window of the other half, and a change of the stream inside the region can leave the two "
+        "halves under different regimes. The two halves need not hold the same number of windows (a short last "
+        "block, windows with a single class): `reference` gives the blocks of each half.",
+        f"A stream needs {rule['min_blocks_per_half']} blocks in each half; `summary` counts the (algorithm, "
+        "stream) cells left out for a region too short, and `reference` says why for each. Generated streams are "
+        "not read here: their reference is picked on a realisation of its own, apart from the ones the arms run on.",
+        "`scaled_default` of an algorithm without a distance parameter is its `default` (the run is skipped as "
+        "identical): it reads the default's windows here, so that every arm is read on the same algorithms.",
+        "`cells`, `blocks` and `groups` are `arm - reference` (negative: the arm is below the reference), "
+        "aggregated as every contrast is: per (algorithm, stream), per source block, per stream group. The "
+        f"interval of a cell is a Student interval over its replicates at level {level:g} (`replicates.level`); "
+        "the interval of a group mean redraws the source blocks (95%). They are descriptive: no test is declared "
+        "on them.",
+    ]
+    return notes
+
+
+def cmd_reference(out_dir: Path, rule: dict, level: float = 0.95) -> dict[str, pd.DataFrame]:
+    from . import robustness as R
+
+    runs = AS.run_table(out_dir)
+    tw = AS.tail_windows(out_dir, runs)
+    # an algorithm without a distance parameter has no scaled_default run (it is its default): read the
+    # default's windows there, as the contrast report does, so that every arm is read on the same algorithms
+    tw, _ = AS.fill_identical_windows(tw)
+    sweep_win, _, _ = R.load_sweep_measures(out_dir, columns=(AS.METRICS["ari"],))
+    if sweep_win.empty:
+        raise SystemExit(f"{Path(out_dir) / 'sweep_windows.jsonl'} is missing or empty: the reference is read from "
+                         "the sweep's windows (the campaign's `sweep` stage)")
+    return reference_tables(tw, sweep_win, rule, level=level)
+
+
 def families_of(declared: dict, out_dir: Path) -> list[dict]:
     """The declared families whose campaign made ``out_dir``: a campaign writes into the dir of its name,
     so a family is matched by the last component of ``out_dir`` alone. The preflight's miniature of a
@@ -358,13 +523,18 @@ def _save(out_dir: Path, name: str, tables: dict[str, pd.DataFrame], notes: list
 def main(argv=None) -> None:
     ap = argparse.ArgumentParser(prog="python -m conf_pipeline.readings_declared", description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="command", required=True)
-    for name in ("primary", "sources"):
+    for name in ("primary", "sources", "reference"):
         sp = sub.add_parser(name)
         sp.add_argument("--out-dir", type=Path, required=True)
         sp.add_argument("--declared", type=Path, default=None, help="the declared analysis (default: the campaigns' file)")
         sp.add_argument("--exploratory", action="store_true",
                         help="read a dir that was not made under the declared file; the tables go under "
                              "report/exploratory/")
+        if name == "reference":
+            sp.add_argument("--block-windows", type=int, default=None, help="windows per block (declared: "
+                                                                             "static_reference.block_windows)")
+            sp.add_argument("--min-blocks", type=int, default=None, help="blocks a stream needs in each half")
+            sp.add_argument("--from-window", type=int, default=None, help="the first window of the region read")
     a = ap.parse_args(argv)
     declared = D.load(a.declared) if a.exploratory else D.check(a.out_dir, a.declared)
     path = Path(a.declared or D.DEFAULT)
@@ -372,6 +542,22 @@ def main(argv=None) -> None:
     if a.command == "primary":
         notes = notes_for({**declared, "families": families_of(declared, a.out_dir)}, path, sha, a.exploratory)
         tables = cmd_primary(a.out_dir, declared)
+    elif a.command == "reference":
+        if "static_reference" not in declared:
+            raise SystemExit("the declared analysis has no static_reference rule")
+        given = {"block_windows": a.block_windows, "min_blocks_per_half": a.min_blocks, "from_window": a.from_window}
+        rule = dict(declared["static_reference"])
+        if a.exploratory:               # an exploratory reading may take other values; a declared one may not
+            rule.update({k: v for k, v in given.items() if v is not None})
+        else:
+            for k, v in given.items():
+                D.require(declared, f"static_reference.{k}", v)
+        # the level of a cell's interval is the declared one, as in the other readings; an exploratory reading
+        # of a file that states none falls back on the usual 0.95
+        level = (float((declared.get("replicates") or {}).get("level", 0.95)) if a.exploratory
+                 else float(D.require(declared, "replicates.level")))
+        tables = cmd_reference(a.out_dir, rule, level=level)
+        notes = notes_reference(declared, path, sha, a.exploratory, rule, level=level)
     else:
         tables = cmd_sources(a.out_dir, declared)
         code = {k: tables["summary"].iloc[0][k] for k in ("label_reach_code", "runs_code", "code_matches_runs")}

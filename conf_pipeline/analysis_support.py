@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import json
 import math
+import warnings
 from pathlib import Path
 from typing import Iterable
 
@@ -533,7 +534,79 @@ HEADROOM_COLS = ["algo", "fold", "group", "block", "gap", "top_arm", "top_value"
 #: read and the pooled mean reads low (a conservative reading, not an unbiased one). The halves are the even and
 #: the odd positions of the sorted replicate seeds (tuner seeds on a real stream, realisations on a generated
 #: one), fixed by the seed numbers before any run; a fixed run made once sits in both (``half_windows``).
-HEADROOM_SPLITS: tuple[str, ...] = ("none", "alternate", "cross")
+#: ``crossfit`` filters as ``cross`` does but never pools the two readings in a cell: each direction is
+#: aggregated apart and the two results are averaged (``crossfit_groups``). Each half is read on the cells the
+#: other half let in, so no reading rests on the replicates that chose its cells; a cell that only one half let
+#: in is still read on the other half alone.
+HEADROOM_SPLITS: tuple[str, ...] = ("none", "alternate", "cross", "crossfit")
+#: The splits in which each half of the replicates filters the cells the other half reads.
+TWO_WAY_SPLITS: tuple[str, ...] = ("cross", "crossfit")
+
+
+def crossfit_groups(directions: dict[str, dict[str, pd.DataFrame]], n_boot: int = 2000, boot_seed: int = 0,
+                    level: float = 0.95) -> pd.DataFrame:
+    """One contrast read both ways round: per row of ``groups`` (``level``, ``unit``), the mean over the
+    directions of their ``delta_block_mean``.
+
+    ``directions``: the name of a filtering half -> ``aggregate_contrast`` of the rows the OTHER half reads on
+    the cells that half let in. Within one direction the cells are chosen without the replicates that are read,
+    so, if the replicates of a cell are independent draws, its mean reads the mean effect over the cells its
+    filtering half lets in without the bias of that selection. The two directions read two such sets of cells:
+    their mean weighs the two equally whatever their sizes, and a row that only one direction has is that
+    direction alone (``n_directions`` 1). The two readings of one cell are never averaged inside the cell: that
+    pooling weighs a cell only one half let in as much as a cell both did, and reads low (the ``cross`` split).
+    A fixed configuration run once sits in both halves (``half_windows``): its part in the choice of the cells
+    (the ceiling check) is not split.
+
+    Columns: ``level``, ``unit``, ``delta_block_mean``, ``ci_low`` and ``ci_high`` (``group`` rows with three
+    source blocks or more: the blocks either direction reads are redrawn together, each direction's mean over
+    blocks is recomputed on the draw and the two are averaged; percentile interval at ``level``), ``n_blocks``
+    (``group`` rows: the blocks either direction reads; other rows: the larger of the two directions' counts),
+    ``n_directions`` (the directions that have the row: 1 when the other half let no cell of the unit in) and,
+    per direction, ``delta_<name>`` and ``n_blocks_<name>``. A bootstrap draw from which one direction is absent
+    is read on the other alone. The other columns of ``aggregate_contrast``'s ``groups`` (the median, the blocks
+    above and below zero, the cell counts) are not combined: they stand in each direction's own rows."""
+    names = list(directions)
+    groups = {n: directions[n].get("groups", pd.DataFrame()) for n in names}
+    keys: list[tuple] = []
+    for n in names:
+        if len(groups[n]):
+            keys += [k for k in zip(groups[n]["level"], groups[n]["unit"]) if k not in keys]
+    rows = []
+    for lvl, unit in keys:
+        delta, n_blocks = {}, {}
+        for n in names:
+            g = groups[n]
+            hit = g[(g["level"] == lvl) & (g["unit"] == unit)] if len(g) else g
+            delta[n] = float(hit["delta_block_mean"].iloc[0]) if len(hit) else np.nan
+            n_blocks[n] = int(hit["n_blocks"].iloc[0]) if len(hit) else 0
+        have = [v for v in delta.values() if v == v]
+        row = {"level": lvl, "unit": unit, "delta_block_mean": float(np.mean(have)) if have else np.nan,
+               "ci_low": np.nan, "ci_high": np.nan, "n_blocks": max(n_blocks.values()), "n_directions": len(have),
+               **{f"delta_{n}": delta[n] for n in names}, **{f"n_blocks_{n}": n_blocks[n] for n in names}}
+        if lvl == "group":
+            per = []
+            for n in names:
+                b = directions[n].get("blocks", pd.DataFrame())
+                b = b if not len(b) or unit == "all" else b[b["group"] == unit]
+                per.append(pd.Series(b["delta"].to_numpy(dtype=float), index=list(zip(b["group"], b["block"])))
+                           if len(b) else pd.Series(dtype=float))
+            union = sorted(set().union(*(s.index for s in per)))
+            row["n_blocks"] = len(union)
+            if len(union) >= 3:
+                arr = np.array([s.reindex(union).to_numpy(dtype=float) for s in per])      # directions x blocks
+                idx = np.random.default_rng(boot_seed).integers(0, len(union), size=(n_boot, len(union)))
+                with np.errstate(invalid="ignore"), warnings.catch_warnings():
+                    warnings.simplefilter("ignore", category=RuntimeWarning)       # a draw one direction is absent from
+                    means = np.nanmean(np.nanmean(arr[:, idx], axis=2), axis=0)
+                means = means[~np.isnan(means)]
+                if len(means):
+                    lo, hi = np.quantile(means, [(1 - level) / 2, 1 - (1 - level) / 2])
+                    row["ci_low"], row["ci_high"] = float(lo), float(hi)
+        rows.append(row)
+    cols = ["level", "unit", "delta_block_mean", "ci_low", "ci_high", "n_blocks", "n_directions",
+            *[f"delta_{n}" for n in names], *[f"n_blocks_{n}" for n in names]]
+    return pd.DataFrame(rows, columns=cols)
 
 
 def replicate_halves(tw: pd.DataFrame) -> tuple[set, set, set]:

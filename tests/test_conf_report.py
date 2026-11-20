@@ -1217,3 +1217,152 @@ def test_contrasts_end_to_end_on_a_split_dir_with_failures_and_coverage(tmp_path
     paths = report.write_contrasts(out)
     assert (out / "report" / "contrasts" / "contrasts.md").exists() and len(paths) == 10
     assert (out / "report" / "contrasts" / "costs.csv").exists()
+
+
+# --- the headroom subset read both ways round and averaged (plan 3b of 2026-11-20) -------------------------
+
+RULE = {"gap": 0.05, "ceiling": 0.90}
+
+
+def test_crossfit_reads_each_direction_apart_and_averages_the_two(tmp_path):
+    out = _headroom_dir(tmp_path)
+    t = report.contrast_tables(out, n_boot=50, headroom={**RULE, "split": "crossfit"})
+    cells = t["cells"].query("contrast == 'confstream-frozen_prefix' and metric == 'ari'")
+    a = cells.query("subset == 'headroom_a'").set_index("fold")["delta"]      # let in by 101, 103; read on 102, 104
+    b = cells.query("subset == 'headroom_b'").set_index("fold")["delta"]      # let in by 102, 104; read on 101, 103
+    assert a.to_dict() == pytest.approx({"covtype": 0.20, "kdd99": 0.0}) and b.to_dict() == pytest.approx({"covtype": 0.20})
+    assert "headroom" not in set(t["cells"]["subset"])                        # no cell pools the two directions
+    g = t["groups"].query("contrast == 'confstream-frozen_prefix' and metric == 'ari' and level == 'group' and unit == 'real'")
+    by = g.set_index("subset")
+    assert by.loc["headroom_a", "delta_block_mean"] == pytest.approx(0.10)    # blocks covtype 0.20, kdd99 0.00
+    assert by.loc["headroom_b", "delta_block_mean"] == pytest.approx(0.20)    # block covtype alone
+    row = by.loc["headroom"]
+    assert row["delta_block_mean"] == pytest.approx(0.15) and row["n_directions"] == 2
+    assert (row["delta_a"], row["delta_b"], row["n_blocks"]) == (pytest.approx(0.10), pytest.approx(0.20), 2)
+    pooled = report.contrast_tables(out, n_boot=50, headroom={**RULE, "split": "cross"})["groups"].query(
+        "contrast == 'confstream-frozen_prefix' and metric == 'ari' and level == 'group' and unit == 'real' and subset == 'headroom'")
+    assert pooled["delta_block_mean"].iloc[0] == pytest.approx(0.10)          # covtype 0.20 and kdd99 0.00 weigh the same
+    (s,) = t["headroom"].query("group == 'real'").to_dict("records")
+    assert (s["split"], s["n_eligible"], s["n_eligible_every_half"], s["n_read"]) == ("crossfit", 2, 1, 2)
+
+
+def _agg(blocks):
+    """blocks: {(group, block): delta} -> the two tables ``crossfit_groups`` reads."""
+    b = pd.DataFrame([{"group": g, "block": k, "delta": v, "n_algorithms": 1} for (g, k), v in blocks.items()])
+    rows = [{"level": "group", "unit": u, "delta_block_mean": float(s["delta"].mean()), "n_blocks": len(s)}
+            for u, s in [*b.groupby("group"), ("all", b)]]
+    return {"blocks": b, "groups": pd.DataFrame(rows)}
+
+
+def test_crossfit_groups_average_the_directions_and_redraw_the_blocks_together():
+    a = _agg({("real", "b1"): 0.10, ("real", "b2"): 0.20, ("real", "b3"): 0.30})
+    b = _agg({("real", "b1"): 0.30, ("real", "b2"): 0.40, ("real", "b4"): 0.50})
+    out = AS.crossfit_groups({"a": a, "b": b}, n_boot=400, boot_seed=0).set_index(["level", "unit"])
+    row = out.loc[("group", "real")]
+    assert row["delta_block_mean"] == pytest.approx(0.30) and (row["delta_a"], row["delta_b"]) == (pytest.approx(0.20), pytest.approx(0.40))
+    assert (row["n_blocks"], row["n_blocks_a"], row["n_blocks_b"], row["n_directions"]) == (4, 3, 3, 2)   # b1..b4
+    assert 0.10 <= row["ci_low"] < 0.30 < row["ci_high"] <= 0.50
+    one = AS.crossfit_groups({"a": a, "b": {"blocks": pd.DataFrame(), "groups": pd.DataFrame()}}, n_boot=50)
+    row = one.set_index(["level", "unit"]).loc[("group", "real")]
+    assert row["delta_block_mean"] == pytest.approx(0.20) and row["n_directions"] == 1 and np.isnan(row["delta_b"])
+    two = AS.crossfit_groups({"a": _agg({("real", "b1"): 0.1}), "b": _agg({("real", "b2"): 0.3})}, n_boot=50)
+    row = two.set_index(["level", "unit"]).loc[("group", "real")]
+    assert row["delta_block_mean"] == pytest.approx(0.2) and np.isnan(row["ci_low"]) and row["n_blocks"] == 2
+    assert AS.crossfit_groups({"a": {"groups": pd.DataFrame(), "blocks": pd.DataFrame()},
+                               "b": {"groups": pd.DataFrame(), "blocks": pd.DataFrame()}}).empty
+
+
+def test_the_contrast_report_describes_the_crossfit_reading(tmp_path):
+    out = _headroom_dir(tmp_path)
+    paths = report.write_contrasts(out, headroom={**RULE, "split": "crossfit"})
+    md = next(p for p in paths if p.name == "contrasts.md").read_text()
+    assert "aggregated apart" in md and "`headroom_a`" in md and "let in by at least one half (1 by both)" in md
+    assert "independent draws" in md and "`n_directions` is 1 where the other half let no cell in" in md
+    assert "weighs them equally" in md and "still read on the other half alone" in md
+    head = next(line for line in md.splitlines() if line.startswith("| metric | subset | unit |"))
+    assert "| n_directions | delta_a | delta_b | n_blocks |" in head      # the table says what the row is a mean of
+    section = md.split("## `confstream-frozen_prefix`")[1].split("\n## ")[0]
+    row = next(line for line in section.splitlines() if line.startswith("| ari | headroom | real |"))
+    assert "| 2 | 0.1000 | 0.2000 | 2 |" in row                           # both directions, their two readings, two blocks
+    groups = pd.read_csv(next(p for p in paths if p.name == "groups.csv"))
+    assert {"delta_a", "delta_b", "n_directions"} <= set(groups.columns)
+    plain = report.write_contrasts(out, rep_dir=tmp_path / "plain")
+    assert "n_directions" not in pd.read_csv(next(p for p in plain if p.name == "groups.csv")).columns
+    assert "n_directions" not in next(p for p in plain if p.name == "contrasts.md").read_text()
+
+
+def test_the_contrast_command_takes_crossfit_from_the_command_line(tmp_path):
+    out = _headroom_dir(tmp_path)
+    report.main(["--out-dir", str(out), "--contrasts", "--headroom-gap", "0.05", "--headroom-ceiling", "0.90",
+                 "--headroom-split", "crossfit"])
+    groups = pd.read_csv(out / "report" / "contrasts" / "groups.csv")
+    assert {"headroom", "headroom_a", "headroom_b"} <= set(groups["subset"])
+    assert pd.read_csv(out / "report" / "contrasts" / "headroom.csv")["split"].unique().tolist() == ["crossfit"]
+
+
+# --- the lagged ARI over every labelled window (plan 3b of 2026-11-20) -----------------------------------
+
+def test_the_reading_over_every_labelled_window_stands_beside_the_headline_one():
+    row = lambda algo, fold, arm, tail, every, share, status="ok": {  # noqa: E731
+        "algo": algo, "fold": fold, "arm": arm, "status": status, report.TAIL: tail, report.TAIL_ALL: every,
+        "single_class_window_share": share}
+    runs = pd.DataFrame([row("A", "kdd99", "confstream", 0.40, 0.70, 0.5), row("A", "kdd99", "confstream", 0.60, 0.90, 0.5),
+                         row("A", "kdd99", "default", 0.90, 0.90, 0.5, status="error"),
+                         row("A", "covtype", "confstream", 0.30, 0.30, 0.0),
+                         row("B", "covtype", "confstream", 0.30, None, 0.0)])     # written before the field existed
+    t = report.all_window_table(runs)
+    assert list(t.columns) == report.ALL_WINDOW_COLS
+    by = t.set_index(["algo", "fold", "arm"])
+    kdd = by.loc[("A", "kdd99", "confstream")]
+    assert (kdd["n_runs"], kdd[report.TAIL], kdd[report.TAIL_ALL]) == (2, pytest.approx(0.50), pytest.approx(0.80))
+    assert kdd["difference"] == pytest.approx(0.30) and kdd["single_class_window_share"] == pytest.approx(0.5)
+    assert by.loc[("A", "covtype", "confstream"), "difference"] == pytest.approx(0.0)
+    assert ("A", "kdd99", "default") not in by.index and ("B", "covtype", "confstream") not in by.index
+    assert report.all_window_table(runs.drop(columns=[report.TAIL_ALL])).empty
+
+
+def test_the_report_writes_the_table_of_every_labelled_window_only_for_runs_that_carry_it(out_dir):
+    import json
+
+    old = report.write_report(out_dir)
+    assert "all_windows.csv" not in {p.name for p in old}                       # runs made before the field: as before
+    assert "## Every labelled window" not in (out_dir / "report" / "report.md").read_text()
+    rows = [json.loads(line) for line in (out_dir / "runs.jsonl").read_text().splitlines()]
+    for r in rows:
+        if r.get("status") == "ok" and r.get("lag_ari_win_tail_mean") is not None:
+            r["lag_ari_all_win_tail_mean"] = r["lag_ari_win_tail_mean"] + 0.1
+    _write_jsonl(out_dir / "runs.jsonl", rows)
+    new = report.write_report(out_dir)
+    assert "all_windows.csv" in {p.name for p in new}
+    t = pd.read_csv(out_dir / "report" / "all_windows.csv")
+    assert len(t) and t["difference"].tolist() == pytest.approx([0.1] * len(t))
+    md = (out_dir / "report" / "report.md").read_text()
+    assert "## Every labelled window" in md and md.index("## Every labelled window") < md.index("## Arms vs default")
+
+
+def test_the_interval_of_the_crossfit_mean_stays_at_the_level_of_the_other_group_intervals(tmp_path):
+    gain = {"confstream": {s: 0.60 for s in (101, 102, 103, 104)}, "frozen_prefix": {s: 0.40 for s in (101, 102, 103, 104)},
+            "frozen_ensemble": {s: 0.50 for s in (101, 102, 103, 104)}}
+    more = {"confstream": {101: 0.70, 102: 0.50, 103: 0.70, 104: 0.50}, "frozen_prefix": gain["frozen_prefix"],
+            "frozen_ensemble": gain["frozen_ensemble"]}
+    out = _headroom_dir(tmp_path, extra={"shuttle": gain, "electricity": more})      # four source blocks
+    row = lambda level: report.contrast_tables(  # noqa: E731
+        out, n_boot=200, level=level, headroom={**RULE, "split": "crossfit"})["groups"].query(
+        "contrast == 'confstream-frozen_prefix' and metric == 'ari' and level == 'group' and unit == 'real' "
+        "and subset == 'headroom'").iloc[0]
+    a, b = row(0.95), row(0.90)
+    assert not np.isnan(a["ci_low"]) and a["ci_low"] < a["delta_block_mean"] < a["ci_high"]
+    assert (a["ci_low"], a["ci_high"]) == (b["ci_low"], b["ci_high"])                # --level is a cell's level
+
+
+def test_the_crossfit_table_prints_counts_as_counts_and_leaves_the_supplementary_table_alone(tmp_path):
+    out = _headroom_dir(tmp_path)
+    paths = report.write_contrasts(out, headroom={**RULE, "split": "crossfit"})
+    md = next(p for p in paths if p.name == "contrasts.md").read_text()
+    section = md.split("## `confstream-frozen_prefix`")[1].split("\n## ")[0]
+    heads = [line for line in section.splitlines() if line.startswith("| metric | subset | unit |")]
+    assert "n_directions" in heads[0] and not any("n_directions" in h for h in heads[1:])
+    names = [c.strip() for c in heads[0].strip("|").split("|")]
+    one = next(line for line in section.splitlines() if line.startswith("| ari | headroom_a | real |"))
+    cells = dict(zip(names, [c.strip() for c in one.strip("|").split("|")]))
+    assert (cells["n_blocks"], cells["n_algorithms"], cells["n_cells"], cells["n_directions"]) == ("2", "1", "2", "—")

@@ -7,6 +7,8 @@
     python -m conf_pipeline.readings_v2 budgets   --dirs ec20_10=.../e3_mechanism_v2 ec15_7=... --out DIR
     python -m conf_pipeline.readings_v2 freeze    --online .../e3_mechanism_v2 --dirs 10=.../freeze_v2_k10 \
         20=.../e3_mechanism_v2 40=... 60=... --out DIR
+    python -m conf_pipeline.readings_v2 variant   --base .../full_v2 --variant .../fidelity_v2_birch_global5 \
+        --differs-in pins
 
 Each writes CSV tables and a short markdown under ``<out-dir>/report/readings_v2/<name>/`` and reads only
 ``runs.jsonl``, ``windows.jsonl`` and the member and shadow logs. The functions take data frames, so the
@@ -26,6 +28,8 @@ tests state each rule on a table small enough to check by hand.
   point's own region, on one region after the latest freeze, and by windows since the freeze; a sensitivity
   of the frozen regime, never a way to choose its freeze. Each frozen run must share the online run's
   predictions through its freeze (``prefix``).
+- ``variant``: the runs of a dir that reran part of another with one setting changed, beside the runs of that
+  other dir with the same algorithm, stream, arm and seeds.
 """
 from __future__ import annotations
 
@@ -452,6 +456,132 @@ def budget_figure(table: pd.DataFrame, out: Path) -> list[Path]:
 
 # --- CLI ----------------------------------------------------------------------------------------------
 
+# --- a variant dir beside its base dir ---------------------------------------------------------------------
+
+#: What identifies a run in both dirs of a variant reading.
+VARIANT_KEY = ["algo", "fold", "arm", "seed", "model_seed"]
+#: The run-row fields that must be the same in a variant run and its base run, the one named by
+#: ``--differs-in`` left out: what the run reads and how it is tuned and scored. Logging switches (shadow
+#: members, the snapshot evaluation, member logs) are not in it: they change no reading.
+VARIANT_PROTOCOL = ("h", "n_samples", "n_samples_cap", "e_size", "e_test", "freeze_after_window", "stream_scaling",
+                    "scaling_window", "seed_policy", "score_partition", "tie_break", "selection_signal", "p_reset",
+                    "half_life_frac", "lam", "runtime_factor", "max_memory_mb", "max_micro_clusters", "data_seed",
+                    "stream_sha256", "pins")
+VARIANT_PAIR_COLS = [*VARIANT_KEY, "base", "variant", "delta", "base_setting", "variant_setting", "status"]
+VARIANT_CELL_COLS = ["algo", "fold", "arm", "group", "block", "base", "variant", "delta", "n_pairs", "se"]
+VARIANT_GROUP_COLS = ["arm", "group", "n_blocks", "n_cells", "base", "variant", "delta", "t_low", "t_high",
+                      "n_blocks_above_0", "n_blocks_below_0"]
+VARIANT_SUMMARY_COLS = ["differs_in", "base_settings", "variant_settings", "n_pairs", "n_ok", "n_same_setting",
+                        "n_protocol_differs", "n_no_reading", "n_base_only", "n_variant_only"]
+
+
+def _setting(v) -> str:
+    """A run-row value as text that compares across two frames: a missing value as ``None``, a whole number
+    the same whether a frame holds it as an int or a float, a dict whatever the order of its keys."""
+    import json
+
+    if isinstance(v, (dict, list, tuple)):
+        return json.dumps(v, sort_keys=True, default=str)
+    if v is None or pd.isna(v):
+        return "None"
+    if isinstance(v, (bool, np.bool_)):
+        return str(bool(v))
+    if isinstance(v, (int, float, np.integer, np.floating)):
+        return str(int(v)) if float(v).is_integer() else repr(float(v))
+    return str(v)
+
+
+def run_rows(out_dir: Path) -> pd.DataFrame:
+    """Every run row of ``out_dir``, whatever its status: the runs the dir attempted."""
+    r = _frame(Path(out_dir) / "runs.jsonl")
+    return r[r["kind"] == "run"].reset_index(drop=True) if len(r) and "kind" in r else r
+
+
+def _variant_base(base: pd.DataFrame, variant: pd.DataFrame, attempted: pd.DataFrame | None = None) -> pd.DataFrame:
+    """The base runs a variant dir can pair with: those of the (algo, arm) and of the streams it ran.
+    ``attempted`` (``run_rows`` of the variant dir) widens "ran" to every run the dir attempted, so that a
+    stream or an arm it lost to failures still counts among the base runs left without a pair."""
+    variant = attempted if attempted is not None and len(attempted) else variant
+    if base.empty or variant.empty:
+        return base.iloc[0:0]
+    ran, folds = set(zip(variant["algo"], variant["arm"])), set(variant["fold"])
+    keep = np.array([k in ran for k in zip(base["algo"], base["arm"])]) & base["fold"].isin(folds).to_numpy()
+    return base[keep]
+
+
+def variant_pairs(base: pd.DataFrame, variant: pd.DataFrame, differs_in: str, metric: str = METRIC) -> pd.DataFrame:
+    """One row per run that the variant dir and the base dir both hold (``VARIANT_KEY``), restricted to the
+    (algo, arm) the variant dir ran: the two readings of ``metric``, ``delta`` = variant - base, the value of
+    ``differs_in`` on each side and a ``status``: ``ok``; ``same setting`` when the two runs do not differ in
+    ``differs_in`` (the pair says nothing about it); or the protocol fields the two runs disagree on
+    (``VARIANT_PROTOCOL`` without ``differs_in``), which makes the pair unreadable; or ``no reading`` when a
+    run of an otherwise ok pair has no value of ``metric``. Only ``ok`` pairs are aggregated. A run only one
+    dir holds is counted by ``variant_tables``' ``summary``."""
+    if base.empty or variant.empty:
+        return pd.DataFrame(columns=VARIANT_PAIR_COLS)
+    base = _variant_base(base, variant)
+    fields = [f for f in VARIANT_PROTOCOL if f != differs_in]
+    key = lambda r: tuple(_setting(r.get(k)) for k in VARIANT_KEY)  # noqa: E731
+    b = {key(r): r for r in base.to_dict("records")}
+    rows = []
+    for r in variant.to_dict("records"):
+        o = b.get(key(r))
+        if o is None:
+            continue
+        bad = [f for f in fields if _setting(r.get(f)) != _setting(o.get(f))]
+        s_base, s_var = _setting(o.get(differs_in)), _setting(r.get(differs_in))
+        status = (f"protocol differs: {', '.join(bad)}" if bad else "same setting" if s_base == s_var else "ok")
+        vb, vv = pd.to_numeric(o.get(metric), errors="coerce"), pd.to_numeric(r.get(metric), errors="coerce")
+        if status == "ok" and (pd.isna(vb) or pd.isna(vv)):
+            status = "no reading"
+        rows.append({**{k: r.get(k) for k in VARIANT_KEY}, "base": vb, "variant": vv, "delta": vv - vb,
+                     "base_setting": s_base, "variant_setting": s_var, "status": status})
+    return pd.DataFrame(rows, columns=VARIANT_PAIR_COLS)
+
+
+def variant_tables(base: pd.DataFrame, variant: pd.DataFrame, differs_in: str, metric: str = METRIC,
+                   attempted: pd.DataFrame | None = None) -> dict[str, pd.DataFrame]:
+    """``variant_pairs`` and its levels: ``cells`` (per (algo, fold, arm): the means over the ok pairs, their
+    number and the standard error of the mean difference over them), ``groups`` (per arm and stream group: a
+    source block's cells averaged first, then the blocks; a Student interval over the blocks, descriptive) and
+    ``summary`` (the settings on each side, the pairs by status, the runs only one dir holds). ``n_base_only``
+    counts the base's ok runs, among the (algo, arm) and the streams the variant dir ran or, with ``attempted``
+    (``run_rows`` of the variant dir), attempted, that have no ok run of the variant dir beside them: a stream
+    the variant dir lost to failures shows there, one it never started does not."""
+    pairs = variant_pairs(base, variant, differs_in, metric)
+    ok = pairs[(pairs["status"] == "ok") & pairs["delta"].notna()]
+    cells = []
+    for (algo, fold, arm), g in ok.groupby(["algo", "fold", "arm"], sort=True):
+        cells.append({"algo": algo, "fold": fold, "arm": arm, "group": C.stream_group(fold), "block": C.source_block(fold),
+                      "base": float(g["base"].mean()), "variant": float(g["variant"].mean()),
+                      "delta": float(g["delta"].mean()), "n_pairs": int(len(g)), "se": I.paired_se(g["delta"].tolist())})
+    cells = pd.DataFrame(cells, columns=VARIANT_CELL_COLS)
+    groups = []
+    for arm, ca in cells.groupby("arm", sort=True):
+        blocks = ca.groupby(["group", "block"], sort=True)[["base", "variant", "delta"]].mean().reset_index()
+        for group in [*C.STREAM_GROUPS, "all"]:
+            bs = blocks if group == "all" else blocks[blocks["group"] == group]
+            if bs.empty:
+                continue
+            _, low, high = I.t_interval(bs["delta"].tolist())
+            groups.append({"arm": arm, "group": group, "n_blocks": int(len(bs)),
+                           "n_cells": int(len(ca if group == "all" else ca[ca["group"] == group])),
+                           "base": float(bs["base"].mean()), "variant": float(bs["variant"].mean()),
+                           "delta": float(bs["delta"].mean()), "t_low": low, "t_high": high,
+                           "n_blocks_above_0": int((bs["delta"] > 0).sum()), "n_blocks_below_0": int((bs["delta"] < 0).sum())})
+    held = lambda df: {tuple(_setting(r.get(k)) for k in VARIANT_KEY) for r in df.to_dict("records")}  # noqa: E731
+    kb, kv = held(_variant_base(base, variant, attempted)), held(variant)
+    summary = pd.DataFrame([{
+        "differs_in": differs_in,
+        "base_settings": "; ".join(sorted(set(pairs["base_setting"]))), "variant_settings": "; ".join(sorted(set(pairs["variant_setting"]))),
+        "n_pairs": int(len(pairs)), "n_ok": int((pairs["status"] == "ok").sum()),
+        "n_same_setting": int((pairs["status"] == "same setting").sum()),
+        "n_protocol_differs": int(pairs["status"].str.startswith("protocol differs").sum()) if len(pairs) else 0,
+        "n_no_reading": int((pairs["status"] == "no reading").sum()),
+        "n_base_only": len(kb - kv), "n_variant_only": len(kv - kb)}], columns=VARIANT_SUMMARY_COLS)
+    return {"groups": pd.DataFrame(groups, columns=VARIANT_GROUP_COLS), "cells": cells, "pairs": pairs, "summary": summary}
+
+
 def _markdown(df: pd.DataFrame) -> str:
     """A pipe table of ``df`` (floats to four decimals); pandas' own needs a package the repo does not require."""
     def cell(v):
@@ -493,6 +623,13 @@ def main(argv=None) -> None:
     sp.add_argument("--dirs", nargs="+", required=True, metavar="K=DIR", help="the frozen arm frozen after window K")
     sp.add_argument("--out", type=Path, required=True, help="where the tables go")
     sp.add_argument("--min-tail", type=int, default=10, help="windows a cell needs after its freeze")
+    sp = sub.add_parser("variant")
+    sp.add_argument("--base", type=Path, required=True, help="the out dir the variant is read beside")
+    sp.add_argument("--variant", type=Path, required=True, help="the out dir that ran the other setting")
+    sp.add_argument("--differs-in", required=True, help="the run-row field the two dirs differ in (pins, lam, ...)")
+    sp.add_argument("--metric", default=METRIC, help="the run-row reading that is compared")
+    sp.add_argument("--strict", action="store_true",
+                    help="exit 1 when no pair is ok or a pair differs in another protocol field")
     a = ap.parse_args(argv)
     if a.command == "replay":
         rep = _save(a.out_dir, "replay", cmd_replay(a.out_dir), [
@@ -529,6 +666,33 @@ def main(argv=None) -> None:
             "every k on the windows after the latest freeze, on the cells every k has; `since_freeze`: by windows "
             "after the freeze; `prefix`: windows up to k + 1 where the frozen run's predictions differ from the "
             "online run's (expected 0). Intervals redraw the seeds (the realisations on a synthetic stream)."])
+    elif a.command == "variant":
+        for d in (a.base, a.variant):               # before anything is written: a mistyped dir makes no report
+            if not (Path(d) / "runs.jsonl").exists():
+                raise SystemExit(f"{d} has no runs.jsonl: there is nothing to pair")
+        base, variant = ok_runs(a.base), ok_runs(a.variant)
+        for d, runs in ((a.base, base), (a.variant, variant)):
+            if a.metric not in runs:
+                raise SystemExit(f"--metric {a.metric}: no ok run of {d} carries it")
+        tables = variant_tables(base, variant, a.differs_in, a.metric, attempted=run_rows(a.variant))
+        # a reading other than the default one goes to a folder of its own: the plan's tables stay as they are
+        rep = _save(a.variant, "variant" if a.metric == METRIC else f"variant_{a.metric}", tables, [
+            f"The runs of this dir beside the runs of `{a.base}` with the same algorithm, stream, arm and seeds; "
+            f"`delta` = this dir minus the base, on `{a.metric}`. The two dirs are meant to differ in "
+            f"`{a.differs_in}` alone: a pair whose runs do not differ in it, or that differ in another protocol "
+            "field, is listed in `pairs` with its status and is in no mean.",
+            "`cells`: per (algorithm, stream, arm), over the ok pairs; `groups`: a source block's cells averaged "
+            "first, then the blocks, with a Student interval over the blocks. Descriptive: no test is declared on "
+            "this reading.",
+            "`summary` counts the pairs by status and the runs only one dir holds. `n_no_reading`: pairs of which "
+            "one run has no value of the reading. `n_base_only`: ok runs of the base, on the streams this dir "
+            "attempted, with no ok run of this dir beside them (a failed job, a stream lost to failures); a stream "
+            "this dir never started is not seen."])
+        s = tables["summary"].iloc[0]
+        if a.strict and (s["n_ok"] == 0 or s["n_protocol_differs"] > 0):
+            C.relabel_reports([rep], a.base, a.variant)
+            raise SystemExit(f"{rep}: {int(s['n_ok'])} ok pairs, {int(s['n_protocol_differs'])} pairs that differ in "
+                             f"another protocol field, {int(s['n_no_reading'])} without a reading (see pairs.csv)")
     else:
         runs = ok_runs(a.out_dir)
         rep = _save(a.out_dir, "factors", {"effects": factor_effects(paired_gain(runs)),
@@ -537,7 +701,7 @@ def main(argv=None) -> None:
             "intervals redraw the realisations."])
     read = {"replay": lambda: [a.out_dir], "factors": lambda: [a.out_dir],
             "scaling": lambda: [a.rolling, a.prefix], "criterion": lambda: [a.silhouette, a.signals],
-            "budgets": lambda: [d.split("=", 1)[1] for d in a.dirs],
+            "budgets": lambda: [d.split("=", 1)[1] for d in a.dirs], "variant": lambda: [a.base, a.variant],
             "freeze": lambda: [a.online, *[d.split("=", 1)[1] for d in a.dirs]]}[a.command]()
     C.relabel_reports([rep], *read)
     print(rep)

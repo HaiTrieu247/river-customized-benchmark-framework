@@ -248,3 +248,171 @@ def test_the_readings_over_realisations_carry_the_standard_error_of_their_mean()
     assert own["se"] == pytest.approx(0.1 / 3 ** 0.5) and own["n_seeds"] == 3
     one = RV._groups_of(cells[cells["seed"] == 101], "gap", ["k"], n_boot=50).iloc[0]
     assert np.isnan(one["se"])                                                # one realisation: no error
+
+
+# --- a variant dir beside its base dir (plan 3b of 2026-11-20) ---------------------------------------------
+
+PIN = {"n_macro_clusters": 5}
+
+
+def _vrun(arm, seed, value, fold="covtype", algo="BIRCH", **over):
+    return {"kind": "run", "algo": algo, "fold": fold, "arm": arm, "seed": seed, "model_seed": None,
+            "config_id": None, "status": "ok", "h": 1000, "n_samples": 100000, "e_size": 20, "lam": 0.1,
+            "stream_sha256": f"sha-{fold}", "lag_ari_win_tail_mean": value, "lag_ari_all_win_tail_mean": value / 2,
+            **over}
+
+
+def test_a_variant_run_pairs_with_the_base_run_of_the_same_algorithm_stream_arm_and_seeds():
+    base = pd.DataFrame([_vrun("confstream", 101, 0.50), _vrun("confstream", 102, 0.60),
+                         _vrun("default", None, 0.30),                         # an arm the variant dir did not run
+                         _vrun("confstream", 101, 0.90, algo="DenStream"),     # another algorithm
+                         _vrun("confstream", 101, 0.70, fold="scale_drift")])  # a stream the variant dir did not run
+    variant = pd.DataFrame([_vrun("confstream", 101, 0.40, pins=PIN), _vrun("confstream", 102, 0.70, pins=PIN),
+                            _vrun("confstream", 103, 0.10, pins=PIN)])         # no base run on seed 103
+    t = RV.variant_tables(base, variant, "pins")
+    pairs = t["pairs"]
+    assert list(pairs.columns) == RV.VARIANT_PAIR_COLS and list(pairs["status"]) == ["ok", "ok"]
+    assert pairs["delta"].tolist() == pytest.approx([-0.10, 0.10])            # the base's seeds are floats here
+    assert set(pairs["base_setting"]) == {"None"} and set(pairs["variant_setting"]) == {'{"n_macro_clusters": 5}'}
+    (cell,) = t["cells"].to_dict("records")
+    assert (cell["algo"], cell["fold"], cell["arm"], cell["n_pairs"]) == ("BIRCH", "covtype", "confstream", 2)
+    assert (cell["base"], cell["variant"], cell["delta"]) == (pytest.approx(0.55), pytest.approx(0.55), pytest.approx(0.0))
+    assert cell["se"] == pytest.approx(0.10)                                   # sd of (-0.1, 0.1) over sqrt(2)
+    (s,) = t["summary"].to_dict("records")
+    assert (s["n_pairs"], s["n_ok"], s["n_base_only"], s["n_variant_only"]) == (2, 2, 0, 1)
+    half = RV.variant_tables(base, variant, "pins", metric="lag_ari_all_win_tail_mean")["cells"].iloc[0]
+    assert half["base"] == pytest.approx(0.275)
+
+
+def test_a_pair_that_differs_elsewhere_or_not_at_all_is_listed_and_left_out_of_every_mean():
+    base = pd.DataFrame([_vrun("default", None, 0.30), _vrun("default", None, 0.30, fold="kdd99"),
+                         _vrun("default", None, 0.30, fold="shuttle")])
+    variant = pd.DataFrame([_vrun("default", None, 0.50, pins=PIN),
+                            _vrun("default", None, 0.90, fold="kdd99", pins=PIN, h=500),       # another window length
+                            _vrun("default", None, 0.90, fold="shuttle")])                     # nothing pinned
+    t = RV.variant_tables(base, variant, "pins")
+    status = t["pairs"].set_index("fold")["status"].to_dict()
+    assert status == {"covtype": "ok", "kdd99": "protocol differs: h", "shuttle": "same setting"}
+    assert list(t["cells"]["fold"]) == ["covtype"] and t["cells"].iloc[0]["delta"] == pytest.approx(0.20)
+    (s,) = t["summary"].to_dict("records")
+    assert (s["n_ok"], s["n_same_setting"], s["n_protocol_differs"]) == (1, 1, 1)
+    by_lam = RV.variant_tables(base, pd.DataFrame([_vrun("default", None, 0.5, lam=0.05)]), "lam")["pairs"]
+    assert by_lam["status"].tolist() == ["ok"] and by_lam["variant_setting"].tolist() == ["0.05"]
+    pinned = RV.variant_tables(base, variant, "lam")["pairs"].set_index("fold")["status"]
+    assert pinned["covtype"] == "protocol differs: pins"                       # pins is a protocol field when it is not the one read
+    empty = RV.variant_tables(base, variant.iloc[0:0], "pins")
+    assert empty["pairs"].empty and empty["groups"].empty and empty["summary"].iloc[0]["n_pairs"] == 0
+
+
+def test_the_variant_groups_average_a_source_blocks_streams_before_the_blocks():
+    from conf_pipeline import _common as C
+
+    folds = {"covtype": 0.10, "insects_abrupt_balanced": 0.30, "insects_gradual_balanced": 0.10}
+    base = pd.DataFrame([_vrun("default", None, 0.40, fold=f) for f in folds])
+    variant = pd.DataFrame([_vrun("default", None, 0.40 + d, fold=f, pins=PIN) for f, d in folds.items()])
+    assert C.source_block("insects_abrupt_balanced") == C.source_block("insects_gradual_balanced")
+    g = RV.variant_tables(base, variant, "pins")["groups"].set_index("group")
+    row = g.loc["real"]
+    assert (row["n_blocks"], row["n_cells"], row["n_blocks_above_0"]) == (2, 3, 2)
+    assert row["delta"] == pytest.approx(0.15)                                 # blocks 0.10 and 0.20
+    assert row["t_low"] < 0.15 < row["t_high"]
+    assert list(RV.variant_tables(base, variant, "pins")["groups"].columns) == RV.VARIANT_GROUP_COLS
+
+
+def test_the_variant_command_writes_beside_the_variant_dir_and_strict_refuses_an_unreadable_pairing(tmp_path):
+    import json
+
+    def write(name, rows):
+        d = tmp_path / name
+        d.mkdir()
+        (d / "runs.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+        return d
+
+    base = write("full_v2", [_vrun("default", None, 0.30), _vrun("default", None, 0.30, fold="kdd99")])
+    variant = write("fidelity", [_vrun("default", None, 0.50, pins=PIN), _vrun("default", None, 0.20, fold="kdd99", pins=PIN)])
+    RV.main(["variant", "--base", str(base), "--variant", str(variant), "--differs-in", "pins", "--strict"])
+    rep = variant / "report" / "readings_v2" / "variant"
+    assert {p.name for p in rep.iterdir()} == {"groups.csv", "cells.csv", "pairs.csv", "summary.csv", "variant.md"}
+    assert pd.read_csv(rep / "summary.csv").loc[0, "n_ok"] == 2 and not (base / "report").exists()
+    md = (rep / "variant.md").read_text()
+    assert "differ in `pins` alone" in md and "no test is declared" in md
+    other = write("other", [_vrun("default", None, 0.50, pins=PIN, h=500)])
+    with pytest.raises(SystemExit, match="0 ok pairs, 1 pairs that differ in another protocol field"):
+        RV.main(["variant", "--base", str(base), "--variant", str(other), "--differs-in", "pins", "--strict"])
+    assert (other / "report" / "readings_v2" / "variant" / "pairs.csv").exists()    # written before it refuses
+    RV.main(["variant", "--base", str(base), "--variant", str(other), "--differs-in", "pins"])   # not strict: it reads
+
+
+def test_the_variant_command_runs_as_a_module(tmp_path):
+    import json
+    import subprocess
+    import sys
+
+    for name, rows in (("full_v2", [_vrun("default", None, 0.30)]), ("fidelity", [_vrun("default", None, 0.50, pins=PIN)])):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "runs.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+    done = subprocess.run([sys.executable, "-m", "conf_pipeline.readings_v2", "variant", "--base", str(tmp_path / "full_v2"),
+                           "--variant", str(tmp_path / "fidelity"), "--differs-in", "pins", "--strict"],
+                          capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+    assert (tmp_path / "fidelity" / "report" / "readings_v2" / "variant" / "variant.md").exists()
+
+
+def test_a_pair_without_a_reading_is_not_ok_and_a_lost_stream_shows_among_the_base_runs_left_alone():
+    nan = float("nan")
+    base = pd.DataFrame([_vrun("default", None, 0.30), _vrun("default", None, 0.30, fold="kdd99"),
+                         _vrun("default", None, nan, fold="shuttle")])
+    variant = pd.DataFrame([_vrun("default", None, 0.50, pins=PIN), _vrun("default", None, 0.40, fold="shuttle", pins=PIN)])
+    lost = {**_vrun("default", None, nan, fold="kdd99", pins=PIN), "status": "timeout"}     # kdd99 never finished
+    t = RV.variant_tables(base, variant, "pins", attempted=pd.concat([variant, pd.DataFrame([lost])], ignore_index=True))
+    assert t["pairs"].set_index("fold")["status"].to_dict() == {"covtype": "ok", "shuttle": "no reading"}
+    assert list(t["cells"]["fold"]) == ["covtype"]
+    (s,) = t["summary"].to_dict("records")
+    assert (s["n_pairs"], s["n_ok"], s["n_no_reading"], s["n_base_only"], s["n_variant_only"]) == (2, 1, 1, 1, 0)
+    assert RV.variant_tables(base, variant, "pins")["summary"].iloc[0]["n_base_only"] == 0   # unseen without the attempted rows
+    assert list(t["summary"].columns) == RV.VARIANT_SUMMARY_COLS
+
+
+def test_the_variant_command_refuses_a_missing_dir_an_unknown_reading_and_under_strict_a_pairing_without_one(tmp_path):
+    import json
+
+    def write(name, rows):
+        d = tmp_path / name
+        d.mkdir()
+        (d / "runs.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+        return d
+
+    nan = float("nan")
+    base = write("full_v2", [_vrun("default", None, 0.30), _vrun("default", None, 0.30, fold="kdd99")])
+    variant = write("fidelity", [_vrun("default", None, nan, pins=PIN),
+                                 {**_vrun("default", None, nan, fold="kdd99", pins=PIN), "status": "error"}])
+    args = ["variant", "--base", str(base), "--variant", str(variant), "--differs-in", "pins"]
+    with pytest.raises(SystemExit, match="has no runs.jsonl"):
+        RV.main(["variant", "--base", str(tmp_path / "typo"), "--variant", str(variant), "--differs-in", "pins"])
+    with pytest.raises(SystemExit, match="has no runs.jsonl"):
+        RV.main(["variant", "--base", str(base), "--variant", str(tmp_path / "typo"), "--differs-in", "pins"])
+    assert not (tmp_path / "typo").exists() and not (variant / "report").exists()      # nothing written, no ghost dir
+    with pytest.raises(SystemExit, match="--metric nope: no ok run of"):
+        RV.main([*args, "--metric", "nope"])
+    with pytest.raises(SystemExit, match="0 ok pairs, 0 pairs that differ in another protocol field, 1 without a reading"):
+        RV.main([*args, "--strict"])
+    s = pd.read_csv(variant / "report" / "readings_v2" / "variant" / "summary.csv").iloc[0]
+    assert (s["n_ok"], s["n_no_reading"], s["n_base_only"]) == (0, 1, 1)                # kdd99: attempted, never ok
+    assert "`n_base_only`" in (variant / "report" / "readings_v2" / "variant" / "variant.md").read_text()
+
+
+def test_another_reading_of_the_variant_goes_to_a_folder_of_its_own(tmp_path):
+    import json
+
+    for name, rows in (("full_v2", [_vrun("default", None, 0.30)]), ("fidelity", [_vrun("default", None, 0.50, pins=PIN)])):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "runs.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+    args = ["variant", "--base", str(tmp_path / "full_v2"), "--variant", str(tmp_path / "fidelity"), "--differs-in", "pins"]
+    RV.main(args)
+    rep = tmp_path / "fidelity" / "report" / "readings_v2"
+    before = (rep / "variant" / "cells.csv").read_text()
+    RV.main([*args, "--metric", "lag_ari_all_win_tail_mean"])
+    assert (rep / "variant" / "cells.csv").read_text() == before                # the plan's tables are not overwritten
+    other = pd.read_csv(rep / "variant_lag_ari_all_win_tail_mean" / "cells.csv")
+    assert other["delta"].tolist() == pytest.approx([0.10])                     # half of each reading in the fixture
+    assert (rep / "variant_lag_ari_all_win_tail_mean" / "variant_lag_ari_all_win_tail_mean.md").exists()

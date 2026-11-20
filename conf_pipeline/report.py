@@ -1209,6 +1209,34 @@ TABLE_A_FIELDS = (
 )
 
 
+#: The lagged ARI over every labelled window of the tail, single-class ones included (``run._incumbent_fields``).
+TAIL_ALL = "lag_ari_all_win_tail_mean"
+ALL_WINDOW_COLS = ["algo", "fold", "arm", "n_runs", TAIL, TAIL_ALL, "difference", "single_class_window_share"]
+
+
+def all_window_table(runs: pd.DataFrame) -> pd.DataFrame:
+    """Per (algo, fold, arm) of the ok runs that carry it: the tail mean of the lagged ARI as every table reads
+    it (``TAIL``: a window with a single true class has no reading and is in no mean) beside the tail mean over
+    EVERY labelled window (``TAIL_ALL``: on a single-class window the ARI is 1 when the prediction has one
+    label too and 0 otherwise), ``difference`` = the second minus the first, and the share of single-class
+    windows of the stream. Means over the runs of the cell. On a stream without single-class windows the two
+    readings are the same number; where they differ, the difference says how the excluded windows would move
+    the reading. Runs written before the field existed have no row."""
+    if runs.empty or TAIL_ALL not in runs or TAIL not in runs:
+        return pd.DataFrame(columns=ALL_WINDOW_COLS)
+    ok = runs[runs["status"] == "ok"].copy()
+    for c in (TAIL, TAIL_ALL, "single_class_window_share"):
+        ok[c] = pd.to_numeric(ok[c], errors="coerce") if c in ok else np.nan
+    ok = ok.dropna(subset=[TAIL_ALL])
+    if ok.empty:
+        return pd.DataFrame(columns=ALL_WINDOW_COLS)
+    g = ok.groupby(GROUP, sort=True)
+    out = pd.DataFrame({"n_runs": g.size(), TAIL: g[TAIL].mean(), TAIL_ALL: g[TAIL_ALL].mean(),
+                        "single_class_window_share": g["single_class_window_share"].mean()}).reset_index()
+    out["difference"] = out[TAIL_ALL] - out[TAIL]
+    return out[ALL_WINDOW_COLS]
+
+
 def write_report(out_dir: Path) -> list[Path]:
     out_dir = Path(out_dir)
     rep = out_dir / "report"
@@ -1233,6 +1261,11 @@ def write_report(out_dir: Path) -> list[Path]:
         written.append(p)
 
     runs = current_runs(out_dir)
+    every = all_window_table(runs)
+    if len(every):                              # runs made before the field existed write no such table
+        p = rep / "all_windows.csv"
+        every.to_csv(p, index=False)
+        written.append(p)
     lines = ["# conf_pipeline report", ""]
     lines.append(
         "Every quality number is the *lagged* reading: the incumbent named after "
@@ -1257,6 +1290,15 @@ def write_report(out_dir: Path) -> list[Path]:
                 "lag_n_pred_labels_mean", "n_switches", "switch_cost", "lag_undefined_share",
                 "single_class_window_share", "frozen_at_window"]
         lines.append(_md_table(table, [c for c in cols if c in table]))
+
+    moved = every[every["single_class_window_share"] > 0] if len(every) else every
+    if len(every):
+        lines += ["", "## Every labelled window", "",
+                  f"`all_windows.csv` sets the headline reading (`{TAIL}`, single-class windows left out) beside the "
+                  f"same mean over every labelled window (`{TAIL_ALL}`: on a window with one true class the ARI is 1 "
+                  "when the prediction has one label too, 0 otherwise). The two are one number on a stream without "
+                  "single-class windows; below, the cells of the streams that have some.", ""]
+        lines.append(_md_table(moved, ALL_WINDOW_COLS) if len(moved) else "no stream of this dir has a single-class window")
 
     lines += ["", "## Arms vs default", ""]
     lines.append(
@@ -1569,7 +1611,9 @@ def contrast_tables(out_dir: Path, threshold: float = C.MIN_CEILING_GAIN, n_boot
     (``HEADROOM_SUBSET``), decided on ARI from the dir's ``confstream`` and ``frozen_prefix``; with ``split``
     ``alternate`` the cells are filtered on one half of the replicates and the subset is read on the other half,
     with ``cross`` each half filters for the other and the two readings are pooled
-    (``analysis_support.replicate_halves``). ``headroom_cells`` lists every cell per filtering half and why it is
+    (``analysis_support.replicate_halves``); with ``crossfit`` each direction is a subset of its own
+    (``headroom_a``, ``headroom_b``) and ``headroom`` holds only the mean of the two in ``groups``
+    (``analysis_support.crossfit_groups``). ``headroom_cells`` lists every cell per filtering half and why it is
     in or out, ``headroom`` counts the cells per stream group."""
     from . import analysis_support as AS
 
@@ -1579,7 +1623,7 @@ def contrast_tables(out_dir: Path, threshold: float = C.MIN_CEILING_GAIN, n_boot
     changed = _scaled_changed(runs)
     head_cells, readings, halves = pd.DataFrame(columns=[*AS.HEADROOM_COLS, "filter_half"]), [], (set(), set(), set())
     # the arms of the ceiling check, the filtering halves, and the cells the subset reads a difference on
-    arms, n_filters, read_cells = [], 0, set()
+    arms, n_filters, read_cells, split = [], 0, set(), None
     if headroom is not None:
         split = headroom["split"]
         if split not in AS.HEADROOM_SPLITS:
@@ -1589,7 +1633,8 @@ def contrast_tables(out_dir: Path, threshold: float = C.MIN_CEILING_GAIN, n_boot
                 "b": AS.half_windows(filled_tw, halves[1], halves[2])}
         # (the half that filters, the windows the cells are filtered on, the windows that are then read)
         directions = {"none": [("all", filled_tw, filled_tw)], "alternate": [("a", half["a"], half["b"])],
-                      "cross": [("a", half["a"], half["b"]), ("b", half["b"], half["a"])]}[split]
+                      "cross": [("a", half["a"], half["b"]), ("b", half["b"], half["a"])],
+                      "crossfit": [("a", half["a"], half["b"]), ("b", half["b"], half["a"])]}[split]
         arms = sorted({x for a, b, _ in CONTRASTS for x in (a, b)} & set(filled_tw["arm"])) if len(filled_tw) else []
         n_filters = len(directions)
         parts = []
@@ -1599,7 +1644,7 @@ def contrast_tables(out_dir: Path, threshold: float = C.MIN_CEILING_GAIN, n_boot
             if split != "none" and not (halves[0] and halves[1]):
                 hc = hc.assign(eligible=False, reason="no replicate left to read after the split")
             parts.append(hc.assign(filter_half=name))
-            readings.append((read_tw, set(zip(hc.loc[hc["eligible"], "algo"], hc.loc[hc["eligible"], "fold"]))))
+            readings.append((name, read_tw, set(zip(hc.loc[hc["eligible"], "algo"], hc.loc[hc["eligible"], "fold"]))))
         head_cells = pd.concat(parts, ignore_index=True)
     pairs, cells, algo_blocks, blocks, groups, support = [], [], [], [], [], []
     for a, b, what in CONTRASTS:
@@ -1615,23 +1660,35 @@ def contrast_tables(out_dir: Path, threshold: float = C.MIN_CEILING_GAIN, n_boot
             if len(p):
                 support += point_support_rows(p, f"{a}-{b}", metric)
                 subsets.append((POINT_IDENTICAL_SUBSET, point_identical_pairs(p)))
-            if any(ok for _, ok in readings) and (a, b) != ("scaled_default", "default"):
+            if any(ok for _, _, ok in readings) and (a, b) != ("scaled_default", "default"):
                 kept = []
-                for read_tw, ok in readings:        # one reading per filtering half; their replicates are disjoint
+                for _, read_tw, ok in readings:     # one reading per filtering half; their replicates are disjoint
                     q = p if read_tw is filled_tw else AS.paired_contrast(read_tw, a, b, col)
                     kept.append(q[[(al, f) in ok for al, f in zip(q["algo"], q["fold"])]])
                     # the cells this reading keeps a difference of (a row without one reads nothing)
                     read_cells |= {(al, f) for al, f, d in zip(q["algo"], q["fold"], q["delta"])
                                    if (al, f) in ok and pd.notna(d)}
-                subsets.append((HEADROOM_SUBSET, pd.concat(kept, ignore_index=True)))
+                if split == "crossfit":             # each direction is a subset of its own, never pooled in a cell
+                    subsets += [(f"{HEADROOM_SUBSET}_{name}", k) for (name, _, _), k in zip(readings, kept)]
+                else:
+                    subsets.append((HEADROOM_SUBSET, pd.concat(kept, ignore_index=True)))
+            both_ways = {}
             for subset, q in subsets:
                 tag = {"contrast": f"{a}-{b}", "metric": metric, "subset": subset}
                 agg = AS.aggregate_contrast(q, threshold, n_boot, boot_seed, level)
+                if split == "crossfit" and subset.startswith(f"{HEADROOM_SUBSET}_"):
+                    both_ways[subset[len(HEADROOM_SUBSET) + 1:]] = agg
                 pairs.append(q.assign(**tag))
                 for name, store in (("cells", cells), ("algo_blocks", algo_blocks), ("blocks", blocks),
                                     ("groups", groups)):
                     if len(agg[name]):
                         store.append(agg[name].assign(**tag, question=what))
+            if both_ways:
+                # the interval over source blocks stays at the level of the other group intervals of this table
+                # (block_bootstrap's default), whatever --level is: --level is the level of a CELL's interval
+                mean = AS.crossfit_groups(both_ways, n_boot, boot_seed)
+                if len(mean):
+                    groups.append(mean.assign(contrast=f"{a}-{b}", metric=metric, subset=HEADROOM_SUBSET, question=what))
     cat = lambda xs: pd.concat(xs, ignore_index=True) if xs else pd.DataFrame()  # noqa: E731
     expected = None
     camp = Path(out_dir) / "campaign" / "manifest.json"
@@ -1783,6 +1840,8 @@ def write_contrasts(out_dir: Path, rep_dir: Path | None = None, threshold: float
         "table stand the effect per algorithm and the pooled mean with each algorithm left out.", "",
     ]
     if headroom is not None:
+        from .analysis_support import TWO_WAY_SPLITS as AS_TWO_WAY
+
         hs = t["headroom"]
         every = hs[hs["group"] == "all"].iloc[0] if len(hs) and (hs["group"] == "all").any() else None
         seeds = "the dir's sorted replicate seeds"
@@ -1795,15 +1854,30 @@ def write_contrasts(out_dir: Path, rep_dir: Path | None = None, threshold: float
                         "only one half let in is read on the other half alone, the half that kept it out, so not "
                         "every replicate of an eligible cell is read and the pooled mean of the subset reads low: "
                         "the reading is conservative, not unbiased",
+               "crossfit": f"filtered twice, once on each half of the replicates (the even and the odd positions "
+                           f"of {seeds}: {which}), and each half is read on the cells the other half let in. The "
+                           f"two directions are aggregated apart (`{HEADROOM_SUBSET}_a`: the cells the even "
+                           f"positions let in, read on the odd ones; `{HEADROOM_SUBSET}_b`: the reverse) and "
+                           f"`{HEADROOM_SUBSET}` is the plain mean of the two (`delta_a`, `delta_b`; "
+                           "`n_directions` is 1 where the other half let no cell in, and the row is then that one "
+                           "direction alone). No replicate is read on a cell it helped to choose, and the two "
+                           "readings of a cell are never averaged inside the cell. If the replicates of a cell are "
+                           "independent draws, each direction reads the mean effect over the cells its filtering "
+                           "half let in without the bias of that selection; the two directions read two such sets "
+                           "of cells, and their mean weighs them equally whatever their sizes. A cell that only "
+                           "one half let in is still read on the other half alone. The median, the blocks above "
+                           "and below zero and the cell counts are in the two directions' own rows. The interval "
+                           "of the mean redraws the source blocks once for both directions",
                "none": "filtered and read on the same replicates, so the subset is selected on what it reports and "
                        "reads high"}[headroom["split"]]
         halves_text = ("" if headroom["split"] == "none" else
                        " The halves are fixed by the seed numbers before any run, never by a reading. A fixed "
                        "configuration run once stands beside every replicate and so sits in both halves (in the "
-                       "ceiling check and in a contrast against it).")
+                       "ceiling check and in a contrast against it): its part in the choice of the cells is not "
+                       "split.")
         if every is None:
             counts = " No cell reads both procedures here."
-        elif headroom["split"] == "cross":
+        elif headroom["split"] in AS_TWO_WAY:
             counts = (f" Of {int(every['n_cells'])} cells, {int(every['n_eligible'])} are let in by at least one "
                       f"half ({int(every['n_eligible_every_half'])} by both) and {int(every['n_read'])} are read; ")
         else:
@@ -1849,8 +1923,17 @@ def write_contrasts(out_dir: Path, rep_dir: Path | None = None, threshold: float
                 "share_cells_above_threshold", "share_cells_below_threshold", "n_pair_windows",
                 "n_cells_above", "n_cells_below", "n_cells_undecided", "n_cells_no_replicate"]
         main = sub[sub["subset"] != POINT_IDENTICAL_SUBSET] if len(sub) else sub
+        main_cols = list(cols)                  # the supplementary table below keeps the plain columns
+        if "n_directions" in main:              # the crossfit reading: what the subset's row is a mean of
+            at = main_cols.index("n_blocks")
+            main_cols[at:at] = ["n_directions", "delta_a", "delta_b"]
+            # the mean row leaves the other counts empty, which makes every count of the table a float: print
+            # them as the counts they are
+            counts = [c for c in main_cols if c.startswith("n_") and c in main]
+            main = main.assign(**{c: pd.Series([None if pd.isna(v) else int(v) for v in main[c]], index=main.index,
+                                               dtype=object) for c in counts})
         if len(main):
-            lines += [_md_table(main, cols, 4), ""]
+            lines += [_md_table(main, main_cols, 4), ""]
         else:
             lines += ["No common reading: one of the arms did not run here.", ""]
         by_algo = (g[(g["contrast"] == f"{a}-{b}") & g["level"].isin(["per_algorithm", "without_algorithm"])
@@ -2085,9 +2168,10 @@ def main(argv=None) -> None:
                         help="with --contrasts: also read the cells where confstream - frozen_prefix is above this")
     parser.add_argument("--headroom-ceiling", type=float, default=None,
                         help="with --contrasts: ... and where no procedure's tail ARI is above this")
-    parser.add_argument("--headroom-split", default=None, choices=("none", "alternate", "cross"),
+    parser.add_argument("--headroom-split", default=None, choices=("none", "alternate", "cross", "crossfit"),
                         help="with --contrasts: filter and read the cells on the same replicates, on alternate ones, "
-                             "or each half filtering for the other")
+                             "each half filtering for the other and the readings pooled (cross), or each direction "
+                             "read apart and the two averaged (crossfit)")
     parser.add_argument("--declared", default=None, help="with --contrasts: the declared analysis (default: the campaigns' file)")
     parser.add_argument("--exploratory", action="store_true",
                         help="with --contrasts: read with values the dir's declared analysis does not state, into "

@@ -1222,3 +1222,47 @@ def test_an_algorithm_with_a_run_missing_is_read_on_the_seeds_it_has():
 def test_more_seeds_than_the_cap_of_splits_fall_back_to_the_split_by_position():
     assert [len(R._half_splits(list(range(n)))) for n in (2, 3, 4, 5, 10, 12)] == [1, 3, 3, 10, 126, 462]
     assert R._half_splits(list(range(13))) == [(tuple(range(0, 13, 2)), tuple(range(1, 13, 2)))]
+
+
+# --- the reference selected and read on alternating blocks of windows (plan 3b of 2026-11-20) ------------
+
+LUCKY = {w: (0.90 if (w - 22) // 5 % 2 == 0 else 0.40) for w in range(22, 40)}     # high where it is picked
+STEADY = {w: 0.60 for w in range(22, 40)}
+TUNED = {w: (0.95 if (w - 22) // 5 % 2 == 0 else 0.45) for w in range(22, 40)}     # a tuned run's configuration
+
+
+def test_block_half_cuts_the_region_into_blocks_that_alternate():
+    halves = [int(R.block_half(w, 22, 5)) for w in range(22, 40)]
+    assert halves == [0] * 5 + [1] * 5 + [0] * 5 + [1] * 3                       # the last block is short
+    assert list(R.block_half(pd.Series([22, 23, 24]), 22, 1)) == [0, 1, 0]
+
+
+def test_the_blocked_reference_is_picked_on_the_selecting_blocks_and_read_on_the_others():
+    sw = _sweep_windows({1: LUCKY, 2: STEADY, C.INCUMBENT_ID_BASE + 1: TUNED})
+    (row,) = R.blocked_reference(sw, start=22, block=5, min_blocks=2).to_dict("records")
+    assert (row["status"], row["config_id"], row["config_source"]) == ("ok", C.INCUMBENT_ID_BASE + 1, "incumbent")
+    assert (row["select_value"], row["report_value"]) == (pytest.approx(0.95), pytest.approx(0.45))
+    assert (row["n_candidates"], row["n_blocks_select"], row["n_blocks_report"]) == (3, 2, 2)
+    (plain,) = R.blocked_reference(sw, 22, 5, 2, incumbents=False).to_dict("records")
+    assert (plain["config_id"], plain["report_value"], plain["n_candidates"]) == (1, pytest.approx(0.40), 2)
+    assert list(R.blocked_reference(sw, 22, 5, 2).columns) == R.BLOCKED_REFERENCE_COLS
+
+
+def test_a_region_too_short_for_the_blocks_has_no_blocked_reference_and_says_so():
+    sw = _sweep_windows({1: {w: 0.5 for w in range(22, 30)}, 2: {w: 0.4 for w in range(22, 30)}})   # two blocks
+    (row,) = R.blocked_reference(sw, 22, 5, 2).to_dict("records")
+    assert row["status"] == "region too short: 1 selecting and 1 reporting blocks of 5 windows, 2 needed in each"
+    assert row["config_id"] is None and row["report_value"] != row["report_value"]
+    assert R.blocked_reference(sw, 22, 5, 1).iloc[0]["status"] == "ok"
+    before = _sweep_windows({1: {w: 0.5 for w in range(0, 22)}})                  # nothing in the region
+    assert R.blocked_reference(before, 22, 5, 2).empty
+
+
+def test_a_window_without_a_reading_makes_no_block_and_a_candidate_needs_both_halves():
+    gaps = {w: (None if 27 <= w <= 31 else 0.5) for w in range(22, 40)}          # the first reporting block is single-class
+    (row,) = R.blocked_reference(_sweep_windows({1: gaps}), 22, 5, 1).to_dict("records")
+    assert (row["n_blocks_select"], row["n_blocks_report"], row["status"]) == (2, 1, "ok")
+    half = _sweep_windows({1: {w: 0.5 for w in range(22, 27)}, 2: {w: 0.4 for w in range(27, 32)}})
+    assert R.blocked_reference(half, 22, 5, 1).iloc[0]["status"] == "no candidate read in both halves"
+    tie = _sweep_windows({5: STEADY, 3: STEADY})
+    assert R.blocked_reference(tie, 22, 5, 2).iloc[0]["config_id"] == 3          # ties go to the smaller id

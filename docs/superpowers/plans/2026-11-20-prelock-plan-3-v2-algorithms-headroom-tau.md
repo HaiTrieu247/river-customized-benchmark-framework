@@ -1341,7 +1341,7 @@ Expected: bước 64 là `release`.
 
 ## Sửa sau các lượt rà (20/11/2026)
 
-Kế hoạch đã được thực hiện ngày 20/11/2026, mỗi task một tác tử và một lượt rà riêng, rồi một lượt rà toàn bộ, một lượt sửa (F1–F5) và một lượt rà lại. Cả bộ test trên trạng thái cuối: 2 495 qua, 1 bỏ qua, 19 lỗi đã biết trước. Kế hoạch chạy có 64 bước. Chưa commit. Sổ ghi đầy đủ, gồm mọi phán quyết: `.superpowers/sdd/2026-11-20-prelock-plan-3-v2-algorithms-headroom-tau/progress.md`.
+Kế hoạch đã được thực hiện ngày 20/11/2026, mỗi task một tác tử và một lượt rà riêng, rồi một lượt rà toàn bộ, một lượt sửa (F1–F5) và một lượt rà lại. Cả bộ test trên trạng thái cuối: 2 495 qua, 1 bỏ qua, 19 lỗi đã biết trước. Kế hoạch chạy có 64 bước. Tác giả đã commit thành `c141be6`. Sổ ghi đầy đủ, gồm mọi phán quyết: `.superpowers/sdd/2026-11-20-prelock-plan-3-v2-algorithms-headroom-tau/progress.md`.
 
 Những chỗ code đi khác với câu chữ ở trên:
 

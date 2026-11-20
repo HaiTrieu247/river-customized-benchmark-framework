@@ -455,3 +455,179 @@ def test_the_notes_of_both_readings_print_the_declared_file_relative_to_the_repo
     for text in (primary, sources):
         assert "Declared file: conf_pipeline/campaigns/declared_v2.json" in text
         assert str(Path.home()) not in text
+
+
+# --- the static reference read without the windows it was picked on (plan 3b of 2026-11-20) --------------
+
+REF_RULE = {"block_windows": 5, "min_blocks_per_half": 2, "from_window": 22, "folds": ["covtype", "shuttle"],
+            "arms": ["default", "confstream"]}
+
+
+def _reference_dir(tmp_path, manifest=True):
+    """DBSTREAM. covtype, windows 20..39: confstream reads 0.50 on two seeds, default 0.30 (one run). The sweep
+    holds a configuration that is high on the selecting blocks only (1), a steady one (2) and a tuned run's
+    configuration that is higher still where it is picked (the published reference: its rerun is that run).
+    shuttle, windows 20..25: a region of four windows, too short for blocks of five."""
+    from conf_pipeline import declared as D
+    from tests.test_conf_report import _run, _window, _write_jsonl
+
+    half = lambda w: (w - 22) // 5 % 2  # noqa: E731
+    tuned = C.INCUMBENT_ID_BASE + 1
+    sweep = {1: lambda w: 0.40 if half(w) else 0.90, 2: lambda w: 0.60, tuned: lambda w: 0.45 if half(w) else 0.95}
+    arms = {"confstream": {101: lambda w: 0.50, 102: lambda w: 0.50}, "default": {None: lambda w: 0.30},
+            "oracle_static": {None: sweep[tuned]}}
+    out = tmp_path / "full_v2"
+    runs, windows, sw = [], [], []
+    for fold, last in (("covtype", 39), ("shuttle", 25)):
+        for arm, by_seed in arms.items():
+            for s, value in by_seed.items():
+                runs.append(_run("DBSTREAM", arm, s, fold=fold, model_seed=None, tail_from=22))
+                windows += [_window("DBSTREAM", arm, s, w, fold=fold, model_seed=None, lag_ari_win=value(w))
+                            for w in range(20, last + 1)]
+        sw += [{"algo": "DBSTREAM", "fold": fold, "seed": None, "config_id": cid, "window": w, "lag_ari_win": value(w)}
+               for cid, value in sweep.items() for w in range(20, last + 1)]
+    _write_jsonl(out / "runs.jsonl", runs)
+    _write_jsonl(out / "windows.jsonl", windows)
+    _write_jsonl(out / "sweep_windows.jsonl", sw)
+    path = tmp_path / "declared.json"
+    path.write_text(json.dumps({"schema": 1, "placeholders": ["static_reference"], "families": [FAM],
+                                "static_reference": REF_RULE, "replicates": {"level": 0.95}}), encoding="utf-8")
+    if manifest:
+        (out / "campaign").mkdir()
+        (out / "campaign" / "manifest.json").write_text(json.dumps(
+            {"config": {"declared_analysis": {"file": "declared.json", "sha256": D.sha256_of(path)}}}), encoding="utf-8")
+    return out, path
+
+
+def test_the_reference_reading_sets_every_arm_beside_three_constructions_of_the_reference(tmp_path):
+    out, _ = _reference_dir(tmp_path)
+    t = RD.cmd_reference(out, REF_RULE)
+    ref = t["reference"].set_index(["construction", "fold"])
+    assert ref.loc[("blocked", "covtype"), "config_source"] == "incumbent"
+    assert ref.loc[("blocked", "covtype"), "report_value"] == pytest.approx(0.45)
+    assert ref.loc[("blocked_without_tuned", "covtype"), "config_id"] == 1
+    assert ref.loc[("blocked_without_tuned", "covtype"), "report_value"] == pytest.approx(0.40)
+    assert ref.loc[("blocked", "shuttle"), "status"].startswith("region too short")
+    cells = t["cells"].set_index(["construction", "arm", "fold"])["delta"]
+    # the published reference is the tuned configuration read where it was picked: (10 * 0.95 + 8 * 0.45) / 18
+    assert cells[("current", "confstream", "covtype")] == pytest.approx(0.50 - 13.1 / 18)
+    assert cells[("blocked", "confstream", "covtype")] == pytest.approx(0.05)      # 0.50 - 0.45, reporting blocks
+    # the published reference on the same reporting blocks: here it is the tuned configuration `blocked` picks,
+    # so the two rows agree; `current` differs from them by the windows it reads
+    assert cells[("current_on_reporting_blocks", "confstream", "covtype")] == pytest.approx(0.05)
+    assert cells[("current_on_reporting_blocks", "default", "covtype")] == pytest.approx(-0.15)
+    assert ("current_on_reporting_blocks", "confstream", "shuttle") not in cells.index   # no blocked reference there
+    like = t["cells"].set_index(["construction", "arm", "fold"]).loc[("current_on_reporting_blocks", "confstream", "covtype")]
+    assert like["n_common"] == 8 and not pd.isna(like["n_point_undetermined"])     # paired on the reporting windows
+    assert cells[("blocked_without_tuned", "confstream", "covtype")] == pytest.approx(0.10)
+    assert cells[("blocked", "default", "covtype")] == pytest.approx(-0.15)
+    assert ("blocked", "confstream", "shuttle") not in cells.index                 # no reference, no reading
+    assert ("current", "confstream", "shuttle") in cells.index                     # the published one is read there
+    two = t["cells"].set_index(["construction", "arm", "fold"]).loc[("blocked", "confstream", "covtype")]
+    assert two["n_replicates"] == 2                                                # one row per tuner seed
+    # no window of the arm is paired with a window of the reference there: the point-support counts stay empty
+    by = t["cells"].set_index(["construction", "arm", "fold"])
+    assert all(pd.isna(two[c]) for c in RD.UNPAIRED_COLS) and two["n_common"] == 8  # the arm's reporting windows
+    assert not any(pd.isna(by.loc[("current", "confstream", "covtype"), c]) for c in RD.UNPAIRED_COLS)
+    grp = t["groups"].query("level == 'group' and unit == 'real' and arm == 'confstream'").set_index("construction")
+    assert pd.isna(grp.loc["blocked", "n_point_undetermined"]) and not pd.isna(grp.loc["current", "n_point_undetermined"])
+    s = t["summary"].set_index("construction")
+    assert tuple(s.loc["blocked", ["n_cells", "n_ok", "n_too_short", "n_other"]]) == (2, 1, 1, 0)
+    assert list(t["summary"].columns) == RD.REFERENCE_SUMMARY_COLS
+    g = t["groups"].query("level == 'group' and unit == 'real' and arm == 'confstream'").set_index("construction")
+    assert g.loc["blocked", "delta_block_mean"] == pytest.approx(0.05) and g.loc["blocked", "n_blocks"] == 1
+
+
+def test_the_reference_command_checks_the_declared_blocks_and_reads_others_only_as_exploratory(tmp_path):
+    out, path = _reference_dir(tmp_path)
+    RD.main(["reference", "--out-dir", str(out), "--declared", str(path)])
+    rep = out / "report" / "readings_declared" / "reference"
+    assert {p.name for p in rep.iterdir()} == {"reference.csv", "cells.csv", "blocks.csv", "groups.csv",
+                                               "summary.csv", "reference.md"}
+    md = (rep / "reference.md").read_text(encoding="utf-8")
+    assert "PLACEHOLDERS NOT DECIDED: static_reference" in md and "blocks of 5" in md and "descriptive" in md
+    assert "minus ONE number" in md and "the reference's own noise is in none of them" in md
+    assert "under these two constructions an arm is read on the reporting blocks only" in md
+    with pytest.raises(SystemExit, match="static_reference.block_windows = 1 was asked for"):
+        RD.main(["reference", "--out-dir", str(out), "--declared", str(path), "--block-windows", "1"])
+    RD.main(["reference", "--out-dir", str(out), "--declared", str(path), "--exploratory", "--block-windows", "1",
+             "--min-blocks", "1"])
+    other = out / "report" / "exploratory" / "reference"
+    assert (other / "reference.md").read_text(encoding="utf-8").startswith("# reference\n\nEXPLORATORY")
+    assert pd.read_csv(other / "summary.csv")["n_ok"].tolist() == [2, 2]            # blocks of one: shuttle has enough
+    assert pd.read_csv(rep / "summary.csv")["block_windows"].tolist() == [5, 5]     # the declared reading is untouched
+
+
+def test_the_reference_command_refuses_a_dir_without_the_sweeps_windows_or_without_the_rule(tmp_path):
+    out, path = _reference_dir(tmp_path)
+    (out / "sweep_windows.jsonl").unlink()
+    with pytest.raises(SystemExit, match="sweep_windows.jsonl is missing or empty"):
+        RD.main(["reference", "--out-dir", str(out), "--declared", str(path)])
+    bare = tmp_path / "bare.json"
+    bare.write_text(json.dumps({"schema": 1, "placeholders": [], "families": [FAM]}), encoding="utf-8")
+    with pytest.raises(SystemExit, match="no static_reference rule"):
+        RD.main(["reference", "--out-dir", str(out), "--declared", str(bare), "--exploratory"])
+
+
+def test_the_reference_command_runs_as_a_module(tmp_path):
+    import subprocess
+    import sys
+
+    out, path = _reference_dir(tmp_path)
+    done = subprocess.run([sys.executable, "-m", "conf_pipeline.readings_declared", "reference", "--out-dir", str(out),
+                           "--declared", str(path)], capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip().endswith("reference") and (out / "report" / "readings_declared" / "reference").is_dir()
+
+
+def test_the_reference_reading_reads_every_arm_on_the_same_algorithms(tmp_path):
+    """RepStream has no distance parameter, so it has no scaled_default run: its default's windows are read."""
+    from tests.test_conf_report import _run, _window, _write_jsonl
+
+    out = tmp_path / "full_v2"
+    values = {"DBSTREAM": {"default": 0.30, "scaled_default": 0.35, "oracle_static": 0.50},
+              "RepStream": {"default": 0.20, "oracle_static": 0.50}}
+    runs, windows, sw = [], [], []
+    for algo, arms in values.items():
+        for arm, v in arms.items():
+            runs.append(_run(algo, arm, None, fold="covtype", model_seed=None, tail_from=22))
+            windows += [_window(algo, arm, None, w, fold="covtype", model_seed=None, lag_ari_win=v) for w in range(20, 40)]
+        sw += [{"algo": algo, "fold": "covtype", "seed": None, "config_id": 1, "window": w, "lag_ari_win": 0.50}
+               for w in range(20, 40)]
+    _write_jsonl(out / "runs.jsonl", runs)
+    _write_jsonl(out / "windows.jsonl", windows)
+    _write_jsonl(out / "sweep_windows.jsonl", sw)
+    t = RD.cmd_reference(out, {**REF_RULE, "arms": ["default", "scaled_default"]})
+    cells = t["cells"].set_index(["construction", "arm", "algo"])["delta"]
+    for construction in ("current", "blocked", "blocked_without_tuned", "current_on_reporting_blocks"):
+        assert cells[(construction, "scaled_default", "DBSTREAM")] == pytest.approx(-0.15)     # its own run
+        assert cells[(construction, "scaled_default", "RepStream")] == pytest.approx(-0.30)    # its default's windows
+    g = t["groups"].query("level == 'group' and unit == 'real'")
+    assert set(g["n_algorithms"]) == {2}                                    # every arm, every construction
+
+
+def test_the_reference_reading_takes_the_level_of_a_cells_interval_from_the_declaration(tmp_path):
+    out, path = _reference_dir(tmp_path)
+    RD.main(["reference", "--out-dir", str(out), "--declared", str(path)])
+    md = (out / "report" / "readings_declared" / "reference" / "reference.md").read_text(encoding="utf-8")
+    assert "at level 0.95 (`replicates.level`)" in md and "(algorithm, stream) cells left out" in md
+    assert "`current_on_reporting_blocks`" in md and "reads the default's windows here" in md
+    other = tmp_path / "other.json"
+    other.write_text(json.dumps({"schema": 1, "placeholders": [], "families": [FAM], "static_reference": REF_RULE,
+                                 "replicates": {"level": 0.90}}), encoding="utf-8")
+    RD.main(["reference", "--out-dir", str(out), "--declared", str(other), "--exploratory"])
+    assert "at level 0.9 (`replicates.level`)" in (out / "report" / "exploratory" / "reference" / "reference.md").read_text()
+    bare = tmp_path / "bare.json"                 # a declared file that states no level: refused, unless exploratory
+    bare.write_text(json.dumps({"schema": 1, "placeholders": [], "families": [FAM], "static_reference": REF_RULE}),
+                    encoding="utf-8")
+    (out / "campaign" / "manifest.json").write_text(json.dumps(
+        {"config": {"declared_analysis": {"file": "bare.json", "sha256": D_sha(bare)}}}), encoding="utf-8")
+    with pytest.raises(SystemExit, match="states no replicates.level"):
+        RD.main(["reference", "--out-dir", str(out), "--declared", str(bare)])
+    RD.main(["reference", "--out-dir", str(out), "--declared", str(bare), "--exploratory"])
+
+
+def D_sha(path):
+    from conf_pipeline import declared as D
+
+    return D.sha256_of(path)

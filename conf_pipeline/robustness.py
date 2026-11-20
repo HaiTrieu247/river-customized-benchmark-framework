@@ -543,6 +543,67 @@ def parity_values(windows: pd.DataFrame, tail_from: dict, parity: int) -> pd.Dat
     return _per_run(windows, out)
 
 
+# --- the reference selected and read on alternating blocks of windows --------------------------
+
+#: The blocks of tail windows at even positions select the reference, those at odd positions report it.
+SELECT_HALF, REPORT_HALF = 0, 1
+BLOCKED_REFERENCE_COLS = ["algo", "fold", "config_id", "config_source", "select_value", "report_value",
+                          "n_candidates", "n_blocks_select", "n_blocks_report", "status"]
+
+
+def block_half(window, start: int, block: int):
+    """The half (``SELECT_HALF`` or ``REPORT_HALF``) of the block of ``block`` consecutive windows that
+    ``window`` (a number or a column) falls in, the blocks counted from the window ``start``."""
+    return ((pd.to_numeric(window, errors="coerce") - int(start)) // int(block)) % 2
+
+
+def blocked_reference(sweep_win: pd.DataFrame, start: int, block: int, min_blocks: int, incumbents: bool = True,
+                      column: str = "lag_ari_win") -> pd.DataFrame:
+    """Per (algo, fold) of ``sweep_win``, the sweep candidate with the best mean ``column`` on the selecting
+    blocks of tail windows, and its mean on the reporting blocks (``BLOCKED_REFERENCE_COLS``).
+
+    The windows from ``start`` on are cut into blocks of ``block`` consecutive windows; the blocks at even
+    positions select, those at odd positions report (``block_half``). Neighbouring windows of a stream
+    resemble each other, so a reference picked on every other window (``interleaved_reference``) is still
+    picked on windows next to the ones it is read on; with blocks only the windows at a block's edge are.
+    A window without a reading (a single-class one) is in no mean and makes no block. ``status``: ``ok``; a
+    stream with fewer than ``min_blocks`` blocks in either half has no reference and says so, as does one on
+    which no candidate is read in both halves. Ties go to the smaller ``config_id``; ``incumbents=False``
+    keeps only River's default and the Sobol points, leaving out the configurations taken from the tuned
+    runs. ``sweep_win``: ``algo, fold, config_id, window`` and ``column``, the windows of every seed the
+    sweep ran pooled."""
+    df = sweep_win.copy()
+    df[column] = pd.to_numeric(df[column], errors="coerce")
+    df["window"] = pd.to_numeric(df["window"], errors="coerce")
+    if not incumbents:
+        df = df[[report.config_source(c) != "incumbent" for c in df["config_id"]]]
+    df = df[df["window"] >= int(start)].dropna(subset=[column])
+    df = df.assign(_block=(df["window"] - int(start)) // int(block))
+    df["_half"] = df["_block"] % 2
+    rows = []
+    for (algo, fold), g in df.groupby(["algo", "fold"], sort=True):
+        n_sel = int(g.loc[g["_half"] == SELECT_HALF, "_block"].nunique())
+        n_rep = int(g.loc[g["_half"] == REPORT_HALF, "_block"].nunique())
+        row = {"algo": algo, "fold": fold, "config_id": None, "config_source": None, "select_value": np.nan,
+               "report_value": np.nan, "n_candidates": 0, "n_blocks_select": n_sel, "n_blocks_report": n_rep,
+               "status": "ok"}
+        sel = g[g["_half"] == SELECT_HALF].groupby("config_id")[column].mean()
+        rep = g[g["_half"] == REPORT_HALF].groupby("config_id")[column].mean()
+        cand = pd.concat([sel.rename("sel"), rep.rename("rep")], axis=1).dropna().sort_index()
+        if min(n_sel, n_rep) < int(min_blocks):
+            row["status"] = (f"region too short: {n_sel} selecting and {n_rep} reporting blocks of {int(block)} "
+                             f"windows, {int(min_blocks)} needed in each")
+        elif cand.empty:
+            row["status"] = "no candidate read in both halves"
+        else:
+            best = cand["sel"].idxmax()
+            row.update(config_id=int(best), config_source=report.config_source(best),
+                       select_value=float(cand.loc[best, "sel"]), report_value=float(cand.loc[best, "rep"]),
+                       n_candidates=int(len(cand)))
+        rows.append(row)
+    return pd.DataFrame(rows, columns=BLOCKED_REFERENCE_COLS)
+
+
 # --- A1: three measures ------------------------------------------------------------------------
 
 #: Measure name -> the window column it is read from (the lagged incumbent's reading).
