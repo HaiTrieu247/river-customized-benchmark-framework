@@ -1378,3 +1378,209 @@ def test_a_headroom_summary_that_lost_the_arms_of_its_ceiling_check_is_an_error_
     monkeypatch.setattr(report, "contrast_tables", lambda *a, **k: {**tables, "headroom": rebuilt})
     with pytest.raises(RuntimeError, match="lost the arms of its ceiling check"):
         report.write_contrasts(out, rep_dir=tmp_path / "rep", headroom={**RULE, "split": "none"})
+
+
+def test_a_dir_whose_branch_arm_ran_on_a_part_of_its_streams_reads_each_contrast_where_both_arms_ran(tmp_path):
+    """e8_factorial's layout: a branch arm (here frozen_ensemble, on covtype and kdd99) runs on a part of the
+    streams, the online and the frozen-prefix arms on every one (electricity too)."""
+    seeds = (101, 102, 103, 104)
+    out = _headroom_dir(tmp_path, extra={"electricity": {"confstream": dict.fromkeys(seeds, 0.70),
+                                                         "frozen_prefix": dict.fromkeys(seeds, 0.50)}})
+    t = report.contrast_tables(out, n_boot=50, headroom={**RULE, "split": "crossfit"})
+    cells = t["cells"][t["cells"]["metric"] == "ari"]
+    folds = lambda contrast, subsets: set(cells[(cells["contrast"] == contrast)  # noqa: E731
+                                                & cells["subset"].isin(subsets)]["fold"])
+    assert folds("frozen_ensemble-frozen_prefix", ["all"]) == {"covtype", "kdd99"}
+    assert folds("confstream-frozen_prefix", ["all"]) == {"covtype", "kdd99", "electricity"}
+    # a cell's ceiling check is over the arms it ran, and the headroom subset of a branch contrast holds only the
+    # cells the branch ran on
+    h = t["headroom_cells"][t["headroom_cells"]["fold"] == "electricity"]
+    assert h["eligible"].all() and set(h["top_arm"]) == {"confstream"}
+    assert "electricity" in folds("confstream-frozen_prefix", ["headroom_a", "headroom_b"])
+    assert folds("frozen_ensemble-frozen_prefix", ["headroom_a", "headroom_b"]) <= {"covtype", "kdd99"}
+    paths = report.write_contrasts(out, headroom={**RULE, "split": "crossfit"})
+    md = next(p for p in paths if p.name == "contrasts.md").read_text(encoding="utf-8")
+    assert "## `frozen_ensemble-frozen_prefix`" in md
+
+
+def test_the_coverage_expects_only_what_the_contrasts_read_and_names_once_what_they_leave_out_by_design(tmp_path):
+    import os
+    import subprocess
+    import sys
+
+    from conf_pipeline import _common as C
+    from tests._split_fixture import make_out_dir
+
+    out = make_out_dir(tmp_path / "o", arms=("default", "confstream", "frozen_prefix"),
+                       algos=("DenStream", "SOStream", "DenStreamPatchedFast"))
+    # the campaign planned every run on file and one more, which the dir lacks: SOStream online on covtype, seed 103
+    jobs = [{k: r[k] for k in ("algo", "fold", "arm", "seed")} for r in C.read_jsonl(out / "runs.jsonl")]
+    jobs.append({"algo": "SOStream", "fold": "covtype", "arm": "confstream", "seed": 103})
+    (out / "campaign").mkdir()
+    (out / "campaign" / "manifest.json").write_text(json.dumps({"config": {}, "inventory": {"jobs": jobs}}))
+    # the windows carry the ensemble's seconds, so that the cost table is read too
+    windows = [{**w, "ensemble_runtime_s": 1.0} for w in C.read_jsonl(out / "windows.jsonl")]
+    (out / "windows.jsonl").write_text("\n".join(json.dumps(w) for w in windows) + "\n")
+    done = subprocess.run([sys.executable, "-m", "conf_pipeline.report", "--out-dir", str(out), "--contrasts"],
+                          cwd=C.REPO_ROOT, capture_output=True, text=True, env={**os.environ, "PYTHONHASHSEED": "0"})
+    assert done.returncode == 0, done.stderr
+    rep = out / "report" / "contrasts"
+    cov = pd.read_csv(rep / "coverage.csv").set_index("arm")
+    # 7 streams: 14 fixed runs and 28 online runs per arm of DenStream and SOStream; the variant's 35 are in no count
+    assert cov.loc["default", ["n_jobs_expected", "n_jobs_on_file", "n_missing"]].tolist() == [14, 14, 0]
+    assert cov.loc["frozen_prefix", ["n_jobs_expected", "n_jobs_on_file", "n_missing"]].tolist() == [28, 28, 0]
+    assert cov.loc["confstream", ["n_jobs_expected", "n_jobs_on_file", "n_missing"]].tolist() == [29, 28, 1]
+    costs = pd.read_csv(rep / "costs.csv")
+    assert costs.query("contrast == 'confstream-frozen_prefix' and group == 'all'")["n_cells"].tolist() == [14]
+    md = (rep / "contrasts.md").read_text(encoding="utf-8")
+    assert md.count("DenStreamPatchedFast") == 1
+    assert ("**Left out by design.** The contrasts read none of these jobs, and the table below neither expects nor "
+            "counts them (nor does `costs.csv`): the implementation variants (`DenStreamPatchedFast` of `DenStream`; "
+            "`_common.IMPL_VARIANTS`), each read against the River class it re-implements, never beside the protocol "
+            "algorithms: 35 jobs in the campaign's inventory, 35 of them on file.") in md
+    assert md.index("**Left out by design.**") > md.index("## Coverage per arm")
+
+
+def _campaign_dir(root, arms=("default", "confstream", "frozen_prefix"),
+                  algos=("DenStream", "SOStream", "DenStreamPatchedFast"), twins=False, extra_jobs=()):
+    """A split-fixture dir under a campaign manifest whose inventory plans every run on file (and ``extra_jobs``),
+    with the ensemble's seconds on every window so that the cost table is read. ``twins``: covtype's rows copied to
+    its unscaled twin ``covtype_raw``, all ok and on file, as full_v2 holds its twins."""
+    from conf_pipeline import _common as C
+    from tests._split_fixture import make_out_dir
+
+    out = make_out_dir(root, arms=arms, algos=algos)
+    runs, windows = list(C.read_jsonl(out / "runs.jsonl")), list(C.read_jsonl(out / "windows.jsonl"))
+    if twins:
+        runs += [{**r, "fold": "covtype_raw", "stream_scaling": "none"} for r in runs if r["fold"] == "covtype"]
+        windows += [{**w, "fold": "covtype_raw"} for w in windows if w["fold"] == "covtype"]
+    _write_jsonl(out / "runs.jsonl", runs)
+    _write_jsonl(out / "windows.jsonl", [{**w, "ensemble_runtime_s": 1.0} for w in windows])
+    jobs = [{k: r.get(k) for k in ("algo", "fold", "arm", "seed", "model_seed", "config_id")} for r in runs
+            if r["status"] != "skipped"] + list(extra_jobs)
+    (out / "campaign").mkdir()
+    (out / "campaign" / "manifest.json").write_text(json.dumps({"config": {}, "inventory": {"jobs": jobs}}))
+    return out
+
+
+def _contrasts_command(out, *flags):
+    import os
+    import subprocess
+    import sys
+
+    from conf_pipeline import _common as C
+
+    return subprocess.run([sys.executable, "-m", "conf_pipeline.report", "--out-dir", str(out), "--contrasts", *flags],
+                          cwd=C.REPO_ROOT, capture_output=True, text=True, env={**os.environ, "PYTHONHASHSEED": "0"})
+
+
+def test_the_ceiling_is_checked_over_the_arms_of_the_contrasts_that_can_be_read(tmp_path):
+    # default is compared by scaled_default-default only: without scaled_default no readable contrast compares it
+    assert report.ceiling_arms(["default", "confstream", "frozen_prefix", "oracle_static"]) == [
+        "confstream", "frozen_prefix"]
+    assert report.ceiling_arms(["default", "scaled_default", "confstream", "frozen_prefix"]) == [
+        "confstream", "default", "frozen_prefix", "scaled_default"]
+    assert report.ceiling_arms(["frozen_ensemble", "default"]) == []
+    # a cell whose default is above the ceiling is let in: no contrast this dir can read compares default
+    seeds = (101, 102, 103, 104)
+    out = _headroom_dir(tmp_path, extra={"electricity": {"confstream": dict.fromkeys(seeds, 0.60),
+                                                         "frozen_prefix": dict.fromkeys(seeds, 0.40),
+                                                         "default": {None: 0.99}}})
+    t = report.contrast_tables(out, n_boot=20, headroom={**RULE, "split": "none"})
+    assert t["headroom"].attrs["ceiling_arms"] == ["confstream", "frozen_ensemble", "frozen_prefix"]
+    cell = t["headroom_cells"].set_index("fold").loc["electricity"]
+    assert bool(cell["eligible"]) and cell["top_arm"] == "confstream"
+    md = next(p for p in report.write_contrasts(out, headroom={**RULE, "split": "none"})
+              if p.name == "contrasts.md").read_text(encoding="utf-8")
+    assert md.startswith("# Paired contrasts\n")
+    assert "that can be read here, both of whose arms the reading holds (confstream, frozen_ensemble, " \
+           "frozen_prefix)" in md
+
+
+def test_a_reading_restricted_to_named_streams_builds_every_table_on_them_and_says_so(tmp_path):
+    out = _campaign_dir(tmp_path / "o")
+    done = _contrasts_command(out, "--folds", "covtype,kdd99", "--headroom-gap", "0.05", "--headroom-ceiling", "0.9",
+                              "--headroom-split", "none")
+    assert done.returncode == 0, done.stderr
+    rep = out / "report" / "contrasts"
+    for name in ("cells", "pairs", "headroom_cells"):
+        assert set(pd.read_csv(rep / f"{name}.csv")["fold"]) == {"covtype", "kdd99"}, name
+    cov = pd.read_csv(rep / "coverage.csv").set_index("arm")
+    # 2 streams x 2 algorithms: 4 fixed runs and 8 online ones per arm, all on file
+    assert cov.loc["default", ["n_jobs_expected", "n_jobs_on_file", "n_missing"]].tolist() == [4, 4, 0]
+    assert cov.loc["confstream", ["n_jobs_expected", "n_jobs_on_file", "n_missing"]].tolist() == [8, 8, 0]
+    costs = pd.read_csv(rep / "costs.csv")
+    assert costs.query("contrast == 'confstream-frozen_prefix' and group == 'all'")["n_cells"].tolist() == [4]
+    md = (rep / "contrasts.md").read_text(encoding="utf-8")
+    assert ("**Streams read.** This reading is restricted (`--folds`) to 2 of the 7 streams the dir holds: "
+            "`covtype`, `kdd99`.") in md and "the restriction leaves the other 5 out." in md
+    assert "(`DenStreamPatchedFast` of `DenStream`; `_common.IMPL_VARIANTS`)" in md
+    assert "10 jobs in the campaign's inventory, 10 of them on file" in md        # the variant on the two streams
+    # without the option the reading is the dir's whole: no paragraph on a restriction
+    assert _contrasts_command(out).returncode == 0
+    assert "**Streams read.**" not in (rep / "contrasts.md").read_text(encoding="utf-8")
+    assert len(set(pd.read_csv(rep / "cells.csv")["fold"])) == 7
+
+
+def test_a_restriction_to_a_stream_the_dir_does_not_hold_is_refused_before_anything_is_written(tmp_path):
+    out = _campaign_dir(tmp_path / "o")
+    done = _contrasts_command(out, "--folds", "covtype,nowhere")
+    assert done.returncode != 0 and "not held: ['nowhere']" in done.stderr
+    assert not (out / "report").exists()
+    with pytest.raises(SystemExit, match=r"twins: \['covtype_raw'\]"):
+        report.main(["--out-dir", str(out), "--contrasts", "--folds", "covtype,covtype_raw"])
+    with pytest.raises(SystemExit, match=r"named twice: \['covtype'\]"):
+        report.write_contrasts(out, folds=["covtype", "covtype"])
+    with pytest.raises(SystemExit, match="--folds belongs to --contrasts"):
+        report.main(["--out-dir", str(out), "--folds", "covtype"])
+    assert not (out / "report").exists()
+
+
+def test_the_coverage_expects_no_twin_job_and_the_note_counts_each_kind_left_out_as_the_inventory_counts_it(tmp_path):
+    # the review's reproduction: covtype's rows copied to covtype_raw, all ok and on file; and the variant's
+    # reference rerun on covtype, which the runs stage's inventory does not plan
+    out = _campaign_dir(tmp_path / "o", twins=True)
+    rerun = _run("DenStreamPatchedFast", "oracle_static", None, fold="covtype", model_seed=None, config_id=7)
+    _write_jsonl(out / "runs.jsonl", [*_rows_of(out / "runs.jsonl"), rerun])
+    done = _contrasts_command(out)
+    assert done.returncode == 0, done.stderr
+    rep = out / "report" / "contrasts"
+    cov = pd.read_csv(rep / "coverage.csv").set_index("arm")
+    # 7 streams read: 14 fixed runs and 28 online runs per arm of DenStream and SOStream; none missing
+    assert cov.loc["default", ["n_jobs_expected", "n_jobs_on_file", "n_missing"]].tolist() == [14, 14, 0]
+    assert cov.loc["confstream", ["n_jobs_expected", "n_jobs_on_file", "n_missing"]].tolist() == [28, 28, 0]
+    md = (rep / "contrasts.md").read_text(encoding="utf-8")
+    # the variant on 8 streams (5 jobs each, covtype_raw's under the first kind) and the protocol algorithms' twins
+    assert ("the implementation variants (`DenStreamPatchedFast` of `DenStream`; `_common.IMPL_VARIANTS`), each read "
+            "against the River class it re-implements, never beside the protocol algorithms: 40 jobs in the "
+            "campaign's inventory, 40 of them on file; the scaling-sensitivity twins (`covtype_raw`; "
+            "`_common.TWIN_FOLDS`), read apart by `report --scaling-sensitivity`: 10 jobs in the campaign's "
+            "inventory, 10 of them on file. A job of two kinds is counted under the first named.") in md
+    assert ("So a job the table counts as missing is a job of the campaign's inventory, on a stream read here, that "
+            "the reading does not leave out, with no row on file.") in md and "should have read" not in md
+    assert md.count("DenStreamPatchedFast") == 1
+
+
+def _rows_of(path):
+    from conf_pipeline import _common as C
+
+    return list(C.read_jsonl(path))
+
+
+def test_a_restricted_reading_states_the_stream_scalings_of_the_streams_it_reads_only(tmp_path):
+    from conf_pipeline import _common as C
+
+    # kdd99 and shuttle read under the rolling scaler, every other stream without scaling: the whole dir's line
+    # names both scalings under `real`, a reading restricted to streams of one scaling names that one alone
+    out = _campaign_dir(tmp_path / "o")
+    _write_jsonl(out / "runs.jsonl", [
+        {**r, "stream_scaling": "rolling_standard" if r["fold"] in ("kdd99", "shuttle") else "none"}
+        for r in C.read_jsonl(out / "runs.jsonl")])
+
+    def line(folds):
+        md = next(p for p in report.write_contrasts(out, folds=folds) if p.name == "contrasts.md")
+        return next(x for x in md.read_text(encoding="utf-8").splitlines() if x.startswith("**Stream scaling.**"))
+
+    assert "`real`: none and rolling_standard." in line(None)
+    assert line(["covtype", "electricity"]) == "**Stream scaling.** Stream scaling per group: `real`: none."
+    assert line(["kdd99", "shuttle"]) == "**Stream scaling.** Stream scaling per group: `real`: rolling_standard."

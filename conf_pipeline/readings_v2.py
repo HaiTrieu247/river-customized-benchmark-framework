@@ -23,7 +23,8 @@ tests state each rule on a table small enough to check by hand.
 - ``criterion`` (point 4): the selection criterion is chosen on the other source blocks and read on the one
   held out, so no criterion is chosen with the ARI of the stream it is read on.
 - ``factors`` (point 8): the mean of online minus frozen-prefix at each level of each design factor, with a
-  percentile interval over the realisations, and the stationary controls beside them.
+  percentile interval over the realisations, and beside it the same gain on each stationary control and on each
+  same-identity variant, stream by stream.
 - ``freeze``: online minus the frozen arm at several freeze points, the protocol's among them, on each
   point's own region, on one region after the latest freeze, and by windows since the freeze; a sensitivity
   of the frozen regime, never a way to choose its freeze. Each frozen run must share the online run's
@@ -249,11 +250,24 @@ def factor_effects(gain: pd.DataFrame, n_boot: int = 2000) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-def stationary_controls(runs: pd.DataFrame, n_boot: int = 2000) -> pd.DataFrame:
-    """On the streams that never change: online minus frozen-prefix (a loss is the cost of tuning on), with its
-    interval over realisations, the standard error of that mean over the realisations (``se``; NaN with one),
-    and the online arm's mean number of incumbent switches."""
-    s = runs[runs["fold"].str.contains("stationary")]
+def is_stationary_control(fold: str) -> bool:
+    """Whether ``stationary_controls`` reads ``fold``: a stream that never changes, by its name."""
+    return "stationary" in fold
+
+
+def same_identity_design(fold: str) -> str | None:
+    """The design a same-identity variant (``param_drift.E8_SAME_ID_SCENARIOS``: the design's points, its label
+    identities kept) is a variant of (``_common._VARIANT_OF``); None for another stream. Imported lazily, as
+    ``_common._e8_folds`` does."""
+    from benchmark.datasets.synthetic.param_drift import E8_SAME_ID_SCENARIOS
+
+    return C._VARIANT_OF[fold] if fold in E8_SAME_ID_SCENARIOS else None
+
+
+def _stream_gains(s: pd.DataFrame, n_boot: int) -> pd.DataFrame:
+    """Per stream of the runs ``s``: online minus frozen-prefix, with its interval over realisations, the standard
+    error of that mean over the realisations (``se``; NaN with one), and the online arm's mean number of incumbent
+    switches. ``stationary_controls`` and ``same_identity_variants`` read their streams with it."""
     gain = paired_gain(s)
     rows = []
     for fold, sub in gain.groupby("fold"):
@@ -264,6 +278,22 @@ def stationary_controls(runs: pd.DataFrame, n_boot: int = 2000) -> pd.DataFrame:
                      "se": I.paired_se(per_seed.tolist()), "n_realisations": int(len(per_seed)),
                      "online_switches_mean": float(on["n_switches"].mean()) if "n_switches" in on else np.nan})
     return pd.DataFrame(rows)
+
+
+def stationary_controls(runs: pd.DataFrame, n_boot: int = 2000) -> pd.DataFrame:
+    """On the streams that never change (``is_stationary_control``): online minus frozen-prefix (a loss is the cost
+    of tuning on) per stream, as ``_stream_gains`` reads it."""
+    return _stream_gains(runs[runs["fold"].map(is_stationary_control).astype(bool)], n_boot)
+
+
+def same_identity_variants(runs: pd.DataFrame, n_boot: int = 2000) -> pd.DataFrame:
+    """On each same-identity variant (``same_identity_design``): online minus frozen-prefix, as ``_stream_gains``
+    reads it, with the design it is a variant of (``variant_of``) beside the stream. The design is not read here:
+    a variant is read on its own."""
+    t = _stream_gains(runs[runs["fold"].map(same_identity_design).notna()], n_boot)
+    if len(t):
+        t.insert(1, "variant_of", t["fold"].map(same_identity_design))
+    return t
 
 
 # --- the freeze point of the frozen regime (sensitivity) ------------------------------------------------
@@ -388,15 +418,87 @@ def latest_runs(out_dir: Path) -> pd.DataFrame:
     return r.drop_duplicates(["algo", "fold", "arm", "seed", "model_seed", "config_id"], keep="last").reset_index(drop=True)
 
 
-def budget_table(budgets: dict[str, pd.DataFrame], metric: str = METRIC) -> pd.DataFrame:
+def machine_of(out_dir: Path) -> dict:
+    """Where the runs of ``out_dir`` ran: ``cpu_model``, its distinct CPU models sorted and joined by "; ", and
+    ``workers``, its distinct worker counts ascending and joined by a comma; several of either mean runs made on
+    more than one machine or worker count. They are read from ``environment.jsonl`` when the dir has it: one
+    record per run or sweep command that had jobs (``_common.record_environment``), with its ``cpu_model`` and
+    the ``--workers`` of its ``argv``. A run record (``command`` ``conf_pipeline.run``) without the flag ran with
+    ``run``'s default; a sweep record's ``argv`` is the command that invoked the sweep, so without the flag its
+    count is not known. That file wins because the campaign manifest's ``hardware`` is rewritten by
+    every launch and its history records no hardware: the manifest names the latest launch's machine only. Only
+    without the file are they read from the manifest: its ``hardware`` and the ``workers`` of the launches that
+    ran jobs (a launch ran jobs when it finished with more of its inventory's jobs holding a row than the launch
+    that finished before it, or when it did not record its end: it may have run jobs before it stopped). A value
+    that a record or a counted launch does not give makes it None; a dir with neither file gives None for both."""
+    env = Path(out_dir) / C.ENVIRONMENT_JSONL.name
+    if env.exists():
+        from . import run as R
+
+        flag = argparse.ArgumentParser(add_help=False)     # abbreviations allowed, as run's own parser allows them
+        flag.add_argument("--workers", type=int)
+        alone = R.build_parser().get_default("workers")
+        records = list(C.read_jsonl(env))
+        cpus, counts = {r.get("cpu_model") for r in records}, set()
+        for r in records:
+            n = flag.parse_known_args([str(a) for a in r.get("argv") or []])[0].workers
+            counts.add(alone if n is None and r.get("command") == "conf_pipeline.run" else n)
+    else:
+        from . import campaign as K
+
+        m = K.load_manifest(out_dir)
+        if m is None:
+            return {"workers": None, "cpu_model": None}
+        cpus, counts, done = {(m.get("hardware") or {}).get("cpu_model")}, set(), 0
+        for launch in m.get("history") or []:
+            if "status" in launch:
+                n = sum(v for arm in launch["status"].values() for status, v in arm.items() if status != "not run")
+                if n <= done:
+                    continue                               # it found nothing left to run
+                done = n
+            counts.add(None if launch.get("workers") is None else int(launch["workers"]))
+
+    def joined(values: set, sep: str) -> str | None:
+        return None if not values or None in values else sep.join(map(str, sorted(values)))
+
+    return {"workers": joined(counts, ","), "cpu_model": joined(cpus, "; ")}
+
+
+def _comparable(machine: dict | None, reference: dict | None) -> bool | None:
+    """Whether the hours of a budget run on ``machine`` can be set on one axis with those of one run on
+    ``reference`` (both ``machine_of``): True when each holds one CPU model and one worker count and the two pairs
+    are equal. False when ``machine`` holds several of either (its runs are comparable with nothing), when
+    ``reference`` does and ``machine`` is known, or when a value known on both sides differs. None otherwise: a
+    machine or a reference that is not known is never read as comparable."""
+    keys = ("cpu_model", "workers")
+    mixed = lambda m: "; " in str(m.get("cpu_model") or "") or "," in str(m.get("workers") or "")  # noqa: E731
+    known = lambda m: bool(m) and any(m.get(k) is not None for k in keys)  # noqa: E731
+    if known(machine) and mixed(machine):
+        return False
+    if not known(machine) or not known(reference):
+        return None
+    if mixed(reference):
+        return False
+    same = [None if machine.get(k) is None or reference.get(k) is None else machine[k] == reference[k] for k in keys]
+    return False if False in same else True if all(same) else None
+
+
+def budget_table(budgets: dict[str, pd.DataFrame], metric: str = METRIC,
+                 machines: dict[str, dict] | None = None) -> pd.DataFrame:
     """``budgets``: budget name -> its runs (``latest_runs``; rows without ``status`` read as ok). Per (budget,
     arm, stream group): the tail ARI over the (algo, fold, seed) runs that are ok under EVERY budget with that
     arm (seeds averaged within an (algo, fold) cell, then cells), so a run failing under one budget does not move
-    another's point; the process hours of all the arm's runs in the group, failed ones included (``wall_s``),
-    in total and per run; the runs and the failed ones. The twins and the implementation variants are left
-    out; a budget with no run, and a group an arm has no run in, have no row."""
+    another's point; the elapsed hours of all the arm's runs in the group, failed ones included (``wall_s``, the
+    wall time inside each job process), in total and per run; the runs and the failed ones. The twins and the
+    implementation variants are left out; a budget with no run, and a group an arm has no run in, have no row.
+    ``machines`` (budget name -> ``machine_of`` its dir) gives each row its budget's ``workers`` and
+    ``cpu_model``, and ``comparable``: whether its hours can be set on one axis with those of the protocol's own
+    budget (the one budget of the table with ``_common.E_SIZE`` members and ``E_TEST`` challengers), as
+    ``_comparable`` reads the two machines; with no such budget or more than one, None on every row but those of a
+    budget whose runs were made on more than one machine or worker count (False). Without ``machines`` the three
+    are None."""
     cols = ["budget", "e_size", "e_test", "arm", "group", "ari", "hours_total", "hours_per_run", "n_runs",
-            "n_failed", "n_cells"]
+            "n_failed", "n_cells", "workers", "cpu_model", "comparable"]
     frames = {}
     for name, runs in budgets.items():
         if runs.empty or "arm" not in runs:
@@ -425,11 +527,93 @@ def budget_table(budgets: dict[str, pd.DataFrame], metric: str = METRIC) -> pd.D
                          "arm": arm, "group": group, "ari": float(cells.mean()) if len(cells) else np.nan,
                          "hours_total": float(hours), "hours_per_run": float(hours / len(g)), "n_runs": int(len(g)),
                          "n_failed": int((~g["ok"]).sum()), "n_cells": int(len(cells))})
+    machines = machines or {}
+    protocol = {r["budget"] for r in rows if (r["e_size"], r["e_test"]) == (C.E_SIZE, C.E_TEST)}
+    reference = machines.get(protocol.pop()) if len(protocol) == 1 else None
+    for r in rows:
+        m = machines.get(r["budget"]) or {}
+        r.update(workers=m.get("workers"), cpu_model=m.get("cpu_model"), comparable=_comparable(m, reference))
     return pd.DataFrame(rows, columns=cols)
 
 
+def machine_note(table: pd.DataFrame) -> str:
+    """The paragraph of the ``budgets`` reading on its cost axis: what the hours are, when the hours of two
+    budgets can be set on one axis, and which budgets of ``table`` (``budget_table``) are not comparable with the
+    protocol's own or not known to be."""
+    ref = f"the protocol's own budget ({C.E_SIZE} members, {C.E_TEST} challengers)"
+    protocol = sorted(set(table.loc[(table["e_size"] == C.E_SIZE) & (table["e_test"] == C.E_TEST), "budget"]))
+    per = table.drop_duplicates("budget").set_index("budget")["comparable"]
+    off = [b for b, v in per.items() if not pd.isna(v) and not v]
+    unknown = [b for b, v in per.items() if pd.isna(v)]
+    first = []
+    if len(protocol) != 1:
+        held = "not in this table" if not protocol else f"held by more than one budget ({', '.join(protocol)})"
+        first, unknown = [f"No budget is marked comparable with {ref}: it is {held}."], []   # says it for all
+    elif not off and not unknown:
+        first = [f"Every budget ran on the machine of {ref}, with the same number of workers."]
+    last = [*first, *([f"Not comparable with {ref}: {', '.join(off)}."] if off else []),
+            *([f"Not known (no machine recorded for the budget or for the protocol's own): {', '.join(unknown)}."]
+              if unknown else [])]
+    return ("The hours are the elapsed wall time inside the job processes (`wall_s`), summed over the runs, failed "
+            "runs included. They depend on the machine and on how many workers shared it: the hours of two budgets "
+            "can be set on one axis only when both ran on one kind of machine (`cpu_model`) with the same number of "
+            "workers (`workers`), as the dir's `environment.jsonl` records them (its campaign manifest without one). "
+            "The same worker count is not the same load: which arms shared the pool with the budget's is not checked "
+            "(in the run plan the protocol's own budget is read from the dir of the mechanism campaign, which runs "
+            "other arms beside the budget's). "
+            "A budget whose runs were made on more than one machine or worker count is listed as not comparable. "
+            + " ".join(last))
+
+
+def budget_marks(comparable: list) -> tuple[list[int], list[int]]:
+    """How the quality-cost figure draws the budgets of one arm, given in the order of their hours (``comparable``
+    of each, as ``budget_table`` gives it): the positions drawn with a filled marker and joined, in that order, by
+    the arm's line (the budgets comparable with the protocol's own) and those drawn with a hollow marker and joined
+    to nothing (not comparable, or not known: their hours cannot be read on the line's axis)."""
+    solid = [i for i, v in enumerate(comparable) if not pd.isna(v) and bool(v)]
+    return solid, [i for i in range(len(comparable)) if i not in solid]
+
+
+#: What a hollow marker of the quality-cost figure says.
+HOLLOW_NOTE = (f"hollow: not run on the machine and worker count of E{C.E_SIZE}C{C.E_TEST}, or not known; "
+               "joined by no line")
+
+
+def quality_cost_figure(g: pd.DataFrame, group: str):
+    """The quality-cost figure of one stream group (``g``: its rows of ``budget_table``): tail ARI against elapsed
+    hours; per arm, a line through the budgets comparable with the protocol's own (``budget_marks``) and a hollow
+    marker, on no line, for each other budget, with ``HOLLOW_NOTE`` under the axes when there is one. Every budget
+    is drawn. A table made without ``machines`` knows no machine, so all its budgets are hollow and no cost curve is
+    drawn: the points are there to read, but none is set on one hours axis with another."""
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    fig, ax = plt.subplots(figsize=(5, 3.4))
+    any_hollow = False
+    for arm, a in g.groupby("arm", sort=True):
+        a = a.sort_values("hours_total").reset_index(drop=True)
+        solid, hollow = budget_marks(a["comparable"].tolist())
+        # the legend shows the arm as a line only when it has one
+        (line,) = ax.plot(a.loc[solid, "hours_total"], a.loc[solid, "ari"], marker="o", label=arm if solid else None)
+        ax.plot(a.loc[hollow, "hours_total"], a.loc[hollow, "ari"], linestyle="none", marker="o",
+                markerfacecolor="none", color=line.get_color(), label=None if solid else arm)
+        any_hollow |= bool(hollow)
+        for _, row in a.iterrows():
+            ax.annotate(f"E{row['e_size']}C{row['e_test']}", (row["hours_total"], row["ari"]), fontsize=6,
+                        xytext=(3, 3), textcoords="offset points")
+    ax.set_xlabel("elapsed hours"), ax.set_ylabel("tail ARI"), ax.set_title(f"{group} streams")
+    ax.legend(fontsize=7)
+    if any_hollow:
+        fig.text(0.5, 0.01, HOLLOW_NOTE, ha="center", va="bottom", fontsize=6)
+    fig.tight_layout(rect=(0, 0.04 if any_hollow else 0, 1, 1))
+    return fig
+
+
 def budget_figure(table: pd.DataFrame, out: Path) -> list[Path]:
-    """One figure per stream group: tail ARI against process hours, a line per arm through its budgets."""
+    """One figure per stream group (``quality_cost_figure``): tail ARI against elapsed hours, a line per arm through
+    the budgets comparable with the protocol's own, a hollow marker for each other budget."""
     import matplotlib
 
     matplotlib.use("Agg")
@@ -437,16 +621,7 @@ def budget_figure(table: pd.DataFrame, out: Path) -> list[Path]:
 
     paths = []
     for group, g in table.dropna(subset=["ari"]).groupby("group", sort=True):
-        fig, ax = plt.subplots(figsize=(5, 3.4))
-        for arm, a in g.groupby("arm", sort=True):
-            a = a.sort_values("hours_total")
-            ax.plot(a["hours_total"], a["ari"], marker="o", label=arm)
-            for _, row in a.iterrows():
-                ax.annotate(f"E{row['e_size']}C{row['e_test']}", (row["hours_total"], row["ari"]), fontsize=6,
-                            xytext=(3, 3), textcoords="offset points")
-        ax.set_xlabel("process hours"), ax.set_ylabel("tail ARI"), ax.set_title(f"{group} streams")
-        ax.legend(fontsize=7)
-        fig.tight_layout()
+        fig = quality_cost_figure(g, group)
         path = Path(out) / f"quality_cost_{group}.png"
         fig.savefig(path, dpi=150)
         plt.close(fig)
@@ -651,12 +826,15 @@ def main(argv=None) -> None:
             "silhouette."])
     elif a.command == "budgets":
         dirs = dict(d.split("=", 1) for d in a.dirs)
-        table = budget_table({name: latest_runs(Path(d)) for name, d in dirs.items()})
+        table = budget_table({name: latest_runs(Path(d)) for name, d in dirs.items()},
+                             machines={name: machine_of(Path(d)) for name, d in dirs.items()})
         rep = a.out / C.REPORT_DIR.name / "readings_v2" / "budgets"
         rep.mkdir(parents=True, exist_ok=True)
         _save(a.out, "budgets", {"quality_cost": table}, [
-            "Tail ARI against process hours under each ensemble budget (E members, C challengers), per arm and "
-            "stream group; the figures are `quality_cost_<group>.png` beside this file."])
+            "Tail ARI against elapsed hours under each ensemble budget (E members, C challengers), per arm and "
+            "stream group; the figures are `quality_cost_<group>.png` beside this file and draw every budget: a "
+            "budget not comparable with the protocol's own, or not known to be, with a hollow marker and on no "
+            "line.", "", machine_note(table)])
         budget_figure(table, rep)
     elif a.command == "freeze":
         frozen = {int(k): frozen_at(Path(d), int(k)) for k, d in (x.split("=", 1) for x in a.dirs)}
@@ -695,10 +873,20 @@ def main(argv=None) -> None:
                              f"another protocol field, {int(s['n_no_reading'])} without a reading (see pairs.csv)")
     else:
         runs = ok_runs(a.out_dir)
+        # the implementation variants are left out, as every reading of the paper leaves them out (run_table)
+        left = sorted(set(runs["algo"]) & set(C.IMPL_VARIANTS)) if len(runs) else []
+        runs = runs[~runs["algo"].isin(list(C.IMPL_VARIANTS))] if len(runs) else runs
         rep = _save(a.out_dir, "factors", {"effects": factor_effects(paired_gain(runs)),
-                                           "stationary": stationary_controls(runs)}, [
-            "Online minus frozen-prefix at each level of each design factor, and on the stationary controls; "
-            "intervals redraw the realisations."])
+                                           "stationary": stationary_controls(runs),
+                                           "same_identity": same_identity_variants(runs)}, [
+            "Online minus frozen-prefix: `effects` at each level of each design factor, over the factorial streams; "
+            "`stationary` on each stationary control; `same_identity` on each same-identity variant "
+            "(`param_drift.E8_SAME_ID_SCENARIOS`), beside the design it is a variant of (`variant_of`). A "
+            "same-identity variant is read on its own, never beside its design, which e8_factorial does not run. "
+            "Intervals redraw the realisations."
+            + (f" The three tables leave out the implementation variants {', '.join(f'`{v}`' for v in left)} "
+               "(`_common.IMPL_VARIANTS`): each is read against the River class it re-implements, never beside the "
+               "protocol algorithms." if left else "")])
     read = {"replay": lambda: [a.out_dir], "factors": lambda: [a.out_dir],
             "scaling": lambda: [a.rolling, a.prefix], "criterion": lambda: [a.silhouette, a.signals],
             "budgets": lambda: [d.split("=", 1)[1] for d in a.dirs], "variant": lambda: [a.base, a.variant],

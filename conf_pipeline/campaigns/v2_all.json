@@ -4,6 +4,34 @@
   "declared": "conf_pipeline/campaigns/declared_v2.json",
   "steps": [
     {
+      "name": "precheck campaign files",
+      "module": "conf_pipeline.campaigns.build_v2",
+      "args": [
+        "--check"
+      ],
+      "reads": [],
+      "always": true,
+      "phase": "prelock"
+    },
+    {
+      "name": "precheck data of the real streams",
+      "module": "conf_pipeline.data_check",
+      "args": [
+        "--folds",
+        "covtype,kdd99,insects_abrupt_balanced,insects_abrupt_imbalanced,insects_gradual_balanced,insects_gradual_imbalanced,insects_incremental_balanced,insects_incremental_abrupt_balanced,insects_incremental_reoccurring_balanced,electricity,shuttle,rialto,sensor",
+        "--n-samples",
+        "100000",
+        "--h",
+        "1000",
+        "--expect",
+        "covtype=99,kdd99=99,insects_abrupt_balanced=51,insects_abrupt_imbalanced=99,insects_gradual_balanced=23,insects_gradual_imbalanced=99,insects_incremental_balanced=56,insects_incremental_abrupt_balanced=78,insects_incremental_reoccurring_balanced=78,electricity=44,shuttle=48,rialto=81,sensor=99",
+        "--out",
+        "conf_pipeline/out/_runall/v2_all/data_check.json"
+      ],
+      "reads": [],
+      "phase": "prelock"
+    },
+    {
       "name": "preflight full_v2 runs",
       "campaign": "conf_pipeline/campaigns/full_v2.json",
       "stage": "runs",
@@ -44,7 +72,7 @@
           "freeze_after_window": 3
         },
         "operational": {
-          "timeout_s": 1800,
+          "timeout_s": 3600,
           "workers": 16,
           "timeout_source": "preflight: a miniature"
         },
@@ -96,7 +124,7 @@
           "freeze_after_window": 3
         },
         "operational": {
-          "timeout_s": 1800,
+          "timeout_s": 3600,
           "workers": 16,
           "timeout_source": "preflight: a miniature"
         },
@@ -148,7 +176,7 @@
           "freeze_after_window": 3
         },
         "operational": {
-          "timeout_s": 1800,
+          "timeout_s": 3600,
           "workers": 16,
           "timeout_source": "preflight: a miniature"
         },
@@ -178,6 +206,9 @@
         "0.95",
         "--require-declared"
       ],
+      "reads": [
+        "conf_pipeline/out/_preflight/full_v2"
+      ],
       "phase": "prelock"
     },
     {
@@ -200,6 +231,9 @@
         "0.05",
         "--require-declared"
       ],
+      "reads": [
+        "conf_pipeline/out/_preflight/full_v2"
+      ],
       "phase": "prelock"
     },
     {
@@ -217,6 +251,9 @@
         "--min-blocks",
         "2"
       ],
+      "reads": [
+        "conf_pipeline/out/_preflight/full_v2"
+      ],
       "phase": "prelock"
     },
     {
@@ -225,6 +262,37 @@
       "args": [
         "reference",
         "--out-dir",
+        "conf_pipeline/out/_preflight/full_v2"
+      ],
+      "reads": [
+        "conf_pipeline/out/_preflight/full_v2"
+      ],
+      "phase": "prelock"
+    },
+    {
+      "name": "preflight challenger timing audit",
+      "module": "conf_pipeline.followup",
+      "args": [
+        "post-freeze",
+        "--out-dir",
+        "conf_pipeline/out/_preflight/full_v2",
+        "--workers",
+        "{workers}",
+        "--strict"
+      ],
+      "reads": [
+        "conf_pipeline/out/_preflight/full_v2"
+      ],
+      "phase": "prelock"
+    },
+    {
+      "name": "preflight partition identity",
+      "module": "conf_pipeline.identity_audit",
+      "args": [
+        "--read-run",
+        "conf_pipeline/out/_preflight/full_v2"
+      ],
+      "reads": [
         "conf_pipeline/out/_preflight/full_v2"
       ],
       "phase": "prelock"
@@ -270,7 +338,7 @@
           "freeze_after_window": 3
         },
         "operational": {
-          "timeout_s": 1800,
+          "timeout_s": 3600,
           "workers": 16,
           "timeout_source": "preflight: a miniature"
         }
@@ -284,6 +352,9 @@
       "args": [
         "primary",
         "--out-dir",
+        "conf_pipeline/out/_preflight/e3_mechanism_v2"
+      ],
+      "reads": [
         "conf_pipeline/out/_preflight/e3_mechanism_v2"
       ],
       "phase": "prelock"
@@ -304,6 +375,9 @@
         "--headroom-split",
         "crossfit",
         "--require-declared"
+      ],
+      "reads": [
+        "conf_pipeline/out/_preflight/e3_mechanism_v2"
       ],
       "phase": "prelock"
     },
@@ -345,7 +419,7 @@
           "freeze_after_window": 3
         },
         "operational": {
-          "timeout_s": 1800,
+          "timeout_s": 3600,
           "workers": 16,
           "timeout_source": "preflight: a miniature"
         }
@@ -391,7 +465,7 @@
           "freeze_after_window": 3
         },
         "operational": {
-          "timeout_s": 1800,
+          "timeout_s": 3600,
           "workers": 16,
           "timeout_source": "preflight: a miniature"
         }
@@ -409,11 +483,13 @@
         "out_dir": "conf_pipeline/out/_preflight/e8_factorial",
         "folds": [
           "fd_abrupt_location_overlap_early",
-          "fd_abrupt_location_imbalance_late"
+          "fd_abrupt_location_imbalance_late",
+          "fd_stationary_overlap",
+          "fd_abrupt_location_noise_early"
         ],
         "groups": [
           {
-            "name": "preflight",
+            "name": "preflight_own_arms",
             "algos": [
               "DenStream",
               "CluStream",
@@ -426,7 +502,39 @@
               "DenStreamPatchedFast"
             ],
             "tuner_seeds": [
-              101
+              101,
+              102
+            ],
+            "folds": [
+              "fd_abrupt_location_noise_early"
+            ],
+            "arms": [
+              "default",
+              "confstream",
+              "frozen_prefix"
+            ]
+          },
+          {
+            "name": "preflight_every_arm",
+            "algos": [
+              "DenStream",
+              "CluStream",
+              "HPStreamStableLabels",
+              "RepStream",
+              "DBSTREAM",
+              "STREAMKMeans",
+              "SOStream",
+              "BIRCH",
+              "DenStreamPatchedFast"
+            ],
+            "tuner_seeds": [
+              101,
+              102
+            ],
+            "folds": [
+              "fd_abrupt_location_overlap_early",
+              "fd_abrupt_location_imbalance_late",
+              "fd_stationary_overlap"
             ]
           }
         ],
@@ -438,12 +546,36 @@
           "freeze_after_window": 3
         },
         "operational": {
-          "timeout_s": 1800,
+          "timeout_s": 3600,
           "workers": 16,
           "timeout_source": "preflight: a miniature"
         }
       },
       "require_ok": true,
+      "phase": "prelock"
+    },
+    {
+      "name": "preflight e8 contrasts",
+      "module": "conf_pipeline.report",
+      "args": [
+        "--out-dir",
+        "conf_pipeline/out/_preflight/e8_factorial",
+        "--folds",
+        "fd_abrupt_location_overlap_early,fd_abrupt_location_imbalance_late,fd_stationary_overlap",
+        "--contrasts",
+        "--level",
+        "0.95",
+        "--headroom-gap",
+        "0.05",
+        "--headroom-ceiling",
+        "0.9",
+        "--headroom-split",
+        "crossfit",
+        "--require-declared"
+      ],
+      "reads": [
+        "conf_pipeline/out/_preflight/e8_factorial"
+      ],
       "phase": "prelock"
     },
     {
@@ -485,7 +617,7 @@
           "freeze_after_window": 3
         },
         "operational": {
-          "timeout_s": 1800,
+          "timeout_s": 3600,
           "workers": 16,
           "timeout_source": "preflight: a miniature"
         }
@@ -532,7 +664,7 @@
           "freeze_after_window": 3
         },
         "operational": {
-          "timeout_s": 1800,
+          "timeout_s": 3600,
           "workers": 16,
           "timeout_source": "preflight: a miniature"
         }
@@ -570,7 +702,7 @@
           "freeze_after_window": 3
         },
         "operational": {
-          "timeout_s": 1800,
+          "timeout_s": 3600,
           "workers": 16,
           "timeout_source": "preflight: a miniature"
         }
@@ -590,6 +722,10 @@
         "--differs-in",
         "pins",
         "--strict"
+      ],
+      "reads": [
+        "conf_pipeline/out/_preflight/full_v2",
+        "conf_pipeline/out/_preflight/fidelity_v2_birch_global5"
       ],
       "phase": "prelock"
     },
@@ -623,7 +759,7 @@
           "freeze_after_window": 3
         },
         "operational": {
-          "timeout_s": 1800,
+          "timeout_s": 3600,
           "workers": 16,
           "timeout_source": "preflight: a miniature"
         }
@@ -643,6 +779,10 @@
         "--differs-in",
         "pins",
         "--strict"
+      ],
+      "reads": [
+        "conf_pipeline/out/_preflight/full_v2",
+        "conf_pipeline/out/_preflight/fidelity_v2_birch_global20"
       ],
       "phase": "prelock"
     },
@@ -676,7 +816,7 @@
           "freeze_after_window": 3
         },
         "operational": {
-          "timeout_s": 1800,
+          "timeout_s": 3600,
           "workers": 16,
           "timeout_source": "preflight: a miniature"
         }
@@ -696,6 +836,10 @@
         "--differs-in",
         "pins",
         "--strict"
+      ],
+      "reads": [
+        "conf_pipeline/out/_preflight/full_v2",
+        "conf_pipeline/out/_preflight/fidelity_v2_hpstream_init2000"
       ],
       "phase": "prelock"
     },
@@ -717,6 +861,7 @@
         "{workers}",
         "--fresh-on-code-change"
       ],
+      "reads": [],
       "phase": "prelock"
     },
     {
@@ -727,6 +872,9 @@
         "--out-dir",
         "conf_pipeline/out/full_v2",
         "--exploratory"
+      ],
+      "reads": [
+        "conf_pipeline/out/full_v2"
       ],
       "phase": "prelock"
     },
@@ -761,7 +909,61 @@
         "--strict",
         "--require-members"
       ],
+      "reads": [
+        "conf_pipeline/out/full_v2_repeat_a",
+        "conf_pipeline/out/full_v2_repeat_b"
+      ],
       "phase": "prelock"
+    },
+    {
+      "name": "timeout probe runs",
+      "campaign": "conf_pipeline/campaigns/timeout_probe_v2.json",
+      "stage": "runs",
+      "phase": "probe"
+    },
+    {
+      "name": "timeout probe reading",
+      "module": "conf_pipeline.cost",
+      "blocking": false,
+      "args": [
+        "--from",
+        "conf_pipeline/out/timeout_probe_v2",
+        "--campaign",
+        "conf_pipeline/campaigns/timeout_probe_v2.json",
+        "--stat",
+        "max",
+        "--timeout",
+        "172800",
+        "--propose-timeout",
+        "3",
+        "--out",
+        "conf_pipeline/out/timeout_probe_v2/report/cost.csv"
+      ],
+      "reads": [
+        "conf_pipeline/out/timeout_probe_v2"
+      ],
+      "phase": "probe"
+    },
+    {
+      "name": "headroom probe runs",
+      "campaign": "conf_pipeline/campaigns/headroom_probe_v2.json",
+      "stage": "runs",
+      "phase": "probe"
+    },
+    {
+      "name": "headroom probe reading",
+      "module": "conf_pipeline.readings_declared",
+      "blocking": false,
+      "args": [
+        "headroom-probe",
+        "--out-dir",
+        "conf_pipeline/out/headroom_probe_v2",
+        "--exploratory"
+      ],
+      "reads": [
+        "conf_pipeline/out/headroom_probe_v2"
+      ],
+      "phase": "probe"
     },
     {
       "name": "full_v2 runs",
@@ -780,6 +982,9 @@
         "{workers}",
         "--strict"
       ],
+      "reads": [
+        "conf_pipeline/out/full_v2"
+      ],
       "phase": "run"
     },
     {
@@ -788,6 +993,9 @@
       "blocking": false,
       "args": [
         "--read-run",
+        "conf_pipeline/out/full_v2"
+      ],
+      "reads": [
         "conf_pipeline/out/full_v2"
       ],
       "phase": "run"
@@ -805,114 +1013,345 @@
       "phase": "run"
     },
     {
+      "name": "full_v2 survivors",
+      "module": "conf_pipeline.followup",
+      "blocking": false,
+      "args": [
+        "survivors",
+        "--out-dir",
+        "conf_pipeline/out/full_v2"
+      ],
+      "reads": [
+        "conf_pipeline/out/full_v2"
+      ],
+      "phase": "run"
+    },
+    {
+      "name": "full_v2 lagged-validity",
+      "module": "conf_pipeline.followup",
+      "blocking": false,
+      "args": [
+        "lagged-validity",
+        "--out-dir",
+        "conf_pipeline/out/full_v2"
+      ],
+      "reads": [
+        "conf_pipeline/out/full_v2"
+      ],
+      "phase": "run"
+    },
+    {
+      "name": "full_v2 equivalence",
+      "module": "conf_pipeline.followup",
+      "blocking": false,
+      "args": [
+        "equivalence",
+        "--out-dir",
+        "conf_pipeline/out/full_v2",
+        "--margin",
+        "0.05",
+        "--relative-margin",
+        "0.25",
+        "--scale-arm",
+        "confstream",
+        "--min-denominator",
+        "0.02",
+        "--level",
+        "0.95",
+        "--require-declared"
+      ],
+      "reads": [
+        "conf_pipeline/out/full_v2"
+      ],
+      "phase": "run"
+    },
+    {
+      "name": "full_v2 recovery",
+      "module": "conf_pipeline.followup",
+      "blocking": false,
+      "args": [
+        "recovery",
+        "--out-dir",
+        "conf_pipeline/out/full_v2"
+      ],
+      "reads": [
+        "conf_pipeline/out/full_v2"
+      ],
+      "phase": "run"
+    },
+    {
+      "name": "informative sources",
+      "module": "conf_pipeline.readings_declared",
+      "blocking": false,
+      "args": [
+        "sources",
+        "--out-dir",
+        "conf_pipeline/out/full_v2"
+      ],
+      "reads": [
+        "conf_pipeline/out/full_v2"
+      ],
+      "phase": "run"
+    },
+    {
+      "name": "static reference on blocks",
+      "module": "conf_pipeline.readings_declared",
+      "blocking": false,
+      "args": [
+        "reference",
+        "--out-dir",
+        "conf_pipeline/out/full_v2"
+      ],
+      "reads": [
+        "conf_pipeline/out/full_v2"
+      ],
+      "phase": "run"
+    },
+    {
+      "name": "replay on common windows",
+      "module": "conf_pipeline.readings_v2",
+      "blocking": false,
+      "args": [
+        "replay",
+        "--out-dir",
+        "conf_pipeline/out/full_v2"
+      ],
+      "reads": [
+        "conf_pipeline/out/full_v2"
+      ],
+      "phase": "run"
+    },
+    {
+      "name": "full_v2 report",
+      "module": "conf_pipeline.report",
+      "blocking": false,
+      "args": [
+        "--out-dir",
+        "conf_pipeline/out/full_v2"
+      ],
+      "reads": [
+        "conf_pipeline/out/full_v2"
+      ],
+      "phase": "run"
+    },
+    {
+      "name": "full_v2 contrasts",
+      "module": "conf_pipeline.report",
+      "blocking": false,
+      "args": [
+        "--out-dir",
+        "conf_pipeline/out/full_v2",
+        "--contrasts",
+        "--level",
+        "0.95",
+        "--headroom-gap",
+        "0.05",
+        "--headroom-ceiling",
+        "0.9",
+        "--headroom-split",
+        "crossfit",
+        "--require-declared"
+      ],
+      "reads": [
+        "conf_pipeline/out/full_v2"
+      ],
+      "phase": "run"
+    },
+    {
+      "name": "full_v2 scaling sensitivity",
+      "module": "conf_pipeline.report",
+      "blocking": false,
+      "args": [
+        "--out-dir",
+        "conf_pipeline/out/full_v2",
+        "--scaling-sensitivity"
+      ],
+      "reads": [
+        "conf_pipeline/out/full_v2"
+      ],
+      "phase": "run"
+    },
+    {
+      "name": "full_v2 analysis",
+      "module": "conf_pipeline.analyze",
+      "blocking": false,
+      "args": [
+        "--out-dir",
+        "conf_pipeline/out/full_v2",
+        "--level",
+        "0.95"
+      ],
+      "reads": [
+        "conf_pipeline/out/full_v2"
+      ],
+      "phase": "run"
+    },
+    {
+      "name": "full_v2 robustness",
+      "module": "conf_pipeline.robustness",
+      "blocking": false,
+      "args": [
+        "--out-dir",
+        "conf_pipeline/out/full_v2"
+      ],
+      "reads": [
+        "conf_pipeline/out/full_v2"
+      ],
+      "phase": "run"
+    },
+    {
+      "name": "full_v2 selection",
+      "module": "conf_pipeline.selection",
+      "blocking": false,
+      "args": [
+        "--out-dir",
+        "conf_pipeline/out/full_v2"
+      ],
+      "reads": [
+        "conf_pipeline/out/full_v2"
+      ],
+      "phase": "run"
+    },
+    {
+      "name": "full_v2 held-out choice",
+      "module": "conf_pipeline.selection",
+      "blocking": false,
+      "args": [
+        "--out-dir",
+        "conf_pipeline/out/full_v2",
+        "--lobo",
+        "--lobo-frozen-selector",
+        "--lobo-comparator",
+        "default",
+        "--lobo-score",
+        "raw",
+        "--lobo-train-scale",
+        "selector",
+        "--lobo-min-denominator",
+        "0.02",
+        "--band",
+        "0.05",
+        "--require-declared"
+      ],
+      "reads": [
+        "conf_pipeline/out/full_v2"
+      ],
+      "phase": "run"
+    },
+    {
+      "name": "full_v2 figure data",
+      "module": "conf_pipeline.followup",
+      "blocking": false,
+      "args": [
+        "figure",
+        "--out-dir",
+        "conf_pipeline/out/full_v2"
+      ],
+      "reads": [
+        "conf_pipeline/out/full_v2"
+      ],
+      "phase": "run"
+    },
+    {
       "name": "e3_mechanism_v2 runs",
       "campaign": "conf_pipeline/campaigns/e3_mechanism_v2.json",
       "stage": "runs",
       "phase": "run"
     },
     {
-      "name": "full_v2_prefix runs",
-      "campaign": "conf_pipeline/campaigns/full_v2_prefix.json",
+      "name": "e3 prefix identity",
+      "module": "conf_pipeline.followup",
+      "blocking": false,
+      "args": [
+        "prefix-identity",
+        "--out-dir",
+        "conf_pipeline/out/e3_mechanism_v2"
+      ],
+      "reads": [
+        "conf_pipeline/out/e3_mechanism_v2"
+      ],
+      "phase": "run"
+    },
+    {
+      "name": "primary contrasts (e3_mechanism_v2)",
+      "module": "conf_pipeline.readings_declared",
+      "blocking": false,
+      "args": [
+        "primary",
+        "--out-dir",
+        "conf_pipeline/out/e3_mechanism_v2"
+      ],
+      "reads": [
+        "conf_pipeline/out/e3_mechanism_v2"
+      ],
+      "phase": "run"
+    },
+    {
+      "name": "e3 contrasts",
+      "module": "conf_pipeline.report",
+      "blocking": false,
+      "args": [
+        "--out-dir",
+        "conf_pipeline/out/e3_mechanism_v2",
+        "--contrasts",
+        "--level",
+        "0.95",
+        "--headroom-gap",
+        "0.05",
+        "--headroom-ceiling",
+        "0.9",
+        "--headroom-split",
+        "crossfit",
+        "--require-declared"
+      ],
+      "reads": [
+        "conf_pipeline/out/e3_mechanism_v2"
+      ],
+      "phase": "run"
+    },
+    {
+      "name": "e8_factorial runs",
+      "campaign": "conf_pipeline/campaigns/e8_factorial.json",
       "stage": "runs",
       "phase": "run"
     },
     {
-      "name": "fidelity_v2_birch_global5 runs",
-      "campaign": "conf_pipeline/campaigns/fidelity_v2_birch_global5.json",
-      "stage": "runs",
+      "name": "factor effects",
+      "module": "conf_pipeline.readings_v2",
+      "blocking": false,
+      "args": [
+        "factors",
+        "--out-dir",
+        "conf_pipeline/out/e8_factorial"
+      ],
+      "reads": [
+        "conf_pipeline/out/e8_factorial"
+      ],
       "phase": "run"
     },
     {
-      "name": "fidelity_v2_birch_global20 runs",
-      "campaign": "conf_pipeline/campaigns/fidelity_v2_birch_global20.json",
-      "stage": "runs",
-      "phase": "run"
-    },
-    {
-      "name": "fidelity_v2_hpstream_init2000 runs",
-      "campaign": "conf_pipeline/campaigns/fidelity_v2_hpstream_init2000.json",
-      "stage": "runs",
-      "phase": "run"
-    },
-    {
-      "name": "signals_v2 runs",
-      "campaign": "conf_pipeline/campaigns/signals_v2.json",
-      "stage": "runs",
-      "phase": "run"
-    },
-    {
-      "name": "budgets_v2 ec15_7",
-      "campaign": "conf_pipeline/campaigns/budgets_v2.json",
-      "stage": "runs",
-      "config_name": "budgets_v2_ec15_7",
-      "override": {
-        "name": "budgets_v2_ec15_7",
-        "out_dir": "conf_pipeline/out/budgets_v2_ec15_7",
-        "protocol": {
-          "e_size": 15,
-          "e_test": 7
-        }
-      },
-      "phase": "run"
-    },
-    {
-      "name": "budgets_v2 ec10_5",
-      "campaign": "conf_pipeline/campaigns/budgets_v2.json",
-      "stage": "runs",
-      "config_name": "budgets_v2_ec10_5",
-      "override": {
-        "name": "budgets_v2_ec10_5",
-        "out_dir": "conf_pipeline/out/budgets_v2_ec10_5",
-        "protocol": {
-          "e_size": 10,
-          "e_test": 5
-        }
-      },
-      "phase": "run"
-    },
-    {
-      "name": "budgets_v2 ec5_2",
-      "campaign": "conf_pipeline/campaigns/budgets_v2.json",
-      "stage": "runs",
-      "config_name": "budgets_v2_ec5_2",
-      "override": {
-        "name": "budgets_v2_ec5_2",
-        "out_dir": "conf_pipeline/out/budgets_v2_ec5_2",
-        "protocol": {
-          "e_size": 5,
-          "e_test": 2
-        }
-      },
-      "phase": "run"
-    },
-    {
-      "name": "budgets_v2 ec20_5",
-      "campaign": "conf_pipeline/campaigns/budgets_v2.json",
-      "stage": "runs",
-      "config_name": "budgets_v2_ec20_5",
-      "override": {
-        "name": "budgets_v2_ec20_5",
-        "out_dir": "conf_pipeline/out/budgets_v2_ec20_5",
-        "protocol": {
-          "e_size": 20,
-          "e_test": 5
-        }
-      },
-      "phase": "run"
-    },
-    {
-      "name": "budgets_v2 ec20_2",
-      "campaign": "conf_pipeline/campaigns/budgets_v2.json",
-      "stage": "runs",
-      "config_name": "budgets_v2_ec20_2",
-      "override": {
-        "name": "budgets_v2_ec20_2",
-        "out_dir": "conf_pipeline/out/budgets_v2_ec20_2",
-        "protocol": {
-          "e_size": 20,
-          "e_test": 2
-        }
-      },
+      "name": "e8 contrasts",
+      "module": "conf_pipeline.report",
+      "blocking": false,
+      "args": [
+        "--out-dir",
+        "conf_pipeline/out/e8_factorial",
+        "--folds",
+        "fd_abrupt_location_overlap_early,fd_abrupt_location_imbalance_late,fd_abrupt_scale_overlap_late,fd_abrupt_scale_imbalance_early,fd_abrupt_density_overlap_early,fd_abrupt_density_imbalance_late,fd_abrupt_count_overlap_late,fd_abrupt_count_imbalance_early,fd_stationary_overlap,fd_stationary_imbalance",
+        "--contrasts",
+        "--level",
+        "0.95",
+        "--headroom-gap",
+        "0.05",
+        "--headroom-ceiling",
+        "0.9",
+        "--headroom-split",
+        "crossfit",
+        "--require-declared"
+      ],
+      "reads": [
+        "conf_pipeline/out/e8_factorial"
+      ],
       "phase": "run"
     },
     {
@@ -1227,159 +1666,6 @@
       "phase": "run"
     },
     {
-      "name": "e8_factorial runs",
-      "campaign": "conf_pipeline/campaigns/e8_factorial.json",
-      "stage": "runs",
-      "phase": "run"
-    },
-    {
-      "name": "full_v2 survivors",
-      "module": "conf_pipeline.followup",
-      "blocking": false,
-      "args": [
-        "survivors",
-        "--out-dir",
-        "conf_pipeline/out/full_v2"
-      ],
-      "phase": "run"
-    },
-    {
-      "name": "full_v2 lagged-validity",
-      "module": "conf_pipeline.followup",
-      "blocking": false,
-      "args": [
-        "lagged-validity",
-        "--out-dir",
-        "conf_pipeline/out/full_v2"
-      ],
-      "phase": "run"
-    },
-    {
-      "name": "full_v2 equivalence",
-      "module": "conf_pipeline.followup",
-      "blocking": false,
-      "args": [
-        "equivalence",
-        "--out-dir",
-        "conf_pipeline/out/full_v2",
-        "--margin",
-        "0.05",
-        "--relative-margin",
-        "0.25",
-        "--scale-arm",
-        "confstream",
-        "--min-denominator",
-        "0.02",
-        "--level",
-        "0.95",
-        "--require-declared"
-      ],
-      "phase": "run"
-    },
-    {
-      "name": "full_v2 recovery",
-      "module": "conf_pipeline.followup",
-      "blocking": false,
-      "args": [
-        "recovery",
-        "--out-dir",
-        "conf_pipeline/out/full_v2"
-      ],
-      "phase": "run"
-    },
-    {
-      "name": "e3 prefix identity",
-      "module": "conf_pipeline.followup",
-      "blocking": false,
-      "args": [
-        "prefix-identity",
-        "--out-dir",
-        "conf_pipeline/out/e3_mechanism_v2"
-      ],
-      "phase": "run"
-    },
-    {
-      "name": "primary contrasts (e3_mechanism_v2)",
-      "module": "conf_pipeline.readings_declared",
-      "blocking": false,
-      "args": [
-        "primary",
-        "--out-dir",
-        "conf_pipeline/out/e3_mechanism_v2"
-      ],
-      "phase": "run"
-    },
-    {
-      "name": "informative sources",
-      "module": "conf_pipeline.readings_declared",
-      "blocking": false,
-      "args": [
-        "sources",
-        "--out-dir",
-        "conf_pipeline/out/full_v2"
-      ],
-      "phase": "run"
-    },
-    {
-      "name": "static reference on blocks",
-      "module": "conf_pipeline.readings_declared",
-      "blocking": false,
-      "args": [
-        "reference",
-        "--out-dir",
-        "conf_pipeline/out/full_v2"
-      ],
-      "phase": "run"
-    },
-    {
-      "name": "replay on common windows",
-      "module": "conf_pipeline.readings_v2",
-      "blocking": false,
-      "args": [
-        "replay",
-        "--out-dir",
-        "conf_pipeline/out/full_v2"
-      ],
-      "phase": "run"
-    },
-    {
-      "name": "three scalings",
-      "module": "conf_pipeline.readings_v2",
-      "blocking": false,
-      "args": [
-        "scaling",
-        "--rolling",
-        "conf_pipeline/out/full_v2",
-        "--prefix",
-        "conf_pipeline/out/full_v2_prefix"
-      ],
-      "phase": "run"
-    },
-    {
-      "name": "criterion choice",
-      "module": "conf_pipeline.readings_v2",
-      "blocking": false,
-      "args": [
-        "criterion",
-        "--silhouette",
-        "conf_pipeline/out/full_v2",
-        "--signals",
-        "conf_pipeline/out/signals_v2"
-      ],
-      "phase": "run"
-    },
-    {
-      "name": "factor effects",
-      "module": "conf_pipeline.readings_v2",
-      "blocking": false,
-      "args": [
-        "factors",
-        "--out-dir",
-        "conf_pipeline/out/e8_factorial"
-      ],
-      "phase": "run"
-    },
-    {
       "name": "freeze points",
       "module": "conf_pipeline.readings_v2",
       "blocking": false,
@@ -1395,6 +1681,64 @@
         "--out",
         "conf_pipeline/out/e3_mechanism_v2"
       ],
+      "reads": [
+        "conf_pipeline/out/e3_mechanism_v2",
+        "conf_pipeline/out/freeze_v2_k10",
+        "conf_pipeline/out/freeze_v2_k40",
+        "conf_pipeline/out/freeze_v2_k60"
+      ],
+      "phase": "run"
+    },
+    {
+      "name": "full_v2_prefix runs",
+      "campaign": "conf_pipeline/campaigns/full_v2_prefix.json",
+      "stage": "runs",
+      "phase": "run"
+    },
+    {
+      "name": "three scalings",
+      "module": "conf_pipeline.readings_v2",
+      "blocking": false,
+      "args": [
+        "scaling",
+        "--rolling",
+        "conf_pipeline/out/full_v2",
+        "--prefix",
+        "conf_pipeline/out/full_v2_prefix"
+      ],
+      "reads": [
+        "conf_pipeline/out/full_v2",
+        "conf_pipeline/out/full_v2_prefix"
+      ],
+      "phase": "run"
+    },
+    {
+      "name": "signals_v2 runs",
+      "campaign": "conf_pipeline/campaigns/signals_v2.json",
+      "stage": "runs",
+      "phase": "run"
+    },
+    {
+      "name": "criterion choice",
+      "module": "conf_pipeline.readings_v2",
+      "blocking": false,
+      "args": [
+        "criterion",
+        "--silhouette",
+        "conf_pipeline/out/full_v2",
+        "--signals",
+        "conf_pipeline/out/signals_v2"
+      ],
+      "reads": [
+        "conf_pipeline/out/full_v2",
+        "conf_pipeline/out/signals_v2"
+      ],
+      "phase": "run"
+    },
+    {
+      "name": "fidelity_v2_birch_global5 runs",
+      "campaign": "conf_pipeline/campaigns/fidelity_v2_birch_global5.json",
+      "stage": "runs",
       "phase": "run"
     },
     {
@@ -1411,6 +1755,16 @@
         "pins",
         "--strict"
       ],
+      "reads": [
+        "conf_pipeline/out/full_v2",
+        "conf_pipeline/out/fidelity_v2_birch_global5"
+      ],
+      "phase": "run"
+    },
+    {
+      "name": "fidelity_v2_birch_global20 runs",
+      "campaign": "conf_pipeline/campaigns/fidelity_v2_birch_global20.json",
+      "stage": "runs",
       "phase": "run"
     },
     {
@@ -1427,6 +1781,16 @@
         "pins",
         "--strict"
       ],
+      "reads": [
+        "conf_pipeline/out/full_v2",
+        "conf_pipeline/out/fidelity_v2_birch_global20"
+      ],
+      "phase": "run"
+    },
+    {
+      "name": "fidelity_v2_hpstream_init2000 runs",
+      "campaign": "conf_pipeline/campaigns/fidelity_v2_hpstream_init2000.json",
+      "stage": "runs",
       "phase": "run"
     },
     {
@@ -1443,133 +1807,85 @@
         "pins",
         "--strict"
       ],
-      "phase": "run"
-    },
-    {
-      "name": "full_v2 report",
-      "module": "conf_pipeline.report",
-      "blocking": false,
-      "args": [
-        "--out-dir",
-        "conf_pipeline/out/full_v2"
-      ],
-      "phase": "run"
-    },
-    {
-      "name": "full_v2 contrasts",
-      "module": "conf_pipeline.report",
-      "blocking": false,
-      "args": [
-        "--out-dir",
+      "reads": [
         "conf_pipeline/out/full_v2",
-        "--contrasts",
-        "--level",
-        "0.95",
-        "--headroom-gap",
-        "0.05",
-        "--headroom-ceiling",
-        "0.9",
-        "--headroom-split",
-        "crossfit",
-        "--require-declared"
+        "conf_pipeline/out/fidelity_v2_hpstream_init2000"
       ],
       "phase": "run"
     },
     {
-      "name": "full_v2 scaling sensitivity",
-      "module": "conf_pipeline.report",
-      "blocking": false,
-      "args": [
-        "--out-dir",
-        "conf_pipeline/out/full_v2",
-        "--scaling-sensitivity"
-      ],
+      "name": "budgets_v2 ec15_7",
+      "campaign": "conf_pipeline/campaigns/budgets_v2.json",
+      "stage": "runs",
+      "config_name": "budgets_v2_ec15_7",
+      "override": {
+        "name": "budgets_v2_ec15_7",
+        "out_dir": "conf_pipeline/out/budgets_v2_ec15_7",
+        "protocol": {
+          "e_size": 15,
+          "e_test": 7
+        }
+      },
       "phase": "run"
     },
     {
-      "name": "full_v2 analysis",
-      "module": "conf_pipeline.analyze",
-      "blocking": false,
-      "args": [
-        "--out-dir",
-        "conf_pipeline/out/full_v2",
-        "--level",
-        "0.95"
-      ],
+      "name": "budgets_v2 ec10_5",
+      "campaign": "conf_pipeline/campaigns/budgets_v2.json",
+      "stage": "runs",
+      "config_name": "budgets_v2_ec10_5",
+      "override": {
+        "name": "budgets_v2_ec10_5",
+        "out_dir": "conf_pipeline/out/budgets_v2_ec10_5",
+        "protocol": {
+          "e_size": 10,
+          "e_test": 5
+        }
+      },
       "phase": "run"
     },
     {
-      "name": "full_v2 robustness",
-      "module": "conf_pipeline.robustness",
-      "blocking": false,
-      "args": [
-        "--out-dir",
-        "conf_pipeline/out/full_v2"
-      ],
+      "name": "budgets_v2 ec5_2",
+      "campaign": "conf_pipeline/campaigns/budgets_v2.json",
+      "stage": "runs",
+      "config_name": "budgets_v2_ec5_2",
+      "override": {
+        "name": "budgets_v2_ec5_2",
+        "out_dir": "conf_pipeline/out/budgets_v2_ec5_2",
+        "protocol": {
+          "e_size": 5,
+          "e_test": 2
+        }
+      },
       "phase": "run"
     },
     {
-      "name": "full_v2 selection",
-      "module": "conf_pipeline.selection",
-      "blocking": false,
-      "args": [
-        "--out-dir",
-        "conf_pipeline/out/full_v2"
-      ],
+      "name": "budgets_v2 ec20_5",
+      "campaign": "conf_pipeline/campaigns/budgets_v2.json",
+      "stage": "runs",
+      "config_name": "budgets_v2_ec20_5",
+      "override": {
+        "name": "budgets_v2_ec20_5",
+        "out_dir": "conf_pipeline/out/budgets_v2_ec20_5",
+        "protocol": {
+          "e_size": 20,
+          "e_test": 5
+        }
+      },
       "phase": "run"
     },
     {
-      "name": "full_v2 held-out choice",
-      "module": "conf_pipeline.selection",
-      "blocking": false,
-      "args": [
-        "--out-dir",
-        "conf_pipeline/out/full_v2",
-        "--lobo",
-        "--lobo-frozen-selector",
-        "--lobo-comparator",
-        "default",
-        "--lobo-score",
-        "raw",
-        "--lobo-train-scale",
-        "selector",
-        "--lobo-min-denominator",
-        "0.02",
-        "--band",
-        "0.05",
-        "--require-declared"
-      ],
-      "phase": "run"
-    },
-    {
-      "name": "full_v2 figure data",
-      "module": "conf_pipeline.followup",
-      "blocking": false,
-      "args": [
-        "figure",
-        "--out-dir",
-        "conf_pipeline/out/full_v2"
-      ],
-      "phase": "run"
-    },
-    {
-      "name": "e3 contrasts",
-      "module": "conf_pipeline.report",
-      "blocking": false,
-      "args": [
-        "--out-dir",
-        "conf_pipeline/out/e3_mechanism_v2",
-        "--contrasts",
-        "--level",
-        "0.95",
-        "--headroom-gap",
-        "0.05",
-        "--headroom-ceiling",
-        "0.9",
-        "--headroom-split",
-        "crossfit",
-        "--require-declared"
-      ],
+      "name": "budgets_v2 ec20_2",
+      "campaign": "conf_pipeline/campaigns/budgets_v2.json",
+      "stage": "runs",
+      "config_name": "budgets_v2_ec20_2",
+      "override": {
+        "name": "budgets_v2_ec20_2",
+        "out_dir": "conf_pipeline/out/budgets_v2_ec20_2",
+        "protocol": {
+          "e_size": 20,
+          "e_test": 2
+        }
+      },
       "phase": "run"
     },
     {
@@ -1588,6 +1904,14 @@
         "--out",
         "conf_pipeline/out/e3_mechanism_v2"
       ],
+      "reads": [
+        "conf_pipeline/out/e3_mechanism_v2",
+        "conf_pipeline/out/budgets_v2_ec15_7",
+        "conf_pipeline/out/budgets_v2_ec10_5",
+        "conf_pipeline/out/budgets_v2_ec5_2",
+        "conf_pipeline/out/budgets_v2_ec20_5",
+        "conf_pipeline/out/budgets_v2_ec20_2"
+      ],
       "phase": "run"
     },
     {
@@ -1600,6 +1924,39 @@
         "--into",
         "conf_pipeline/out/release_v2"
       ],
+      "reads": [
+        "conf_pipeline/out/_preflight/full_v2",
+        "conf_pipeline/out/_preflight/e3_mechanism_v2",
+        "conf_pipeline/out/_preflight/full_v2_prefix",
+        "conf_pipeline/out/_preflight/signals_v2",
+        "conf_pipeline/out/_preflight/e8_factorial",
+        "conf_pipeline/out/_preflight/budgets_v2",
+        "conf_pipeline/out/_preflight/freeze_v2",
+        "conf_pipeline/out/_preflight/fidelity_v2_birch_global5",
+        "conf_pipeline/out/_preflight/fidelity_v2_birch_global20",
+        "conf_pipeline/out/_preflight/fidelity_v2_hpstream_init2000",
+        "conf_pipeline/out/full_v2_repeat_a",
+        "conf_pipeline/out/full_v2_repeat_b",
+        "conf_pipeline/out/timeout_probe_v2",
+        "conf_pipeline/out/headroom_probe_v2",
+        "conf_pipeline/out/full_v2",
+        "conf_pipeline/out/e3_mechanism_v2",
+        "conf_pipeline/out/e8_factorial",
+        "conf_pipeline/out/freeze_v2_k10",
+        "conf_pipeline/out/freeze_v2_k40",
+        "conf_pipeline/out/freeze_v2_k60",
+        "conf_pipeline/out/full_v2_prefix",
+        "conf_pipeline/out/signals_v2",
+        "conf_pipeline/out/fidelity_v2_birch_global5",
+        "conf_pipeline/out/fidelity_v2_birch_global20",
+        "conf_pipeline/out/fidelity_v2_hpstream_init2000",
+        "conf_pipeline/out/budgets_v2_ec15_7",
+        "conf_pipeline/out/budgets_v2_ec10_5",
+        "conf_pipeline/out/budgets_v2_ec5_2",
+        "conf_pipeline/out/budgets_v2_ec20_5",
+        "conf_pipeline/out/budgets_v2_ec20_2"
+      ],
+      "waits_for_all": true,
       "phase": "run"
     }
   ]

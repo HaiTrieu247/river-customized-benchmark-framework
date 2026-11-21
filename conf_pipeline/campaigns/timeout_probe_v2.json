@@ -1,0 +1,86 @@
+{
+  "schema": 1,
+  "name": "timeout_probe_v2",
+  "description": "The jobs operational.timeout_s is measured on, run once before the lock: every algorithm on kdd99 under full_v2's protocol, one tuner seed, on the arm that tunes throughout (confstream) and on frozen_prefix_matched, which evaluates as many models but builds before the freeze the largest ensemble any arm builds (98 members and 49 challengers over the 99 scored windows, against the protocol's 20 and 10); the only full-length run of that ensemble before the lock. e3_mechanism_v2 and budgets_v2 run frozen_prefix_matched without shadow members or snapshot readings: measured with them, its time is on the conservative side for a timeout. The timeout proposed is build_v2.TIMEOUT_FACTOR times its longest job, rounded up to an hour.",
+  "out_dir": "conf_pipeline/out/timeout_probe_v2",
+  "folds": [
+    "kdd99"
+  ],
+  "arms": [
+    "confstream",
+    "frozen_prefix_matched"
+  ],
+  "groups": [
+    {
+      "name": "kdd99_one_tuner_seed",
+      "algos": [
+        "DenStream",
+        "CluStream",
+        "HPStreamStableLabels",
+        "RepStream",
+        "DBSTREAM",
+        "STREAMKMeans",
+        "SOStream",
+        "BIRCH",
+        "DenStreamPatchedFast"
+      ],
+      "tuner_seeds": [
+        101
+      ]
+    }
+  ],
+  "protocol": {
+    "seed_policy": "split",
+    "model_seed": 201,
+    "fixed_model_seeds": [
+      201
+    ],
+    "data_seed": "per_run",
+    "h": 1000,
+    "e_size": 20,
+    "e_test": 10,
+    "freeze_after_window": 20,
+    "n_samples": 100000,
+    "p_reset": 0.01,
+    "half_life_frac": 0.1,
+    "lam": null,
+    "runtime_gate": false,
+    "max_memory_mb": 2048.0,
+    "max_micro_clusters": 10000,
+    "tie_break": "micro_clusters",
+    "log_members": true,
+    "signals": [],
+    "signal_noise": "label",
+    "cmm": true,
+    "score_partition": "snapshot",
+    "stream_scaling": "protocol",
+    "scaling_window": null,
+    "equivalence_margin": 0.05,
+    "shadow_size": 10,
+    "snapshot_eval": true
+  },
+  "locked_to_repo_constants": [],
+  "operational": {
+    "timeout_s": 604800,
+    "workers": 16,
+    "timeout_source": "one week (build_v2.TIMEOUT_PROBE_LIMIT_S): this probe measures the jobs the other campaigns' timeout is set from, so it does not run under that timeout. Its own limit only stops a job that would not finish in a week, and a job it stops makes the proposed timeout a lower bound, as conf_pipeline.cost says."
+  },
+  "declared_analysis": {
+    "file": "conf_pipeline/campaigns/declared_v2.json",
+    "sha256": "482c310b7f71050408011710abf1cc3b614bed98e929b3693b21cf601d2cc105"
+  },
+  "closed_conditions": {
+    "two_machines": {
+      "by": "decision",
+      "note": "repeatability is claimed on one machine only (the plan's blocking repeat check compares two runs of the same jobs there); repeatability across machines is not checked and not claimed, and the paper states that as a limitation."
+    },
+    "real_stream_smoke": {
+      "by": "evidence",
+      "note": "the plan's steps 'repeat sample a' and 'repeat sample b' each run 12 jobs: the algorithms CluStream, DBSTREAM and STREAMKMeans on the streams covtype and scale_drift (covtype is real) under the arms default and confstream, with full_v2's protocol in every key but the cap: h 1000, E 20, C 10, 30 000 observations. The plan's blocking step 'repeat check' requires every job ok and identical in the two runs (windows, member logs, shadow logs, lifecycle). This smoke does not cover the campaigns' other algorithms, arms and streams, nor the larger ensemble frozen_prefix_matched builds before the freeze (_common.matched_sizes), which before the lock runs at full length only in the timeout probe (campaign timeout_probe_v2, phase probe)."
+    },
+    "timeout_measured": {
+      "by": "decision",
+      "note": "this campaign is the measurement the campaigns' timeout is set from: it runs under a limit of its own of one week (604800 s, build_v2.TIMEOUT_PROBE_LIMIT_S), not under the campaigns' timeout"
+    }
+  }
+}

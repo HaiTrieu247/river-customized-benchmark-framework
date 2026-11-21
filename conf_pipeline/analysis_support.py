@@ -106,21 +106,38 @@ def latest_attempts(rows: Iterable[dict]) -> dict[tuple, dict]:
     return out
 
 
+#: The kinds of job ``run_table`` leaves out by design (``left_out_reason``), in the order they are tested.
+LEFT_OUT_KINDS: tuple[str, ...] = ("diagnostic arm", "implementation variant", "scaling twin")
+
+
+def left_out_reason(job: dict, diagnostic: bool = False) -> str | None:
+    """Why ``run_table`` leaves ``job`` (a run row or a campaign inventory's job: ``algo``, ``fold``, ``arm``) out by
+    design, the first kind of ``LEFT_OUT_KINDS`` that applies, or None when it reads it: an arm of
+    ``_common.DIAGNOSTIC_ARMS`` (a tuner selecting by labels, read only with ``diagnostic``), an implementation
+    variant (``_common.IMPL_VARIANTS``, read against the River class it re-implements) or a scaling-sensitivity twin
+    (``_common.TWIN_FOLDS``, read apart by ``report --scaling-sensitivity``). A reader that counts what ``run_table``
+    reads tests its jobs with this, so that the two cannot drift."""
+    if not diagnostic and job.get("arm") in C.DIAGNOSTIC_ARMS:
+        return "diagnostic arm"
+    if job.get("algo") in C.IMPL_VARIANTS:
+        return "implementation variant"
+    if job.get("fold") in C.TWIN_FOLDS:
+        return "scaling twin"
+    return None
+
+
 def run_table(out_dir: Path, arms=None, diagnostic: bool = False) -> pd.DataFrame:
     """One row per job of ``runs.jsonl`` (its latest attempt), with ``IDENTITY`` columns normalised
     (``seed``/``model_seed``/``config_id`` None when absent). ``arms`` keeps only those arms; the
     diagnostic arms only with ``diagnostic``. Implementation variants are dropped; a label variant
-    (``_common.LABEL_VARIANTS``) is a configuration's own algorithm here, read under its own name."""
+    (``_common.LABEL_VARIANTS``) is a configuration's own algorithm here, read under its own name. What it leaves
+    out by design is what ``left_out_reason`` names."""
     rows = []
     for key, r in latest_attempts(C.read_jsonl(Path(out_dir) / "runs.jsonl")).items():
         if arms is not None and r.get("arm") not in arms:
             continue
-        if not diagnostic and r.get("arm") in C.DIAGNOSTIC_ARMS:
+        if left_out_reason(r, diagnostic) is not None:
             continue
-        if r.get("algo") in C.IMPL_VARIANTS:
-            continue
-        if r.get("fold") in C.TWIN_FOLDS:
-            continue  # the scaling-sensitivity twins are read apart (report --scaling-sensitivity)
         rows.append({**r, **dict(zip(IDENTITY, key))})
     if not rows:
         return pd.DataFrame(columns=[*IDENTITY, "status"])

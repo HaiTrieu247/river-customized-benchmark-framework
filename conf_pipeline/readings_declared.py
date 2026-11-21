@@ -3,6 +3,7 @@
     python -m conf_pipeline.readings_declared primary --out-dir conf_pipeline/out/e3_mechanism_v2
     python -m conf_pipeline.readings_declared sources --out-dir conf_pipeline/out/full_v2
     python -m conf_pipeline.readings_declared reference --out-dir conf_pipeline/out/full_v2
+    python -m conf_pipeline.readings_declared headroom-probe --out-dir conf_pipeline/out/headroom_probe_v2
 
 ``primary``: every primary contrast of the families whose campaign made ``--out-dir``, at the family's
 unit of inference (the source block), with an exact sign-flip test, Holm's correction within the family,
@@ -15,6 +16,15 @@ the declared file, or under another one (``--declared``), and writes under
 ``<out-dir>/label_reach.jsonl`` (read by ``label_reach.read_rows``, as ``robustness`` reads it); the tables go
 under ``.../sources/``, and the summary records by which code the file was written and whether that is the
 code of the dir's runs (``code_record``).
+
+``headroom-probe``: the cells of the declared headroom rule (its anchor and metric) on a dir made to choose its
+two thresholds, under every pair of ``--gaps`` x ``--ceilings`` and under the declared pair, each cell filtered
+on every replicate the dir holds (the split ``none``): per (algorithm, stream) the gap, its replicates and the
+top arm (``cells``), per pair the cells, source blocks and algorithms let in (``grid``). It informs the thresholds
+and tests nothing; the tables go under ``.../headroom-probe/``, and a dir without an ok run of both anchor arms is
+refused, with nothing written. The plan reads the probe with ``--exploratory``
+(``build_v2.plan`` says why): the anchor, the metric and the declared pair are those of the file read, and the
+notes say under which declared file the dir was made.
 """
 from __future__ import annotations
 
@@ -463,6 +473,261 @@ def cmd_reference(out_dir: Path, rule: dict, level: float = 0.95) -> dict[str, p
     return reference_tables(tw, sweep_win, rule, level=level, published=published)
 
 
+#: The thresholds the grid of ``headroom-probe`` reads unless given (``--gaps``, ``--ceilings``), beside the
+#: declared pair.
+PROBE_GAPS: tuple[float, ...] = (0.02, 0.05, 0.10)
+PROBE_CEILINGS: tuple[float, ...] = (0.80, 0.90, 0.95)
+#: ``analysis_support.HEADROOM_COLS`` without what a pair of thresholds decides (``eligible``, ``reason``), and the
+#: replicates of the gap (``n_replicates`` runs; ``gap_min`` and ``gap_max``, the gaps of the runs at the extremes).
+PROBE_CELL_COLS = ["algo", "fold", "group", "block", "gap", "n_replicates", "gap_min", "gap_max", "top_arm",
+                   "top_value"]
+#: The campaigns whose contrasts the declared headroom rule filters (``build_v2.CONTRAST_ARGS``), and those of them
+#: the probe stands in for (their generated streams): the notes of ``headroom-probe`` read their generated configs.
+HEADROOM_CAMPAIGNS: tuple[str, ...] = ("e3_mechanism_v2", "e8_factorial", "full_v2")
+PROBED_CAMPAIGNS: tuple[str, ...] = ("e3_mechanism_v2", "e8_factorial")
+CAMPAIGNS_DIR = Path(__file__).resolve().parent / "campaigns"
+PROBE_GRID_COLS = ["gap", "ceiling", "declared", "group", "n_cells", "n_cells_in", "n_blocks", "n_blocks_in",
+                   "n_algorithms_in"]
+HEADROOM_RULE_KEYS = ("gap", "ceiling", "split", "anchor", "metric")
+
+
+def headroom_probe_tables(tw: pd.DataFrame, anchor, metric: str, arms, gaps, ceilings,
+                          declared_pair) -> dict[str, pd.DataFrame]:
+    """The cells of the headroom rule on ``tw`` (``analysis_support.tail_windows``) under every pair of ``gaps``
+    x ``ceilings`` and under ``declared_pair`` (gap, ceiling), each let in or not by
+    ``analysis_support.headroom_cells`` on every replicate of ``tw`` (the split ``none``).
+
+    ``cells`` (``PROBE_CELL_COLS``): per (algorithm, stream) that ``anchor[0]`` reads, ``gap`` (``anchor[0] -
+    anchor[1]`` on ``metric``, a key of ``analysis_support.METRICS``) and the highest tail mean among ``arms``
+    (``top_arm``, ``top_value``), which no threshold changes; ``gap`` is the mean over the cell's replicates
+    (``n_replicates``), whose own gaps run from ``gap_min`` to ``gap_max``. ``grid`` (``PROBE_GRID_COLS``): per pair, in
+    ascending order (``declared``: the declared pair, one row when a pair of the lists equals it), and per stream
+    group, then over every stream (``all``): the cells, the cells let in, their source blocks, the source blocks
+    with a cell let in and the algorithms with a cell let in."""
+    declared = (float(declared_pair[0]), float(declared_pair[1]))
+    pairs = sorted({*((float(g), float(c)) for g in gaps for c in ceilings), declared})
+    cells, grid = pd.DataFrame(columns=PROBE_CELL_COLS), []
+    for gap, ceiling in pairs:
+        hc = AS.headroom_cells(tw, AS.METRICS[metric], gap, ceiling, list(arms), anchor=tuple(anchor))
+        cells = hc                                      # the same under every pair
+        for group in [*C.STREAM_GROUPS, "all"]:
+            sub = hc if group == "all" else hc[hc["group"] == group]
+            if sub.empty:
+                continue
+            kept = sub[sub["eligible"].astype(bool)]
+            grid.append({"gap": gap, "ceiling": ceiling, "declared": (gap, ceiling) == declared, "group": group,
+                         "n_cells": int(len(sub)), "n_cells_in": int(len(kept)),
+                         "n_blocks": int(sub["block"].nunique()), "n_blocks_in": int(kept["block"].nunique()),
+                         "n_algorithms_in": int(kept["algo"].nunique())})
+    # the gap of each replicate, beside the mean the rule filters on
+    pairs = AS.paired_contrast(tw, anchor[0], anchor[1], AS.METRICS[metric]) if len(tw) else pd.DataFrame()
+    per = (pairs.dropna(subset=["delta"]).groupby(["algo", "fold"])["delta"].agg(["size", "min", "max"])
+           if len(pairs) else pd.DataFrame(columns=["size", "min", "max"]))
+    keys = list(zip(cells["algo"], cells["fold"]))
+    cells = cells.assign(n_replicates=[int(per.loc[k, "size"]) if k in per.index else 0 for k in keys],
+                         gap_min=[float(per.loc[k, "min"]) if k in per.index else math.nan for k in keys],
+                         gap_max=[float(per.loc[k, "max"]) if k in per.index else math.nan for k in keys])
+    return {"cells": cells[PROBE_CELL_COLS].reset_index(drop=True),
+            "grid": pd.DataFrame(grid, columns=PROBE_GRID_COLS)}
+
+
+def cmd_headroom_probe(out_dir: Path, rule: dict, gaps, ceilings) -> tuple[dict[str, pd.DataFrame], list[str], list]:
+    """``headroom_probe_tables`` of ``out_dir``'s ok runs under the declared headroom ``rule``, the ceiling checked
+    over ``report.ceiling_arms`` of the arms of their tail windows (``analysis_support.tail_windows``): every arm of
+    a contrast of ``report.CONTRASTS`` both of whose arms are among them, as ``report --contrasts`` checks it; with
+    those arms and the data seeds the runs read (``data_seed`` of their rows). A dir without an ok run of each anchor
+    arm has no cell to read and is refused (``SystemExit``)."""
+    from .report import ceiling_arms
+
+    runs = AS.run_table(out_dir)
+    have = set(runs.loc[runs["status"] == "ok", "arm"]) if len(runs) else set()
+    lack = [arm for arm in rule["anchor"] if arm not in have]
+    if lack:
+        raise SystemExit(f"{out_dir} holds no ok run of {' or '.join(lack)}, an arm of the declared anchor: there is "
+                         "no cell to read, and nothing is written")
+    tw, _ = AS.fill_identical_windows(AS.tail_windows(out_dir, runs))
+    arms = ceiling_arms(tw["arm"]) if len(tw) else []
+    seeds = sorted({int(s) for s in runs.get("data_seed", pd.Series(dtype=object)) if s is not None and s == s})
+    tables = headroom_probe_tables(tw, rule["anchor"], rule["metric"], arms, gaps, ceilings,
+                                   (rule["gap"], rule["ceiling"]))
+    return tables, arms, seeds
+
+
+def made_under_line(out_dir: Path, sha256: str) -> str:
+    """Under which declared analysis the campaign that made ``out_dir`` ran, beside the file read here
+    (``sha256``): after a decision the two differ, and an exploratory reading of the dir says so."""
+    import json
+
+    manifest = Path(out_dir) / D.CAMPAIGN_MANIFEST
+    ref = ((json.loads(manifest.read_text(encoding="utf-8")).get("config") or {}).get("declared_analysis")
+           if manifest.exists() else None)
+    if not ref:
+        return ("The dir names no declared analysis (it has no campaign manifest, or one written before the analysis "
+                "was declared).")
+    if ref.get("sha256") == sha256:
+        return f"The dir was made under the declared file read here: its campaign names {ref.get('file')}."
+    return (f"The dir was made under another declared analysis than the one read here: its campaign names "
+            f"{ref.get('file')} with SHA-256 {ref.get('sha256')}. The anchor, the metric and the pair marked "
+            "`declared` are those of the file read here.")
+
+
+def _generated(name: str) -> dict:
+    """The generated config of campaign ``name`` (``CAMPAIGNS_DIR``; what ``build_v2 --check`` checks against the
+    generator), empty when there is none."""
+    import json
+
+    path = CAMPAIGNS_DIR / f"{name}.json"
+    return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+
+
+def _cells_of(cfg: dict):
+    """``(fold, n_replicates)`` of every cell a campaign config runs (a scaling twin, read apart, left out)."""
+    for g in cfg.get("groups", []):
+        for f in g.get("folds", cfg["folds"]):
+            if f not in C.TWIN_FOLDS:
+                yield f, len(g["tuner_seeds"])
+
+
+def _span(values) -> str:
+    """``a to b`` for consecutive integers, else the values joined; ``none`` for none."""
+    v = sorted(values)
+    if not v:
+        return "none"
+    return f"{v[0]} to {v[-1]}" if len(v) > 1 and v == list(range(v[0], v[-1] + 1)) else ", ".join(map(str, v))
+
+
+def evaluation_data_seeds(names=PROBED_CAMPAIGNS) -> list[int]:
+    """The data seeds of the evaluation realisations of the generated streams of the campaigns ``names``, from their
+    generated configs (``per_run``: tuner seed + ``_common.DATA_SEED_OFFSET``)."""
+    out = set()
+    for name in names:
+        cfg = _generated(name)
+        if cfg and cfg["protocol"].get("data_seed") == C.DATA_SEED_PER_RUN:
+            for g in cfg["groups"]:
+                if any(C.is_synthetic(f) for f in g.get("folds", cfg["folds"])):
+                    out |= {int(s) + C.DATA_SEED_OFFSET for s in g["tuner_seeds"]}
+    return sorted(out)
+
+
+def protocol_line(out_dir: Path) -> str:
+    """Whether the protocol the campaign manifest of ``out_dir`` records (``protocol``, what a resume compares),
+    ``data_seed`` left out, is the one the campaigns of ``PROBED_CAMPAIGNS`` are generated with now."""
+    import json
+
+    from . import manifest as M
+
+    path = Path(out_dir) / D.CAMPAIGN_MANIFEST
+    recorded = (json.loads(path.read_text(encoding="utf-8")).get("protocol") if path.exists() else None)
+    if not isinstance(recorded, dict):
+        return (f"The dir's campaign manifest records no protocol: it cannot be compared with the protocol "
+                f"{' and '.join(PROBED_CAMPAIGNS)} are generated with now.")
+    parts = []
+    for name in PROBED_CAMPAIGNS:
+        now = _generated(name).get("protocol")
+        if now is None:
+            parts.append(f"{name} has no generated config")
+            continue
+        keys = [k for k in sorted((set(recorded) | set(now)) - {"data_seed"})
+                if M.canonical(recorded.get(k, "<absent>")) != M.canonical(now.get(k, "<absent>"))]
+        if keys:
+            parts.append(f"{name}'s differs in {', '.join(keys)}")
+    if not parts:
+        return (f"The protocol the dir's campaign manifest records is, data_seed left out, the protocol "
+                f"{' and '.join(PROBED_CAMPAIGNS)} are generated with now.")
+    return ("The protocol the dir's campaign manifest records is NOT, data_seed left out, the protocol the probe "
+            f"stands in for: {'; '.join(parts)}. The cells read here were made under another protocol than the cells "
+            "the thresholds will filter.")
+
+
+def notes_headroom_probe(declared: dict, path: Path, sha256: str, exploratory: bool, tables: dict, arms,
+                         data_seeds, made_under: str, protocol: str = "") -> list[str]:
+    rule = declared["headroom"]
+    a, b = rule["anchor"]
+    evaluation = f"data seeds {_span(evaluation_data_seeds())}"
+    if data_seeds == [C.SELECTION_DATA_SEED]:
+        seeds = (f"The runs read data seed {C.SELECTION_DATA_SEED} (`_common.SELECTION_DATA_SEED`), the realisation "
+                 "of every generated stream set aside for choosing: the sweep chooses the static reference of the "
+                 f"generated streams on it too, and the readings of the evaluation realisations ({evaluation}) do not "
+                 "read it.")
+    else:
+        read = (f"data seed {', '.join(str(s) for s in data_seeds)}" if data_seeds
+                else "no data seed (no generated stream)")
+        seeds = (f"The runs read {read}, not the realisation set aside for choosing alone (data seed "
+                 f"{C.SELECTION_DATA_SEED}): the readings of the evaluation realisations ({evaluation}) may read "
+                 "these cells again.")
+    # what the declared rule filters a cell on, in the campaigns whose contrasts it filters
+    per_kind = {"generated": set(), "real": set()}
+    with_real = []
+    for name in HEADROOM_CAMPAIGNS:
+        for f, n in _cells_of(_generated(name)):
+            per_kind["generated" if C.is_synthetic(f) else "real"].add(n)
+            if not C.is_synthetic(f) and name not in with_real:
+                with_real.append(name)
+    split = rule["split"]
+    halves = split != "none"
+
+    def kept(n):                                       # the replicates a filtering half holds of n
+        return f"{(n + 1) // 2} or {n // 2}" if n % 2 else str(n // 2)
+
+    counts = "; ".join((f"{' or '.join(kept(n) for n in sorted(ns))} of the " if halves else "the ")
+                       + f"{' or '.join(map(str, sorted(ns)))} replicates of a {kind} stream"
+                       for kind, ns in per_kind.items() if ns)
+    how = {"none": "filters a cell on the mean of all its replicates",
+           "alternate": "filters a cell on the mean of one half of its replicates (the even positions of the sorted "
+                        "seeds) and reads the other",
+           "cross": "filters a cell for each half of its replicates on the mean of the other half",
+           "crossfit": "filters a cell for each half of its replicates on the mean of the other half"}.get(
+        split, f"filters under the split {split}")
+    got = sorted({int(n) for n in tables["cells"]["n_replicates"] if n})
+    runs = _span(got) if got else "no"
+    rule_line = (f"Here a cell's gap is the mean of {runs} runs (`n_replicates`; `gap_min` and `gap_max` are the gaps "
+                 "of its runs at the extremes). The runs of a cell read one realisation and differ by the tuner "
+                 "seed, so their spread is the tuner's, not that of the realisations the declared rule averages "
+                 f"over. The declared rule (split `{split}`) {how}: {counts or 'no campaign config read'}, in "
+                 f"{', '.join(HEADROOM_CAMPAIGNS)}. A cell near a threshold here may fall on the other side there.")
+    real_line = (f"The two thresholds also apply to the real-stream cells of {' and '.join(with_real)}, which this "
+                 "probe does not read." if with_real else "")
+    grid = tables["grid"]
+    every = grid[grid["declared"].astype(bool) & (grid["group"] == "all")]
+    pair = f"The declared pair (gap {float(rule['gap']):g}, ceiling {float(rule['ceiling']):g}): "
+    if len(every):
+        r = every.iloc[0]
+        pair += (f"over every stream, {r['n_cells_in']} of {r['n_cells']} cells let in; source blocks with a cell "
+                 f"let in: {r['n_blocks_in']} of {r['n_blocks']}; algorithms with a cell let in: "
+                 f"{r['n_algorithms_in']}.")
+    else:
+        pair += "no cell to read."
+    return D.head_lines(declared, exploratory) + [
+        f"The cells of the headroom rule, read to inform its two thresholds (`headroom.gap`, `headroom.ceiling`) "
+        f"before the lock. The table tests nothing and decides nothing. Declared file: {D.shown(path)} (SHA-256 "
+        f"{sha256}).",
+        made_under,
+        *([protocol] if protocol else []),
+        seeds,
+        f"`gap` is `{a} - {b}` on {rule['metric'].upper()} (the declared anchor and metric) over the tail windows both "
+        "read, the mean over a cell's replicates; `top_value` is the highest tail mean among the arms of the "
+        "ceiling check and `top_arm` the arm that has it. A pair of thresholds lets a cell in when its gap is "
+        "above the gap and no arm of the ceiling check is above the ceiling, as `report --contrasts` does. Each "
+        "cell is filtered here on the mean of every replicate the dir holds (the split `none`).",
+        rule_line,
+        *([real_line] if real_line else []),
+        f"The ceiling is checked on {', '.join(arms) or 'no arm'}, the arms of the contrasts this dir holds. The "
+        "declared rule checks every arm a contrast compares, so on a campaign that runs more arms a cell let in "
+        "here can be kept out by an arm this dir did not run.",
+        "`grid`: per pair of thresholds and per stream group, then over every stream (`all`): the cells, the cells "
+        "let in (`n_cells_in`), their source blocks, the source blocks with a cell let in and the algorithms with "
+        "a cell let in. `declared` marks the pair the declared file states.",
+        pair,
+    ]
+
+
+def _floats(text: str) -> tuple[float, ...]:
+    try:
+        return tuple(float(v) for v in text.split(",") if v.strip())
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"a comma-separated list of numbers, got {text!r}") from None
+
+
 def families_of(declared: dict, out_dir: Path) -> list[dict]:
     """The declared families whose campaign made ``out_dir``: a campaign writes into the dir of its name,
     so a family is matched by the last component of ``out_dir`` alone. The preflight's miniature of a
@@ -604,7 +869,7 @@ def _save(out_dir: Path, name: str, tables: dict[str, pd.DataFrame], notes: list
 def main(argv=None) -> None:
     ap = argparse.ArgumentParser(prog="python -m conf_pipeline.readings_declared", description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="command", required=True)
-    for name in ("primary", "sources", "reference"):
+    for name in ("primary", "sources", "reference", "headroom-probe"):
         sp = sub.add_parser(name)
         sp.add_argument("--out-dir", type=Path, required=True)
         sp.add_argument("--declared", type=Path, default=None, help="the declared analysis (default: the campaigns' file)")
@@ -616,6 +881,11 @@ def main(argv=None) -> None:
                                                                              "static_reference.block_windows)")
             sp.add_argument("--min-blocks", type=int, default=None, help="blocks a stream needs in each half")
             sp.add_argument("--from-window", type=int, default=None, help="the first window of the region read")
+        if name == "headroom-probe":
+            sp.add_argument("--gaps", type=_floats, default=PROBE_GAPS,
+                            help="comma-separated gap thresholds the grid reads beside the declared one")
+            sp.add_argument("--ceilings", type=_floats, default=PROBE_CEILINGS,
+                            help="comma-separated ceilings the grid reads beside the declared one")
     a = ap.parse_args(argv)
     declared = D.load(a.declared) if a.exploratory else D.check(a.out_dir, a.declared)
     path = Path(a.declared or D.DEFAULT)
@@ -639,6 +909,16 @@ def main(argv=None) -> None:
                  else float(D.require(declared, "replicates.level")))
         tables = cmd_reference(a.out_dir, rule, level=level)
         notes = notes_reference(declared, path, sha, a.exploratory, rule, level=level)
+    elif a.command == "headroom-probe":
+        lack = [k for k in HEADROOM_RULE_KEYS if k not in (declared.get("headroom") or {})]
+        if lack:
+            raise SystemExit("the declared analysis has no headroom rule (it lacks "
+                             + ", ".join(f"headroom.{k}" for k in lack) + ")")
+        if declared["headroom"]["metric"] not in AS.METRICS:
+            raise SystemExit(f"headroom.metric {declared['headroom']['metric']!r} is not one of {sorted(AS.METRICS)}")
+        tables, arms, seeds = cmd_headroom_probe(a.out_dir, declared["headroom"], a.gaps, a.ceilings)
+        notes = notes_headroom_probe(declared, path, sha, a.exploratory, tables, arms, seeds,
+                                     made_under_line(a.out_dir, sha), protocol_line(a.out_dir))
     else:
         tables = cmd_sources(a.out_dir, declared)
         code = {k: tables["summary"].iloc[0][k] for k in ("label_reach_code", "runs_code", "code_matches_runs")}

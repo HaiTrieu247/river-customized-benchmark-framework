@@ -416,3 +416,278 @@ def test_another_reading_of_the_variant_goes_to_a_folder_of_its_own(tmp_path):
     other = pd.read_csv(rep / "variant_lag_ari_all_win_tail_mean" / "cells.csv")
     assert other["delta"].tolist() == pytest.approx([0.10])                     # half of each reading in the fixture
     assert (rep / "variant_lag_ari_all_win_tail_mean" / "variant_lag_ari_all_win_tail_mean.md").exists()
+
+
+# --- on which machine each budget ran (plan 4b) ---------------------------------------------------------------
+
+def test_the_machine_of_a_dir_is_read_from_its_environment_records_before_its_manifest(tmp_path):
+    from conf_pipeline import _common as C
+    from conf_pipeline import campaign as K
+
+    def record(cpu, workers, command="conf_pipeline.run"):
+        """A record with the keys of ``_common.record_environment``'s (read from a real one; values made up)."""
+        argv = ["--algos", "DenStream", "--out-dir", "conf_pipeline/out/x",
+                *(["--workers", str(workers)] if workers else []), "--timeout", "86400"]
+        return {"time": "2026-11-09T11:23:07", "command": command, "argv": argv, "os": "Linux 7.0.0-38-generic",
+                "platform": "Linux-7.0.0-38-generic-x86_64-with-glibc2.43", "machine": "x86_64", "processor": None,
+                "cpu_model": cpu, "python": "3.13.15", "python_hash_seed": "0", "cpu_count_physical": 8,
+                "cpu_count_logical": 16, "ram_total_gb": 30.69}
+
+    def dir_with(name, *records):
+        for r in records:
+            C.append_jsonl(tmp_path / name / C.ENVIRONMENT_JSONL.name, r)
+        return tmp_path / name
+
+    amd, m3 = "AMD Ryzen 7 5800H with Radeon Graphics", "Apple M3 Pro"
+    assert RV.machine_of(dir_with("one", record(amd, 16))) == {"workers": "16", "cpu_model": amd}
+    same = dir_with("same", record(amd, 16), record(amd, 16), record(amd, 16, "conf_pipeline.sweep"))
+    assert RV.machine_of(same) == {"workers": "16", "cpu_model": amd}
+    assert RV.machine_of(dir_with("cpus", record(m3, 16), record(amd, 16))) == {"workers": "16",
+                                                                               "cpu_model": f"{amd}; {m3}"}
+    assert RV.machine_of(dir_with("counts", record(amd, 16), record(amd, 8)))["workers"] == "8,16"
+    eq = {**record(amd, None), "argv": ["--workers=8"]}
+    assert RV.machine_of(dir_with("eq", eq))["workers"] == "8"
+    assert RV.machine_of(dir_with("no_flag", record(amd, 16), record(amd, None)))["workers"] == "1,16"  # run's default
+    sweep = dir_with("sweep_no_flag", record(amd, 16), record(amd, None, "conf_pipeline.sweep"))
+    assert RV.machine_of(sweep)["workers"] is None                      # the invoking command's argv: not known
+    assert RV.machine_of(dir_with("abbrev", {**record(amd, None), "argv": ["--work", "4"]}))["workers"] == "4"
+    both = dir_with("both", record(m3, 8))
+    K.write_manifest(both, {"hardware": {"cpu_model": amd}, "history": [
+        {"event": "created", "workers": 16, "status": {"confstream": {"ok": 1}}}]})
+    assert RV.machine_of(both) == {"workers": "8", "cpu_model": m3}                 # the records win
+
+
+def test_without_environment_records_the_machine_is_read_from_the_campaign_manifest(tmp_path):
+    from conf_pipeline import campaign as K
+
+    def launch(workers, done=None):
+        """A history entry; ``done``: the inventory's jobs with a row when it finished (None: it never did)."""
+        e = {"event": "resumed", "workers": workers}
+        return e if done is None else {**e, "status": {"confstream": {"ok": done, "not run": 10 - done}}}
+
+    def dir_with(name, *history):
+        K.write_manifest(tmp_path / name, {"hardware": {"cpu_model": "CPU A"}, "history": list(history)})
+        return tmp_path / name
+
+    assert RV.machine_of(dir_with("one", launch(16, 10))) == {"workers": "16", "cpu_model": "CPU A"}
+    assert RV.machine_of(dir_with("two", launch(16, 4), launch(8, 10)))["workers"] == "8,16"   # by count, not launch
+    assert RV.machine_of(dir_with("idle", launch(16, 10), launch(32, 10)))["workers"] == "16"  # found nothing to run
+    assert RV.machine_of(dir_with("cut", launch(16, 4), launch(8), launch(16, 10)))["workers"] == "8,16"  # stopped
+    (tmp_path / "bare").mkdir()
+    assert RV.machine_of(tmp_path / "bare") == {"workers": None, "cpu_model": None}
+
+
+def test_a_budget_is_comparable_only_on_the_cpu_model_and_worker_count_of_the_protocols_own():
+    def runs(e, c):
+        return _budget_runs([("A", fold, 101, arm, e, c, 0.5, 3600.0) for fold in ("covtype", "scale_drift")
+                             for arm in ("confstream", "frozen_prefix")])
+
+    budgets = {"ec20_10": runs(20, 10), "ec15_7": runs(15, 7), "ec5_2": runs(5, 2)}
+    a16 = {"workers": "16", "cpu_model": "CPU A"}
+
+    def comparable(budgets=budgets, **machines):
+        t = RV.budget_table(budgets, machines={"ec20_10": a16, "ec15_7": a16, "ec5_2": a16, **machines})
+        assert list(t.columns[-4:]) == ["n_cells", "workers", "cpu_model", "comparable"] and len(t) == 4 * len(budgets)
+        per = {b: g.tolist() for b, g in t.groupby("budget")["comparable"]}
+        assert all(len(set(v)) == 1 for v in per.values())                         # every row of a budget alike
+        return {b: v[0] for b, v in per.items()}
+
+    assert comparable() == {"ec20_10": True, "ec15_7": True, "ec5_2": True}
+    b = {"workers": "16", "cpu_model": "CPU B"}
+    assert comparable(ec5_2=b) == {"ec20_10": True, "ec15_7": True, "ec5_2": False}
+    assert comparable(ec15_7={"workers": "8", "cpu_model": "CPU A"})["ec15_7"] is False
+    assert comparable(ec20_10=b) == {"ec20_10": True, "ec15_7": False, "ec5_2": False}     # the reference moved
+    assert comparable(ec5_2={"workers": None, "cpu_model": None}) == {"ec20_10": True, "ec15_7": True, "ec5_2": None}
+    assert comparable(ec5_2={"workers": None, "cpu_model": "CPU B"})["ec5_2"] is False     # a known difference
+    assert comparable(ec5_2={"workers": None, "cpu_model": "CPU A"})["ec5_2"] is None      # one equal, one unknown
+    assert set(comparable(ec20_10={"workers": None, "cpu_model": None}).values()) == {None}
+    t = RV.budget_table(budgets, machines={"ec20_10": a16, "ec15_7": a16})                 # ec5_2 not given
+    assert t.set_index("budget").loc["ec5_2", "comparable"].tolist() == [None] * 4
+    assert t.set_index("budget").loc["ec15_7", "cpu_model"].tolist() == ["CPU A"] * 4
+    no_ref = {k: v for k, v in budgets.items() if k != "ec20_10"}
+    assert set(comparable(no_ref).values()) == {None}                                  # no protocol budget
+    assert set(comparable({**budgets, "again": runs(20, 10)}, again=a16).values()) == {None}   # two of them
+    # a dir whose runs were made on two machines or with two worker counts is comparable with nothing
+    counts, cpus = {"workers": "8,16", "cpu_model": "CPU A"}, {"workers": "16", "cpu_model": "CPU A; CPU B"}
+    assert comparable(ec15_7=counts)["ec15_7"] is False and comparable(ec5_2=cpus)["ec5_2"] is False
+    assert comparable(ec20_10=counts, ec15_7=counts) == {"ec20_10": False, "ec15_7": False, "ec5_2": False}
+    assert comparable(ec20_10=cpus, ec5_2={"workers": None, "cpu_model": None}) == {"ec20_10": False,
+                                                                                   "ec15_7": False, "ec5_2": None}
+    assert comparable(ec20_10=counts, ec5_2={"workers": None, "cpu_model": "CPU A"})["ec5_2"] is False  # partly known
+    assert comparable(no_ref, ec5_2=counts) == {"ec15_7": None, "ec5_2": False}
+
+
+def test_without_machines_the_budget_table_keeps_its_numbers_and_leaves_the_machine_empty():
+    def runs(rows):
+        return pd.DataFrame(rows, columns=["algo", "fold", "seed", "arm", "e_size", "e_test", RV.METRIC, "wall_s",
+                                           "status"])
+
+    budgets = {"ec5_2": runs([("A", "covtype", 101, "confstream", 5, 2, 0.4, 600.0, "ok"),
+                              ("B", "covtype", 101, "confstream", 5, 2, 0.9, 600.0, "ok")]),
+               "ec20_10": runs([("A", "covtype", 101, "confstream", 20, 10, 0.5, 3600.0, "ok"),
+                                ("B", "covtype", 101, "confstream", 20, 10, None, 7200.0, "timeout")])}
+    new = ["workers", "cpu_model", "comparable"]
+    plain = RV.budget_table(budgets)
+    told = RV.budget_table(budgets, machines={b: {"workers": "16", "cpu_model": "CPU A"} for b in budgets})
+    assert list(plain.columns) == ["budget", "e_size", "e_test", "arm", "group", "ari", "hours_total",
+                                   "hours_per_run", "n_runs", "n_failed", "n_cells", *new]
+    assert all(v is None for c in new for v in plain[c]) and told["comparable"].tolist() == [True, True]
+    pd.testing.assert_frame_equal(plain.drop(columns=new), told.drop(columns=new))
+    assert plain.set_index("budget").loc["ec20_10", "hours_total"] == pytest.approx(3.0)
+
+
+def test_the_budgets_command_says_which_budgets_ran_on_another_machine(tmp_path):
+    import json
+
+    from conf_pipeline import _common as C
+    from conf_pipeline import campaign as K
+
+    def budget_dir(name, e, c, manifest=None, records=()):
+        d = tmp_path / name
+        d.mkdir()
+        rows = [{"kind": "run", "algo": "A", "fold": "covtype", "arm": arm, "seed": 101, "model_seed": None,
+                 "config_id": None, "status": "ok", "e_size": e, "e_test": c, RV.METRIC: base + 0.01 * e,
+                 "wall_s": 600.0 * e} for arm, base in (("confstream", 0.3), ("frozen_prefix", 0.22))]
+        (d / "runs.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+        if manifest:
+            K.write_manifest(d, {"hardware": {"cpu_model": manifest[0]}, "history": [
+                {"event": "created", "workers": manifest[1], "status": {"confstream": {"ok": 1}}}]})
+        for cpu, workers in records:
+            C.append_jsonl(d / C.ENVIRONMENT_JSONL.name, {"time": "2026-11-09T11:23:07", "command": "conf_pipeline.run",
+                                                          "argv": ["--out-dir", str(d), "--workers", str(workers)],
+                                                          "machine": "x86_64", "cpu_model": cpu})
+        return d
+
+    dirs = {"ec20_10": budget_dir("e3", 20, 10, records=[("CPU A", 16), ("CPU A", 16)]),
+            "ec15_7": budget_dir("b15", 15, 7, manifest=("CPU A", 16)),
+            "ec10_5": budget_dir("b10", 10, 5, records=[("CPU A", 16), ("CPU A", 8)]),   # resumed with 8 workers
+            "ec5_2": budget_dir("b5", 5, 2, manifest=("CPU B", 16)),
+            "ec3_1": budget_dir("b3", 3, 1)}                                         # no record, no manifest
+    RV.main(["budgets", "--dirs", *[f"{k}={v}" for k, v in dirs.items()], "--out", str(dirs["ec20_10"])])
+    rep = dirs["ec20_10"] / "report" / "readings_v2" / "budgets"
+    t = pd.read_csv(rep / "quality_cost.csv").drop_duplicates("budget").set_index("budget")
+    assert t["cpu_model"].fillna("").to_dict() == {"ec10_5": "CPU A", "ec15_7": "CPU A", "ec20_10": "CPU A",
+                                                   "ec3_1": "", "ec5_2": "CPU B"}
+    assert t.loc["ec10_5", "workers"] == "8,16" and t.loc["ec20_10", "comparable"] == True  # noqa: E712
+    md = (rep / "budgets.md").read_text()
+    assert "elapsed wall time inside the job processes" in md and "failed runs included" in md
+    assert "more than one machine or worker count is listed as not comparable" in md
+    assert "The same worker count is not the same load" in md and "with a hollow marker and on no line" in md
+    assert "Not comparable with the protocol's own budget (20 members, 10 challengers): ec10_5, ec5_2." in md
+    assert "Not known (no machine recorded for the budget or for the protocol's own): ec3_1." in md
+    assert (rep / "quality_cost_real.png").exists()                                # the figure is still drawn
+    same = [f"{k}={dirs[k]}" for k in ("ec20_10", "ec15_7")]
+    RV.main(["budgets", "--dirs", *same, "--out", str(dirs["ec20_10"])])
+    assert "Every budget ran on the machine of the protocol's own budget" in (rep / "budgets.md").read_text()
+
+
+def test_the_figure_joins_only_the_comparable_budgets_of_an_arm_and_draws_the_others_hollow():
+    assert RV.budget_marks([True, True, True]) == ([0, 1, 2], [])
+    assert RV.budget_marks([True, False, True]) == ([0, 2], [1])             # the line goes from 0 to 2 past 1
+    assert RV.budget_marks([None, True, np.False_]) == ([1], [0, 2])          # not known is hollow, never solid
+    assert RV.budget_marks([np.True_, float("nan")]) == ([0], [1])            # a value read back from a CSV
+    assert RV.budget_marks([None, None]) == ([], [0, 1])                      # a table made without machines
+
+
+def test_the_quality_cost_figure_shows_a_hollow_point_for_a_budget_off_the_protocols_axis():
+    import matplotlib.pyplot as plt
+
+    def runs(e, c):
+        return _budget_runs([("A", "covtype", 101, arm, e, c, base + 0.01 * e, 600.0 * e)
+                             for arm, base in (("confstream", 0.3), ("frozen_prefix", 0.2))])
+
+    budgets = {"ec20_10": runs(20, 10), "ec15_7": runs(15, 7), "ec5_2": runs(5, 2)}
+    a16 = {"workers": "16", "cpu_model": "CPU A"}
+
+    def drawn(machines):
+        """Per arm, the hours of its filled points and of its hollow ones; the figure's notes and legend."""
+        fig = RV.quality_cost_figure(RV.budget_table(budgets, machines=machines), "real")
+        ax, out = fig.axes[0], {}
+        for line in ax.lines:
+            if len(line.get_xdata()):
+                kind = "hollow" if line.get_markerfacecolor() == "none" else "solid"
+                out.setdefault((kind, line.get_color()), []).extend(line.get_xdata())
+                assert kind == "hollow" or line.get_linestyle() == "-"
+        notes = [t.get_text() for t in fig.texts]
+        legend = [t.get_text() for t in ax.get_legend().get_texts()]
+        plt.close(fig)
+        return {k: sorted(v) for k, v in out.items()}, notes, legend
+
+    same, notes, legend = drawn({b: a16 for b in budgets})
+    assert {kind for kind, _ in same} == {"solid"} and notes == [] and legend == ["confstream", "frozen_prefix"]
+    assert all(v == pytest.approx([600.0 * 5 / 3600, 600.0 * 15 / 3600, 600.0 * 20 / 3600]) for v in same.values())
+    other, notes, _ = drawn({**{b: a16 for b in budgets}, "ec15_7": {"workers": "8", "cpu_model": "CPU A"}})
+    solid = [v for (kind, _), v in other.items() if kind == "solid"]
+    hollow = [v for (kind, _), v in other.items() if kind == "hollow"]
+    assert solid and all(v == pytest.approx([600.0 * 5 / 3600, 600.0 * 20 / 3600]) for v in solid)   # past ec15_7
+    assert len(hollow) == 2 and all(v == pytest.approx([600.0 * 15 / 3600]) for v in hollow)          # one per arm
+    assert notes == [RV.HOLLOW_NOTE]
+    nothing, notes, legend = drawn(None)                                       # no machine known: every point hollow
+    assert {kind for kind, _ in nothing} == {"hollow"} and sum(map(len, nothing.values())) == 6
+    assert notes == [RV.HOLLOW_NOTE] and legend == ["confstream", "frozen_prefix"]
+
+
+def test_the_factor_effects_and_the_stationary_controls_leave_the_implementation_variant_out(tmp_path):
+    import json
+
+    # DenStream gains 0.1 everywhere; its implementation variant 0.9: read beside it, it would move every mean
+    rows = []
+    for algo, gain in (("DenStream", 0.1), ("DenStreamPatchedFast", 0.9)):
+        for seed in (101, 102):
+            for fold in ("fd_abrupt_scale_noise_early", "fd_abrupt_scale_noise_late", "fd_stationary_noise"):
+                for arm, v in (("confstream", 0.5 + gain), ("frozen_prefix", 0.5)):
+                    rows.append({"kind": "run", "algo": algo, "fold": fold, "seed": seed, "arm": arm, "status": "ok",
+                                 "model_seed": None, "config_id": None, RV.METRIC: v, "n_switches": 3})
+    out = tmp_path / "e8_factorial"
+    out.mkdir()
+    (out / "runs.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+    RV.main(["factors", "--out-dir", str(out)])
+    rep = out / "report" / "readings_v2" / "factors"
+    effects = pd.read_csv(rep / "effects.csv")
+    assert np.allclose(effects["gain"], 0.1) and set(effects["n_streams"]) <= {1, 2}
+    stationary = pd.read_csv(rep / "stationary.csv").set_index("fold")
+    assert stationary.loc["fd_stationary_noise", "gain"] == pytest.approx(0.1)
+    md = (rep / "factors.md").read_text(encoding="utf-8")
+    assert md.count("DenStreamPatchedFast") == 1
+    assert ("The three tables leave out the implementation variants `DenStreamPatchedFast` (`_common.IMPL_VARIANTS`)"
+            in md)
+
+
+def test_the_factors_reading_reads_each_same_identity_variant_on_its_own_without_the_implementation_variant(tmp_path):
+    import json
+
+    # online minus frozen-prefix per realisation; the implementation variant gains 0.9 everywhere: read beside
+    # DenStream, it would move every mean
+    gains = {"k_drift_same_ids": {101: 0.1, 102: 0.3}, "mixed_drift_same_ids": {101: -0.05, 102: -0.05},
+             "fd_abrupt_scale_noise_early": {101: 0.2, 102: 0.2}, "stationary_k4": {101: -0.1, 102: -0.1}}
+    rows = []
+    for algo in ("DenStream", "DenStreamPatchedFast"):
+        for fold, by_seed in gains.items():
+            for seed, gain in by_seed.items():
+                gain = 0.9 if algo == "DenStreamPatchedFast" else gain
+                for arm, v in (("confstream", 0.5 + gain), ("frozen_prefix", 0.5)):
+                    rows.append({"kind": "run", "algo": algo, "fold": fold, "seed": seed, "arm": arm, "status": "ok",
+                                 "model_seed": None, "config_id": None, RV.METRIC: v, "n_switches": 2})
+    out = tmp_path / "e8_factorial"
+    out.mkdir()
+    (out / "runs.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+    RV.main(["factors", "--out-dir", str(out)])
+    rep = out / "report" / "readings_v2" / "factors"
+    same = pd.read_csv(rep / "same_identity.csv")
+    stationary = pd.read_csv(rep / "stationary.csv")
+    # the columns of the stationary controls, with the design each variant is a variant of beside its stream
+    assert same.columns.tolist() == ["fold", "variant_of", *stationary.columns[1:]]
+    same = same.set_index("fold")
+    assert same["variant_of"].to_dict() == {"k_drift_same_ids": "k_drift", "mixed_drift_same_ids": "mixed_drift"}
+    assert same.loc["k_drift_same_ids", "gain"] == pytest.approx(0.2)
+    lo, hi = same.loc["k_drift_same_ids", ["low", "high"]]
+    assert 0.1 - 1e-9 <= lo <= 0.2 <= hi <= 0.3 + 1e-9
+    assert same.loc["mixed_drift_same_ids", "gain"] == pytest.approx(-0.05)
+    assert same["n_realisations"].tolist() == [2, 2] and same["online_switches_mean"].tolist() == [2.0, 2.0]
+    # the other two tables read neither variant
+    assert stationary["fold"].tolist() == ["stationary_k4"] and stationary["gain"].iloc[0] == pytest.approx(-0.1)
+    effects = pd.read_csv(rep / "effects.csv")
+    assert set(effects["n_streams"]) == {1} and np.allclose(effects["gain"], 0.2)
+    md = (rep / "factors.md").read_text(encoding="utf-8")
+    assert "## same_identity" in md and "never beside its design" in md
+    assert "The three tables leave out the implementation variants `DenStreamPatchedFast`" in md

@@ -312,6 +312,8 @@ SCALER = "none"
 #: parameters (the coordinate scale, the radius, the cluster count), and a rolling standardisation would
 #: undo the change they are built to produce. Their scaled twins (``SCALED_TWIN_FOLDS``) are the
 #: sensitivity check, and the unscaled twins of the real streams (``UNSCALED_TWIN_FOLDS``) the reverse one.
+#: E8's stationary controls (``_e8_folds``; their group is ``other_synth``) keep their supplied coordinates as
+#: well, so that each is read as the drift streams it controls for.
 #: ``rolling_standard`` and ``none`` apply one scaling to every stream (``none`` as every
 #: run before 2026-11-09). ``SCALING_WINDOW`` None means one window ``h``: a placeholder.
 STREAM_SCALING = "protocol"
@@ -321,9 +323,9 @@ SCALING_WINDOW: int | None = None
 
 def stream_scaling_of(fold: str, rule: str = STREAM_SCALING) -> str:
     """The scaling ``rule`` gives ``fold`` (``none`` or ``rolling_standard``): under ``protocol``, the
-    parameter-drift group and the unscaled twins of the real streams read their supplied coordinates;
-    the scaled twins and every other stream, a stream outside the protocol's lists included, are
-    standardised. A rule other than ``protocol`` applies to every fold, twins included."""
+    parameter-drift group, E8's stationary controls and the unscaled twins of the real streams read their
+    supplied coordinates; the scaled twins and every other stream, a stream outside the protocol's lists
+    included, are standardised. A rule other than ``protocol`` applies to every fold, twins included."""
     if rule not in STREAM_SCALING_RULES:
         raise ValueError(f"scaling rule must be one of {STREAM_SCALING_RULES}, got {rule!r}")
     if rule != "protocol":
@@ -336,6 +338,9 @@ def stream_scaling_of(fold: str, rule: str = STREAM_SCALING) -> str:
         group = stream_group(fold)
     except ValueError:
         return "rolling_standard"
+    # E8's stationary controls report in other_synth and are read as the drift streams generated beside them
+    if group == "other_synth" and fold in _e8_folds()[1]:
+        return "none"
     return "none" if group == "param_drift" else "rolling_standard"
 
 

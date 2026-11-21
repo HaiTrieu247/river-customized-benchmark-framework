@@ -134,7 +134,7 @@ def test_the_audits_read_the_same_scaled_stream():
     assert len(wins) == 2 and abs(np.mean([x[next(iter(x))] for x in wins[1]])) < 1.0
 
 
-def test_the_protocol_keeps_the_parameter_drift_group_raw_and_scales_its_twins_and_everything_else():
+def test_the_protocol_keeps_the_parameter_drift_group_raw_and_scales_its_twins_and_the_other_groups_but_e8s_controls():
     from conf_pipeline import _common as C
 
     for f in C.PARAM_DRIFT_FOLDS + C.DRIFT_VARIANT_FOLDS:
@@ -264,3 +264,25 @@ def test_an_out_dir_with_one_scaling_has_no_reading_of_the_other(tmp_path):
                + [_run_row("A", "covtype_raw", arm, v, "none") for arm, v in (("default", 0.1), ("confstream", 0.2))])
     t = report.scaling_sensitivity(tmp_path)
     assert t["real_arms"].empty and t["real_contrasts"].set_index("contrast").loc["confstream-default", "n_cells"] == 0
+
+
+def test_the_protocol_reads_e8s_six_stationary_controls_raw_like_the_drift_streams_they_control_for(tmp_path):
+    from benchmark.datasets.synthetic.param_drift import E8_STATIONARY_SCENARIOS
+
+    from conf_pipeline import _common as C
+    from conf_pipeline.run import build_parser, plan_jobs
+
+    controls = ("stationary_k4", "stationary_k10", "fd_stationary_overlap", "fd_stationary_imbalance",
+                "fd_stationary_noise", "fd_stationary_irrelevant")
+    assert set(E8_STATIONARY_SCENARIOS) == set(controls)
+    for f in controls:
+        # the group decides how the readings are averaged and stays; only the preprocessing follows the drift streams
+        assert C.stream_group(f) == "other_synth" and C.stream_scaling_of(f) == "none", f
+        assert C.stream_scaling_of(f, "rolling_standard") == "rolling_standard"
+    assert C.stream_scaling_of("fd_abrupt_scale_overlap_late") == "none"
+    assert {C.stream_scaling_of(f) for f in ("static_overlap", "incremental_drift", "evolving")} == {"rolling_standard"}
+    args = ["--algos", "DBSTREAM", "--folds", "fd_stationary_noise,fd_abrupt_count_noise_late,static_overlap",
+            "--arms", "default", "--out-dir", str(tmp_path / "o"), "--h", "500"]
+    jobs = plan_jobs(build_parser().parse_args(args))[0]
+    assert {j["fold"]: j["stream_scaling"] for j in jobs} == {
+        "fd_stationary_noise": "none", "fd_abrupt_count_noise_late": "none", "static_overlap": "rolling_standard"}

@@ -331,3 +331,126 @@ def test_the_label_reach_file_goes_into_the_bundle_and_is_not_missed_where_it_ne
     assert "results/full_v2/label_reach.jsonl" in m["files"]
     assert "results/full_v2_prefix/label_reach.jsonl" not in m["files"]
     assert "label_reach.jsonl" not in m["out_dirs"]["full_v2_prefix"]["absent"]
+
+
+def _checked_plan(tmp_path):
+    """A plan with the data check before the runs, its file, and two out dirs: the run (cap 100 000) and a
+    preflight (cap 3 000), whose manifests recorded the digests of the streams they read."""
+    def manifest(name, streams):
+        d = _out_dir(tmp_path, name)
+        (d / "manifest.json").write_text(json.dumps({"streams": {
+            key: {"fold": key.split("/")[0], "n_samples_cap": cap, "data_seed": seed, "content_sha256": sha}
+            for key, (cap, seed, sha) in streams.items()}}))
+
+    manifest("full_v2", {"covtype": (100000, None, "aa"), "covtype_raw": (100000, None, "aa"),
+                         "kdd99": (100000, None, "k-other"), "scale_drift/data_seed=1001": (100000, 1001, "bb")})
+    manifest("_preflight/full_v2", {"covtype": (3000, None, "a-at-3000"), "covtype_raw": (3000, None, "a-at-3000"),
+                                    "rialto": (3000, None, "r-at-3000")})
+    check = {"request": {"folds": ["covtype", "kdd99", "rialto"], "n_samples": 100000, "h": 1000, "expect": None},
+             "code_sha256": "c0de", "problems": [],
+             "streams": {"covtype": {"stream_sha256": "aa", "data_seed": None},
+                         "kdd99": {"stream_sha256": "kk", "data_seed": None},
+                         "rialto": {"stream_sha256": "rr", "data_seed": None}}}
+    (tmp_path / "state").mkdir()
+    (tmp_path / "state" / "data_check.json").write_text(json.dumps(check))
+    plan = {"name": "p", "state_dir": str(tmp_path / "state"), "steps": [
+        {"name": "precheck data", "module": "conf_pipeline.data_check",
+         "args": ["--folds", "covtype,kdd99,rialto", "--out", str(tmp_path / "state" / "data_check.json")]},
+        {"name": "rep", "module": "conf_pipeline.report", "args": ["--out-dir", "conf_pipeline/out/full_v2"]}]}
+    path = tmp_path / "plan.json"
+    path.write_text(json.dumps(plan))
+    return path
+
+
+def test_the_bundle_carries_the_pre_run_digests_and_says_whether_the_runs_recorded_the_same(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    path = _checked_plan(tmp_path)
+    dirs = [Path("conf_pipeline/out/_preflight/full_v2"), Path("conf_pipeline/out/full_v2")]
+    bundle = RL.build(dirs, tmp_path / "bundle", plan_path=path, provenance=PROV, code_archives=False)
+    assert (bundle / "data_check.json").read_bytes() == (tmp_path / "state" / "data_check.json").read_bytes()
+    got = json.loads((bundle / "data_check_against_runs.json").read_text())
+    assert got["n_samples"] == 100000
+    # the twin reads the points of the fold it copies; the preflight read covtype and its twin at another cap, and
+    # both are left out
+    assert got["streams"]["covtype"] == {"pre_run": "aa", "recorded": {"full_v2/covtype": "aa",
+                                                                       "full_v2/covtype_raw": "aa"}, "matches": True}
+    assert got["streams"]["kdd99"]["matches"] is False
+    assert got["streams"]["rialto"] == {"pre_run": "rr", "recorded": {}, "matches": None}
+    files = json.loads((bundle / "MANIFEST.json").read_text())["files"]
+    assert {"data_check.json", "data_check_against_runs.json", "data_checksums.json"} <= set(files)
+    assert RL.verify(bundle) == []
+
+
+def test_a_plan_whose_data_check_has_not_written_its_file_is_released_without_it(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    path = _checked_plan(tmp_path)
+    (tmp_path / "state" / "data_check.json").unlink()
+    bundle = RL.build([Path("conf_pipeline/out/full_v2")], tmp_path / "bundle", plan_path=path, provenance=PROV,
+                      code_archives=False)
+    assert not (bundle / "data_check.json").exists() and not (bundle / "data_check_against_runs.json").exists()
+    assert RL.verify(bundle) == []
+
+
+def test_the_release_of_the_run_plan_takes_the_two_probe_dirs_as_evidence_and_rebuilds_the_headroom_reading(
+        monkeypatch):
+    from conf_pipeline import _common as C
+    from conf_pipeline import runall
+
+    monkeypatch.chdir(C.REPO_ROOT)
+    path = C.REPO_ROOT / "conf_pipeline" / "campaigns" / "v2_all.json"
+    dirs, configs = RL.plan_out_dirs(path)
+    probes = [Path("conf_pipeline/out/timeout_probe_v2"), Path("conf_pipeline/out/headroom_probe_v2")]
+    assert [d for d in dirs if d in probes] == probes
+    assert {"timeout_probe_v2.json", "headroom_probe_v2.json"} <= {p.name for p in configs}
+    sh = RL.rebuild_script(runall.load_plan(path), {str(d): RL.result_key(d) for d in dirs})
+    assert 'conf_pipeline.readings_declared headroom-probe --out-dir "$WORK/headroom_probe_v2" --exploratory' in sh
+    assert "conf_pipeline.cost" not in sh                     # a projection of cost, not a reading of the results
+
+
+@pytest.mark.parametrize("bad", ['{"streams": {"covtype": {"stream_sha256": "aa", "data_seed": null}}}',
+                                 '{"request": {"n_samples": 100000}, "streams": {"covtype": "aa"}}',
+                                 '{"request": {"n_samples": "all"}, "streams": {}}', "[1, 2]", "not json"])
+def test_a_data_check_file_of_another_layout_stops_the_release_before_anything_is_written(tmp_path, monkeypatch,
+                                                                                          bad):
+    monkeypatch.chdir(tmp_path)
+    path = _checked_plan(tmp_path)
+    check = tmp_path / "state" / "data_check.json"
+    check.write_text(bad)
+    monkeypatch.setattr(RL, "_write", lambda *a, **k: pytest.fail("the bundle was begun"))
+    with pytest.raises(SystemExit) as refused:
+        RL.build([Path("conf_pipeline/out/full_v2")], tmp_path / "bundle", plan_path=path, provenance=PROV,
+                 code_archives=False)
+    assert str(check) in str(refused.value) and "conf_pipeline.data_check" in str(refused.value)
+    assert not (tmp_path / "bundle").exists() and not list(tmp_path.glob(".bundle*"))
+    assert not (tmp_path / "bundle.MANIFEST.sha256").exists()
+
+
+def test_the_releases_last_message_names_the_streams_whose_run_digest_differs_or_says_that_all_agree(
+        tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    path = _checked_plan(tmp_path)
+    dirs = [Path("conf_pipeline/out/_preflight/full_v2"), Path("conf_pipeline/out/full_v2")]
+    differs = RL.build(dirs, tmp_path / "differs", plan_path=path, provenance=PROV, code_archives=False)
+    mf = tmp_path / "conf_pipeline" / "out" / "full_v2" / "manifest.json"
+    mf.write_text(mf.read_text().replace('"k-other"', '"kk"'))         # kdd99 now as the check read it
+    agree = RL.build(dirs, tmp_path / "agree", plan_path=path, provenance=PROV, code_archives=False)
+    monkeypatch.setattr(RL, "plan_out_dirs", lambda plan: ([], []))
+    last = {}
+    for name, bundle in (("differs", differs), ("agree", agree)):
+        monkeypatch.setattr(RL, "build", lambda *a, bundle=bundle, **k: bundle)
+        assert RL.main(["--plan", str(path), "--into", str(tmp_path / "unused")]) == 0
+        out = capsys.readouterr().out.splitlines()
+        assert out[0].startswith(f"release written to {bundle}")
+        last[name] = out[-1]
+    assert last["differs"] == ("data check (data_check_against_runs.json): 1 of the 3 streams has a run digest "
+                               "other than the pre-run one: kdd99 (not read by a released run at the check's cap: "
+                               "rialto)")
+    assert last["agree"] == ("data check (data_check_against_runs.json): every run digest equals the pre-run one on "
+                             "the 2 streams compared (not read by a released run at the check's cap: rialto)")
+    none_read = {"streams": {"rialto": {"pre_run": "rr", "recorded": {}, "matches": None}}}
+    assert RL.data_check_note(none_read) == "no released run read a stream of the check at its cap"
+    one = {"streams": {"covtype": {"pre_run": "cc", "recorded": {"full_v2/covtype": "cc"}, "matches": True}}}
+    assert RL.data_check_note(one) == "every run digest equals the pre-run one on the 1 stream compared"
+    one["streams"]["covtype"].update(recorded={"full_v2/covtype": "xx"}, matches=False)
+    assert RL.data_check_note(one) == "1 of the 1 stream has a run digest other than the pre-run one: covtype"
+    assert RL.data_check_note({"streams": {}}) == "the check holds no stream, so no digest was compared"

@@ -686,3 +686,329 @@ def test_without_a_published_configuration_the_reference_table_keeps_its_columns
     assert t["reference"]["selection_cost"].isna().all() and t["selection"].empty
     assert list(t["selection"].columns) == RD.SELECTION_COLS
     assert RD.published_on_reporting(pd.DataFrame(), {("A", "f"): 1}, 22, 5, "lag_ari_win") == {}
+
+
+# --- the headroom probe: the rule's cells on the realisation set aside for choosing (plan 4b) -------------------
+
+HEADROOM_RULE = {"gap": 0.05, "ceiling": 0.90, "split": "crossfit", "anchor": ["confstream", "frozen_prefix"],
+                 "metric": "ari"}
+#: (algo, fold) -> (confstream, frozen_prefix) on every tail window of the one replicate; None: the arm did not run.
+#: k_drift and k_drift_same_ids are one source block; scale_drift another (both param_drift); static_overlap
+#: (other_synth) a third.
+PROBE_CELLS = {("DBSTREAM", "scale_drift"): (0.60, 0.40), ("DBSTREAM", "k_drift"): (0.97, 0.90),
+               ("DBSTREAM", "k_drift_same_ids"): (0.43, 0.40), ("DBSTREAM", "static_overlap"): (0.50, 0.50),
+               ("STREAMKMeans", "scale_drift"): (0.85, 0.70), ("STREAMKMeans", "static_overlap"): (0.70, 0.62),
+               ("STREAMKMeans", "k_drift"): (0.55, None)}
+
+
+def _probe_dir(tmp_path, sha=None):
+    from conf_pipeline import declared as D
+    from tests.test_conf_report import _run, _window, _write_jsonl
+
+    path = tmp_path / "declared.json"
+    path.write_text(json.dumps({"schema": 1, "placeholders": ["headroom.gap", "headroom.ceiling"], "families": [FAM],
+                                "headroom": HEADROOM_RULE}), encoding="utf-8")
+    out = tmp_path / "headroom_probe_v2"
+    runs, windows = [], []
+    for (algo, fold), values in PROBE_CELLS.items():
+        for arm, v in zip(HEADROOM_RULE["anchor"], values):
+            if v is None:
+                continue
+            runs.append(_run(algo, arm, 101, fold=fold, model_seed=None, tail_from=22, data_seed=1000))
+            # window 21 is before the tail and must not be read
+            windows += [_window(algo, arm, 101, w, fold=fold, model_seed=None, lag_ari_win=0.0 if w == 21 else v)
+                        for w in (21, 22, 23)]
+    _write_jsonl(out / "runs.jsonl", runs)
+    _write_jsonl(out / "windows.jsonl", windows)
+    (out / "campaign").mkdir()
+    (out / "campaign" / "manifest.json").write_text(json.dumps(
+        {"config": {"declared_analysis": {"file": "declared.json", "sha256": sha or D.sha256_of(path)}}}),
+        encoding="utf-8")
+    return out, path
+
+
+def _grid_counts(grid, gap, ceiling, group):
+    row = grid[(grid["gap"] == gap) & (grid["ceiling"] == ceiling) & (grid["group"] == group)]
+    assert len(row) == 1, (gap, ceiling, group)
+    return tuple(int(row.iloc[0][c]) for c in ("n_cells", "n_cells_in", "n_blocks", "n_blocks_in", "n_algorithms_in"))
+
+
+def test_the_headroom_probe_counts_what_each_pair_of_thresholds_lets_in_and_marks_the_declared_pair(tmp_path):
+    out, path = _probe_dir(tmp_path)
+    RD.main(["headroom-probe", "--out-dir", str(out), "--declared", str(path), "--gaps", "0.02,0.25",
+             "--ceilings", "0.95"])
+    rep = out / "report" / "readings_declared" / "headroom-probe"
+    assert {p.name for p in rep.iterdir()} == {"cells.csv", "grid.csv", "headroom-probe.md"}
+    cells = pd.read_csv(rep / "cells.csv").set_index(["algo", "fold"])
+    assert list(cells.columns) == ["group", "block", "gap", "n_replicates", "gap_min", "gap_max", "top_arm",
+                                   "top_value"] and len(cells) == 7
+    assert cells.loc[("DBSTREAM", "k_drift"), "gap"] == pytest.approx(0.07)
+    assert cells.loc[("DBSTREAM", "k_drift"), "top_value"] == pytest.approx(0.97)
+    assert cells.loc[("DBSTREAM", "k_drift_same_ids"), "block"] == "k_drift"
+    assert pd.isna(cells.loc[("STREAMKMeans", "k_drift"), "gap"])          # no reading of frozen_prefix: never let in
+    grid = pd.read_csv(rep / "grid.csv")
+    # the two pairs of the flags and the declared one, each per group and over all streams
+    assert sorted({(g, c) for g, c in zip(grid["gap"], grid["ceiling"])}) == [(0.02, 0.95), (0.05, 0.90), (0.25, 0.95)]
+    assert set(grid.loc[grid["declared"], "gap"]) == {0.05} and set(grid.loc[grid["declared"], "ceiling"]) == {0.90}
+    assert list(grid["group"].unique()) == ["param_drift", "other_synth", "all"]
+    # cells, let in, source blocks, blocks with a cell let in, algorithms with a cell let in
+    assert _grid_counts(grid, 0.05, 0.90, "all") == (7, 3, 3, 2, 2)       # DB and SK scale_drift, SK static_overlap
+    assert _grid_counts(grid, 0.05, 0.90, "param_drift") == (5, 2, 2, 1, 2)
+    assert _grid_counts(grid, 0.05, 0.90, "other_synth") == (2, 1, 1, 1, 1)
+    # a lower gap lets in DB k_drift_same_ids (0.03), so the block k_drift; DB k_drift (0.97) stays above 0.95
+    assert _grid_counts(grid, 0.02, 0.95, "all") == (7, 4, 3, 3, 2)
+    assert _grid_counts(grid, 0.25, 0.95, "all") == (7, 0, 3, 0, 0)       # no cell has a gap above 0.25
+    md = (rep / "headroom-probe.md").read_text(encoding="utf-8")
+    assert "PLACEHOLDERS NOT DECIDED: headroom.gap, headroom.ceiling" in md and "EXPLORATORY" not in md
+    assert "tests nothing" in md and "The dir was made under the declared file read here" in md
+    assert ("data seed 1000 (`_common.SELECTION_DATA_SEED`), the realisation of every generated stream set aside for "
+            "choosing: the sweep chooses the static reference of the generated streams on it too, and the readings of "
+            "the evaluation realisations (data seeds 1001 to 1010) do not read it.") in md
+    assert "The ceiling is checked on confstream, frozen_prefix" in md and "every arm a contrast compares" in md
+    assert ("The declared pair (gap 0.05, ceiling 0.9): over every stream, 3 of 7 cells let in; source blocks with a "
+            "cell let in: 2 of 3; algorithms with a cell let in: 2.") in md
+
+
+def test_by_default_the_grid_holds_the_declared_pair_once_among_nine(tmp_path):
+    out, path = _probe_dir(tmp_path)
+    t = RD.cmd_headroom_probe(out, HEADROOM_RULE, RD.PROBE_GAPS, RD.PROBE_CEILINGS)[0]
+    every = t["grid"].query("group == 'all'")
+    assert len(every) == 9 and int(every["declared"].sum()) == 1
+    assert (every.loc[every["declared"], ["gap", "ceiling"]].values.tolist()) == [[0.05, 0.90]]
+    assert _grid_counts(t["grid"], 0.10, 0.80, "all") == (7, 1, 3, 1, 1)        # DB scale_drift only (SK's is at 0.85)
+    assert _grid_counts(t["grid"], 0.10, 0.80, "other_synth") == (2, 0, 1, 0, 0)
+
+
+def test_the_headroom_probe_refuses_a_dir_made_under_another_declared_file_unless_exploratory(tmp_path):
+    out, path = _probe_dir(tmp_path, sha="0" * 64)
+    with pytest.raises(SystemExit, match="changed since"):
+        RD.main(["headroom-probe", "--out-dir", str(out), "--declared", str(path)])
+    assert not (out / "report").exists()
+    RD.main(["headroom-probe", "--out-dir", str(out), "--declared", str(path), "--exploratory"])
+    rep = out / "report" / "exploratory" / "headroom-probe"
+    assert (rep / "headroom-probe.md").read_text(encoding="utf-8").startswith("# headroom-probe\n\nEXPLORATORY")
+    assert len(pd.read_csv(rep / "grid.csv").query("group == 'all'")) == 9
+    assert not (out / "report" / "readings_declared").exists()
+    bare = tmp_path / "bare.json"
+    bare.write_text(json.dumps({"schema": 1, "placeholders": [], "families": [FAM]}), encoding="utf-8")
+    with pytest.raises(SystemExit, match="no headroom rule"):
+        RD.main(["headroom-probe", "--out-dir", str(out), "--declared", str(bare), "--exploratory"])
+
+
+def test_read_as_the_plan_reads_it_after_the_decision_the_probe_marks_the_decided_pair_and_names_its_own_file(
+        tmp_path):
+    """The plan's step passes --exploratory: once the author has decided the thresholds, the file on disk is no
+    longer the one the dir was made under, and the reading takes the pair from the file on disk."""
+    from conf_pipeline import declared as D
+
+    out, made_under = _probe_dir(tmp_path)
+    decided = tmp_path / "decided.json"
+    decided.write_text(json.dumps({"schema": 1, "placeholders": [], "families": [FAM],
+                                   "headroom": {**HEADROOM_RULE, "gap": 0.10, "ceiling": 0.80}}), encoding="utf-8")
+    with pytest.raises(SystemExit, match="changed since"):                    # without the flag: refused
+        RD.main(["headroom-probe", "--out-dir", str(out), "--declared", str(decided)])
+    RD.main(["headroom-probe", "--out-dir", str(out), "--declared", str(decided), "--exploratory"])
+    rep = out / "report" / "exploratory" / "headroom-probe"
+    grid = pd.read_csv(rep / "grid.csv")
+    every = grid.query("group == 'all'")
+    assert every.loc[every["declared"], ["gap", "ceiling"]].values.tolist() == [[0.10, 0.80]]
+    assert len(every) == 9 and _grid_counts(grid, 0.10, 0.80, "all") == (7, 1, 3, 1, 1)
+    md = (rep / "headroom-probe.md").read_text(encoding="utf-8")
+    assert md.startswith("# headroom-probe\n\nEXPLORATORY") and "PLACEHOLDERS" not in md
+    assert (f"The dir was made under another declared analysis than the one read here: its campaign names "
+            f"declared.json with SHA-256 {D.sha256_of(made_under)}.") in md
+    assert D.sha256_of(decided) in md and "The declared pair (gap 0.1, ceiling 0.8): over every stream, 1 of 7" in md
+
+
+def test_the_headroom_probe_says_so_when_its_runs_read_another_realisation(tmp_path):
+    out, path = _probe_dir(tmp_path)
+    rows = [json.loads(line) for line in (out / "runs.jsonl").read_text().splitlines()]
+    (out / "runs.jsonl").write_text("\n".join(json.dumps({**r, "data_seed": 1001}) for r in rows) + "\n")
+    RD.main(["headroom-probe", "--out-dir", str(out), "--declared", str(path)])
+    md = (out / "report" / "readings_declared" / "headroom-probe" / "headroom-probe.md").read_text(encoding="utf-8")
+    assert "data seed 1001" in md and "not the realisation set aside for choosing" in md
+
+
+def test_the_headroom_probe_runs_as_a_module(tmp_path):
+    import subprocess
+    import sys
+
+    out, path = _probe_dir(tmp_path)
+    done = subprocess.run([sys.executable, "-m", "conf_pipeline.readings_declared", "headroom-probe", "--out-dir",
+                           str(out), "--declared", str(path), "--gaps", "0.05", "--ceilings", "0.9"],
+                          capture_output=True, text=True, cwd=str(C.REPO_ROOT))
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip().endswith("headroom-probe")
+    grid = pd.read_csv(out / "report" / "readings_declared" / "headroom-probe" / "grid.csv")
+    assert len(grid) == 3 and grid["declared"].all()           # the one pair is the declared one: per group and all
+
+
+def test_the_headroom_probe_checks_the_ceiling_over_the_arms_report_checks_it_over(tmp_path, monkeypatch):
+    from conf_pipeline import report
+    from tests.test_conf_report import _run, _window, _write_jsonl
+
+    out, path = _probe_dir(tmp_path)
+    # default above the ceiling on every cell: no contrast readable on this dir compares it (no scaled_default)
+    runs = [*C.read_jsonl(out / "runs.jsonl")]
+    windows = [*C.read_jsonl(out / "windows.jsonl")]
+    for algo, fold in PROBE_CELLS:
+        runs.append(_run(algo, "default", None, fold=fold, model_seed=None, tail_from=22, data_seed=1000))
+        windows += [_window(algo, "default", None, w, fold=fold, model_seed=None, lag_ari_win=0.99) for w in (22, 23)]
+    _write_jsonl(out / "runs.jsonl", runs)
+    _write_jsonl(out / "windows.jsonl", windows)
+    tables, arms, _ = RD.cmd_headroom_probe(out, HEADROOM_RULE, RD.PROBE_GAPS, RD.PROBE_CEILINGS)
+    assert arms == report.ceiling_arms(["default", "confstream", "frozen_prefix"]) == ["confstream", "frozen_prefix"]
+    assert _grid_counts(tables["grid"], 0.05, 0.90, "all") == (7, 3, 3, 2, 2)          # as without the default rows
+    # the probe asks report's function: the two cannot drift
+    monkeypatch.setattr(report, "ceiling_arms", lambda present: ["frozen_prefix"])
+    assert RD.cmd_headroom_probe(out, HEADROOM_RULE, RD.PROBE_GAPS, RD.PROBE_CEILINGS)[1] == ["frozen_prefix"]
+
+
+# --- the headroom probe: two runs per cell, the rule it informs, the protocol it was made under (fix round of 4b) ---
+
+#: (algo, fold) -> tuner seed -> (confstream, frozen_prefix) on every tail window of that run; None: the arm did not
+#: run. DBSTREAM on scale_drift: one run above 0.05 and one below, mean above; STREAMKMeans on static_overlap: one run
+#: above, mean below; DBSTREAM on k_drift ran one seed.
+TWO_RUNS = {("DBSTREAM", "scale_drift"): {101: (0.60, 0.40), 102: (0.44, 0.40)},
+            ("STREAMKMeans", "static_overlap"): {101: (0.50, 0.50), 102: (0.58, 0.50)},
+            ("DBSTREAM", "k_drift"): {101: (0.70, 0.60)},
+            ("STREAMKMeans", "k_drift"): {101: (0.55, None), 102: (0.57, None)}}
+
+
+def _two_run_dir(tmp_path, split="crossfit", protocol=None):
+    """The probe's layout with two tuner seeds on data seed 1000, a declared file of ``split``, and a campaign
+    manifest that records ``protocol`` (none recorded when None)."""
+    from conf_pipeline import declared as D
+    from tests.test_conf_report import _run, _window, _write_jsonl
+
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    path = tmp_path / "declared.json"
+    path.write_text(json.dumps({"schema": 1, "placeholders": [], "families": [FAM],
+                                "headroom": {**HEADROOM_RULE, "split": split}}), encoding="utf-8")
+    out = tmp_path / "headroom_probe_v2"
+    runs, windows = [], []
+    for (algo, fold), by_seed in TWO_RUNS.items():
+        for seed, values in by_seed.items():
+            for arm, v in zip(HEADROOM_RULE["anchor"], values):
+                if v is not None:
+                    runs.append(_run(algo, arm, seed, fold=fold, model_seed=None, tail_from=22, data_seed=1000))
+                    windows += [_window(algo, arm, seed, w, fold=fold, model_seed=None, lag_ari_win=v)
+                                for w in (22, 23)]
+    _write_jsonl(out / "runs.jsonl", runs)
+    _write_jsonl(out / "windows.jsonl", windows)
+    (out / "campaign").mkdir()
+    (out / "campaign" / "manifest.json").write_text(json.dumps(
+        {"config": {"declared_analysis": {"file": "declared.json", "sha256": D.sha256_of(path)}},
+         **({"protocol": protocol} if protocol is not None else {})}), encoding="utf-8")
+    return out, path
+
+
+def _md(out):
+    return (out / "report" / "readings_declared" / "headroom-probe" / "headroom-probe.md").read_text(encoding="utf-8")
+
+
+def test_a_cell_shows_its_runs_beside_their_mean_and_the_grid_filters_on_the_mean(tmp_path):
+    out, path = _two_run_dir(tmp_path)
+    RD.main(["headroom-probe", "--out-dir", str(out), "--declared", str(path)])
+    rep = out / "report" / "readings_declared" / "headroom-probe"
+    cells = pd.read_csv(rep / "cells.csv").set_index(["algo", "fold"])
+    db, sk = cells.loc[("DBSTREAM", "scale_drift")], cells.loc[("STREAMKMeans", "static_overlap")]
+    assert (db["n_replicates"], db["gap"], db["gap_min"], db["gap_max"]) == (2, pytest.approx(0.12),
+                                                                              pytest.approx(0.04), pytest.approx(0.20))
+    assert (sk["n_replicates"], sk["gap"], sk["gap_min"], sk["gap_max"]) == (2, pytest.approx(0.04),
+                                                                              pytest.approx(0.0), pytest.approx(0.08))
+    assert cells.loc[("DBSTREAM", "k_drift"), "n_replicates"] == 1
+    assert cells.loc[("STREAMKMeans", "k_drift"), "n_replicates"] == 0          # no reading of frozen_prefix
+    assert pd.isna(cells.loc[("STREAMKMeans", "k_drift"), "gap_min"])
+    # on the mean, as the declared rule filters: DBSTREAM's scale_drift in (one run below 0.05), STREAMKMeans's
+    # static_overlap out (one run above)
+    assert _grid_counts(pd.read_csv(rep / "grid.csv"), 0.05, 0.90, "all") == (4, 2, 3, 2, 1)
+    md = _md(out)
+    assert "Here a cell's gap is the mean of 1 to 2 runs (`n_replicates`" in md
+    assert "so their spread is the tuner's, not that of the realisations the declared rule averages over" in md
+    # the numbers of the generated configs: ten realisations of a generated stream, five tuner seeds of a real one
+    assert ("The declared rule (split `crossfit`) filters a cell for each half of its replicates on the mean of the "
+            "other half: 5 of the 10 replicates of a generated stream; 3 or 2 of the 5 replicates of a real stream, in "
+            "e3_mechanism_v2, e8_factorial, full_v2. A cell near a threshold here may fall on the other side "
+            "there.") in md
+    assert ("The two thresholds also apply to the real-stream cells of e3_mechanism_v2 and full_v2, which this probe "
+            "does not read.") in md
+
+
+def test_the_note_on_the_declared_split_follows_the_split_declared(tmp_path):
+    out, path = _two_run_dir(tmp_path, split="none")
+    RD.main(["headroom-probe", "--out-dir", str(out), "--declared", str(path)])
+    md = _md(out)
+    assert ("The declared rule (split `none`) filters a cell on the mean of all its replicates: the 10 replicates of a "
+            "generated stream; the 5 replicates of a real stream") in md
+    assert "half" not in md.split("The declared rule (split `none`)")[1].split("\n")[0]
+
+
+def test_the_notes_say_whether_the_probe_was_made_under_the_protocol_of_the_campaigns_it_stands_in_for(tmp_path):
+    now = RD._generated("e3_mechanism_v2")["protocol"]
+    assert now == RD._generated("e8_factorial")["protocol"]
+    same, path = _two_run_dir(tmp_path / "same", protocol={**now, "data_seed": C.SELECTION_DATA_SEED})
+    RD.main(["headroom-probe", "--out-dir", str(same), "--declared", str(path)])
+    assert ("The protocol the dir's campaign manifest records is, data_seed left out, the protocol e3_mechanism_v2 "
+            "and e8_factorial are generated with now.") in _md(same)
+    moved, path = _two_run_dir(tmp_path / "moved", protocol={**now, "data_seed": 1000, "h": 500, "e_size": 10})
+    RD.main(["headroom-probe", "--out-dir", str(moved), "--declared", str(path)])
+    assert ("The protocol the dir's campaign manifest records is NOT, data_seed left out, the protocol the probe "
+            "stands in for: e3_mechanism_v2's differs in e_size, h; e8_factorial's differs in e_size, h.") in _md(moved)
+    bare, path = _two_run_dir(tmp_path / "bare")
+    RD.main(["headroom-probe", "--out-dir", str(bare), "--declared", str(path)])
+    assert "The dir's campaign manifest records no protocol" in _md(bare)
+
+
+def test_the_ceiling_is_checked_on_a_third_arm_a_readable_contrast_compares(tmp_path):
+    from tests.test_conf_report import _run, _window, _write_jsonl
+
+    out, path = _probe_dir(tmp_path)
+    runs, windows = [*C.read_jsonl(out / "runs.jsonl")], [*C.read_jsonl(out / "windows.jsonl")]
+    # frozen_ensemble - frozen_prefix is readable here: frozen_ensemble at 0.95 keeps DBSTREAM's scale_drift out
+    runs.append(_run("DBSTREAM", "frozen_ensemble", 101, fold="scale_drift", model_seed=None, tail_from=22,
+                     data_seed=1000))
+    windows += [_window("DBSTREAM", "frozen_ensemble", 101, w, fold="scale_drift", model_seed=None, lag_ari_win=0.95)
+                for w in (22, 23)]
+    _write_jsonl(out / "runs.jsonl", runs)
+    _write_jsonl(out / "windows.jsonl", windows)
+    tables, arms, _ = RD.cmd_headroom_probe(out, HEADROOM_RULE, RD.PROBE_GAPS, RD.PROBE_CEILINGS)
+    assert arms == ["confstream", "frozen_ensemble", "frozen_prefix"]
+    cells = tables["cells"].set_index(["algo", "fold"])
+    assert cells.loc[("DBSTREAM", "scale_drift"), "top_arm"] == "frozen_ensemble"
+    assert _grid_counts(tables["grid"], 0.05, 0.90, "all") == (7, 2, 3, 2, 1)     # (7, 3, 3, 2, 2) on the anchor alone
+
+
+def test_a_dir_without_an_ok_run_of_both_anchor_arms_is_refused_and_nothing_is_written(tmp_path):
+    import subprocess
+    import sys
+
+    from tests.test_conf_report import _run, _write_jsonl
+
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    with pytest.raises(SystemExit, match="holds no ok run of confstream or frozen_prefix"):
+        RD.main(["headroom-probe", "--out-dir", str(empty), "--exploratory"])
+    one = tmp_path / "one"
+    _write_jsonl(one / "runs.jsonl", [_run("DBSTREAM", "confstream", 101, fold="scale_drift", model_seed=None),
+                                      _run("DBSTREAM", "frozen_prefix", 101, fold="scale_drift", model_seed=None,
+                                           status="error")])
+    done = subprocess.run([sys.executable, "-m", "conf_pipeline.readings_declared", "headroom-probe", "--out-dir",
+                           str(one), "--exploratory"], capture_output=True, text=True, cwd=str(C.REPO_ROOT))
+    assert done.returncode == 1 and "holds no ok run of frozen_prefix, an arm of the declared anchor" in done.stderr
+    assert sorted(p.name for p in empty.iterdir()) == [] and sorted(p.name for p in one.iterdir()) == ["runs.jsonl"]
+
+
+def test_the_evaluation_seeds_the_notes_name_come_from_the_generated_configs(tmp_path, monkeypatch):
+    assert RD.evaluation_data_seeds() == list(range(1001, 1011))
+    e3 = RD._generated("e3_mechanism_v2")
+    for g in e3["groups"]:
+        if any(C.is_synthetic(f) for f in g.get("folds", e3["folds"])):
+            g["tuner_seeds"] = [101, 102, 103]
+    (tmp_path / "campaigns").mkdir()
+    (tmp_path / "campaigns" / "e3_mechanism_v2.json").write_text(json.dumps(e3), encoding="utf-8")
+    monkeypatch.setattr(RD, "CAMPAIGNS_DIR", tmp_path / "campaigns")
+    assert RD.evaluation_data_seeds() == [1001, 1002, 1003]
+    out, path = _two_run_dir(tmp_path)
+    RD.main(["headroom-probe", "--out-dir", str(out), "--declared", str(path)])
+    assert "the readings of the evaluation realisations (data seeds 1001 to 1003) do not read it" in _md(out)

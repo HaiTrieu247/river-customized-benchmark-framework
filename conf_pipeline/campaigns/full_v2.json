@@ -160,11 +160,21 @@
   "operational": {
     "timeout_s": 172800,
     "workers": 16,
-    "timeout_source": "48 h, twice e3_mechanism.json's projection for its longest job; to be replaced by the measurement of the pre-lock smoke (spec 2026-11-12, section 6.3)"
+    "timeout_source": "48 h, twice e3_mechanism.json's projection for its longest job; to be replaced by the measurement of the timeout probe (campaign timeout_probe_v2, phase probe)"
   },
   "declared_analysis": {
     "file": "conf_pipeline/campaigns/declared_v2.json",
     "sha256": "482c310b7f71050408011710abf1cc3b614bed98e929b3693b21cf601d2cc105"
+  },
+  "closed_conditions": {
+    "two_machines": {
+      "by": "decision",
+      "note": "repeatability is claimed on one machine only (the plan's blocking repeat check compares two runs of the same jobs there); repeatability across machines is not checked and not claimed, and the paper states that as a limitation."
+    },
+    "real_stream_smoke": {
+      "by": "evidence",
+      "note": "the plan's steps 'repeat sample a' and 'repeat sample b' each run 12 jobs: the algorithms CluStream, DBSTREAM and STREAMKMeans on the streams covtype and scale_drift (covtype is real) under the arms default and confstream, with full_v2's protocol in every key but the cap: h 1000, E 20, C 10, 30 000 observations. The plan's blocking step 'repeat check' requires every job ok and identical in the two runs (windows, member logs, shadow logs, lifecycle). This smoke does not cover the campaigns' other algorithms, arms and streams, nor the larger ensemble frozen_prefix_matched builds before the freeze (_common.matched_sizes), which before the lock runs at full length only in the timeout probe (campaign timeout_probe_v2, phase probe)."
+    }
   },
   "reference": {
     "n_points": 32,

@@ -11,14 +11,17 @@ jobs by (algo, fold, seed, arm, config_id) and compares, per window,
   have none and compare on the rest);
 - the ensemble (member logs, when both runs wrote them): which members were alive, and each
   one's ``MEMBER_FIELDS``;
+- the shadow members (``shadow/``, when both runs wrote it: ``run --shadow-size``), evaluated and
+  never selected by: which were kept, and each one's ``MEMBER_FIELDS``, as for the ensemble;
 - the lifecycle (``lifecycle/``, when both runs wrote it): every birth, challenge, decision and
   freeze event, field by field (``LIFECYCLE_IGNORED`` aside).
 
 A job is keyed by ``KEY``, its model seed included, so a fixed configuration run on two model
 seeds is two jobs; a deterministic fixed configuration (no seed) reads its member and lifecycle
 logs under ``seedx``, as ``run.job_name`` writes them. ``--strict`` exits non-zero unless every job
-is on both sides, ok, identical, with evaluation windows and (``--require-members``) member logs:
-the check a reproducibility smoke runs.
+is on both sides, ok, identical, with evaluation windows and (``--require-members``) member logs,
+and shadow logs for a job run with shadow members (``shadow_size`` on its summary): the check a
+reproducibility smoke runs.
 
 A job's ``cause`` is read at the first window where the members part: ``runtime gate`` when a
 member was shed for its runtime on one side only, ``model or scoring`` when the same member with
@@ -55,7 +58,8 @@ JOB_COLS = [*KEY, "status", "identical", "n_windows", "first_divergence_window",
             "n_windows_differing", "max_abs_lag_ari_diff", "a_tail", "b_tail", "tail_diff", "wall_ratio",
             "members_logged", "member_first_divergence_window", "member_first_divergence_field", "cause",
             "lifecycle_logged", "n_lifecycle_events", "lifecycle_first_divergence",
-            "a_share_over_factor", "b_share_over_factor"]
+            "a_share_over_factor", "b_share_over_factor", "shadow_size", "shadow_logged",
+            "shadow_first_divergence_window", "shadow_first_divergence_field"]
 WINDOW_COLS = [*KEY, "window", "fields", "a_incumbent_id", "b_incumbent_id", "a_lag_ari_win", "b_lag_ari_win"]
 
 
@@ -91,8 +95,8 @@ def _log_name(key: tuple) -> str:
     return job_name({"algo": algo, "fold": fold, "seed": seed, "arm": arm, "config_id": cid})
 
 
-def _member_path(out_dir: Path, key: tuple) -> Path:
-    return Path(out_dir) / C.MEMBERS_DIR.name / f"{_log_name(key)}.jsonl"
+def _member_path(out_dir: Path, key: tuple, log_dir: str = C.MEMBERS_DIR.name) -> Path:
+    return Path(out_dir) / log_dir / f"{_log_name(key)}.jsonl"
 
 
 def _lifecycle(out_dir: Path, key: tuple) -> list[dict] | None:
@@ -116,8 +120,10 @@ def _lifecycle_divergence(la: list[dict], lb: list[dict]) -> str | None:
     return None
 
 
-def _members(out_dir: Path, key: tuple) -> dict | None:
-    path = _member_path(out_dir, key)
+def _members(out_dir: Path, key: tuple, log_dir: str = C.MEMBERS_DIR.name) -> dict | None:
+    """Window -> member id -> row, from the job's member log, or from its shadow log (``log_dir`` the
+    shadow dir: ``run`` writes the shadow members' rows as it writes the members'); None without the file."""
+    path = _member_path(out_dir, key, log_dir)
     if not path.exists():
         return None
     out: dict = {}
@@ -175,6 +181,8 @@ def _share_over(members: dict | None, factor: float) -> float | None:
 
 def compare(dir_a: Path, dir_b: Path, factor: float = C.RUNTIME_FACTOR) -> tuple[pd.DataFrame, pd.DataFrame]:
     """``(jobs, windows)``: one row per job of either dir, one per window where they differ."""
+    from .run import SHADOW_DIR
+
     sa, sb = _summaries(dir_a), _summaries(dir_b)
     wa, wb = _windows(dir_a), _windows(dir_b)
     jobs, diffs = [], []
@@ -215,12 +223,18 @@ def compare(dir_a: Path, dir_b: Path, factor: float = C.RUNTIME_FACTOR) -> tuple
         if cause is None:
             cause = ("none" if first_w is None else "tie-break") if logged else (
                 "none" if first_w is None else "not logged")
+        # the shadow members (run --shadow-size) are logged as the members are, and compared alike
+        sh_a, sh_b = _members(dir_a, key, SHADOW_DIR.name), _members(dir_b, key, SHADOW_DIR.name)
+        shadow_logged = sh_a is not None and sh_b is not None
+        sw, sf, shadow_cause = _member_divergence(sh_a, sh_b) if shadow_logged else (None, None, None)
+        if cause == "none" and shadow_cause is not None:
+            cause = shadow_cause
         la, lb = _lifecycle(dir_a, key), _lifecycle(dir_b, key)
         life_logged = la is not None and lb is not None
         life_div = _lifecycle_divergence(la, lb) if life_logged else None
         tail_a, tail_b = a.get("lag_ari_win_tail_mean"), b.get("lag_ari_win_tail_mean")
         jobs.append({
-            **row, "status": "both", "identical": first_w is None and mw is None and life_div is None,
+            **row, "status": "both", "identical": first_w is None and mw is None and life_div is None and sw is None,
             "n_windows": len(ta), "lifecycle_logged": life_logged,
             "n_lifecycle_events": len(la) if life_logged else None, "lifecycle_first_divergence": life_div,
             "first_divergence_window": first_w, "first_divergence_field": first_f, "n_windows_differing": n_diff,
@@ -229,14 +243,18 @@ def compare(dir_a: Path, dir_b: Path, factor: float = C.RUNTIME_FACTOR) -> tuple
             "wall_ratio": (b["wall_s"] / a["wall_s"]) if a.get("wall_s") and b.get("wall_s") else None,
             "members_logged": logged, "member_first_divergence_window": mw, "member_first_divergence_field": mf,
             "cause": cause, "a_share_over_factor": _share_over(ma, factor), "b_share_over_factor": _share_over(mb, factor),
+            # 0 for a job run without shadow members (its summary has no shadow_size)
+            "shadow_size": int(a.get("shadow_size") or b.get("shadow_size") or 0), "shadow_logged": shadow_logged,
+            "shadow_first_divergence_window": sw, "shadow_first_divergence_field": sf,
         })
     return pd.DataFrame(jobs).reindex(columns=JOB_COLS), pd.DataFrame(diffs).reindex(columns=WINDOW_COLS)
 
 
 def strict_failures(jobs: pd.DataFrame, require_members: bool = False) -> list[str]:
     """Why a reproducibility check fails, one line per job: on one side only or not ok, not identical,
-    without evaluation windows, or (``require_members``) without member logs on both sides. A job both
-    sides skipped for the same reason is no failure; no job at all is one."""
+    without evaluation windows, or (``require_members``) without member logs on both sides, or without shadow
+    logs on both sides when it ran with shadow members. A job both sides skipped for the same reason is no
+    failure; no job at all is one."""
     if jobs.empty:
         return ["no job on either side"]
     out = []
@@ -251,9 +269,13 @@ def strict_failures(jobs: pd.DataFrame, require_members: bool = False) -> list[s
             out.append(f"{name}: no evaluation window")
         if require_members and not r.get("members_logged"):
             out.append(f"{name}: member logs missing on a side")
+        if require_members and r.get("shadow_size") and not r.get("shadow_logged"):
+            out.append(f"{name}: shadow logs missing on a side (run with {int(r['shadow_size'])} shadow members)")
         if not r.get("identical"):
+            sw = r.get("shadow_first_divergence_window")
             out.append(f"{name}: differs (window {r.get('first_divergence_window')}, member window "
-                       f"{r.get('member_first_divergence_window')}, lifecycle {r.get('lifecycle_first_divergence')})")
+                       f"{r.get('member_first_divergence_window')}, lifecycle {r.get('lifecycle_first_divergence')}"
+                       + (f", shadow window {int(sw)}" if pd.notna(sw) else "") + ")")
     return out
 
 
@@ -270,9 +292,10 @@ def write_repeat(dir_a: Path, dir_b: Path, out: Path, factor: float = C.RUNTIME_
     lines = [
         "# Repeatability: two runs of one protocol", "",
         f"`a` = `{dir_a}`, `b` = `{dir_b}`. Jobs are paired by (algo, fold, seed, arm, config_id, model_seed); per window "
-        f"the trajectory fields {', '.join(f'`{f}`' for f in WINDOW_FIELDS)} are compared exactly, and with "
-        f"member logs on both sides every member's {', '.join(f'`{f}`' for f in MEMBER_FIELDS)}. Runtimes "
-        "are expected to differ and are only reported.", "",
+        f"the trajectory fields {', '.join(f'`{f}`' for f in WINDOW_FIELDS)} are compared exactly; with member "
+        f"logs on both sides, so are the fields {', '.join(f'`{f}`' for f in MEMBER_FIELDS)} of every member, and "
+        "with shadow logs on both sides, those of every shadow member. Runtimes are expected to differ and are only "
+        "reported.", "",
         f"- jobs on both sides: {len(both)}; identical: {int(both['identical'].sum()) if len(both) else 0}; "
         f"on one side only or not ok on both: {len(jobs) - len(both)}",
     ]
@@ -304,7 +327,8 @@ def main(argv=None) -> None:
     parser.add_argument("--strict", action="store_true",
                         help="exit 1 unless every job is on both sides, ok, identical and has evaluation windows")
     parser.add_argument("--require-members", action="store_true",
-                        help="with --strict: also fail a job without member logs on both sides")
+                        help="with --strict: also fail a job without member logs on both sides, or one run "
+                             "with shadow members without shadow logs on both sides")
     args = parser.parse_args(argv)
     out = Path(args.out) if args.out else Path(args.b) / C.REPORT_DIR.name / "repeat"
     paths = write_repeat(Path(args.a), Path(args.b), out, args.factor)

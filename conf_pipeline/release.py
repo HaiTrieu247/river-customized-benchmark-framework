@@ -19,6 +19,10 @@ A bundle holds:
   ``oracle_static.json``, ``environment.jsonl``, and ``label_reach.jsonl`` where a dir has it), the run and campaign manifests, the reports and, with
   ``--logs copy`` (the default), the member, shadow, lifecycle and prediction logs;
 - ``data_checksums.json``: the content hash of every stream each out dir read, from its run manifest;
+- ``data_check.json`` and ``data_check_against_runs.json``, when the plan's data check (``conf_pipeline.data_check``)
+  has written its file: the digests of the streams taken before the runs, and for each stream whether the
+  digests the out dirs recorded for it at that cap equal them (the release's last message names the streams
+  whose digests differ; a file of another layout stops the release before anything is written);
 - ``runall.jsonl``: the plan's step log, when there is one;
 - ``rebuild.sh``: every reading step of the plan (report, analyze, robustness, selection, followup,
   readings_v2, readings_declared, identity_audit, repeat) with its paths moved into the bundle; it copies ``results/`` to a
@@ -92,6 +96,70 @@ def plan_out_dirs(plan_path: Path) -> tuple[list[Path], list[Path]]:
             if c not in dirs:
                 dirs.append(c)
     return dirs, configs
+
+
+def data_check_files(plan: dict) -> list[Path]:
+    """The files the plan's data checks write (the ``--out`` of each ``conf_pipeline.data_check`` step)."""
+    return [Path(s["args"][s["args"].index("--out") + 1]) for s in plan["steps"]
+            if s.get("module") == "conf_pipeline.data_check" and "--out" in s.get("args", [])]
+
+
+def read_data_check(path: Path) -> dict:
+    """``path`` as ``conf_pipeline.data_check`` writes it (``request.n_samples``; per stream, ``stream_sha256``
+    and ``data_seed``). A file of another layout stops the release with a ``SystemExit`` that names it."""
+    try:
+        check = json.loads(Path(path).read_text(encoding="utf-8"))
+        cap, streams = check["request"]["n_samples"], check["streams"]
+        if not ((cap is None or isinstance(cap, int)) and isinstance(streams, dict) and all(
+                isinstance(e, dict) and {"stream_sha256", "data_seed"} <= set(e) for e in streams.values())):
+            raise ValueError("request.n_samples is not a count, or a stream lacks stream_sha256 or data_seed")
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        raise SystemExit(f"{path} does not have the layout conf_pipeline.data_check writes ({type(e).__name__}: {e}). "
+                         "Nothing was released: make it again with the plan's data check, or move it aside") from None
+    return check
+
+
+def data_check_note(compared: dict) -> str:
+    """One line on a comparison ``against_data_check`` made: the streams whose run digest differs from the pre-run
+    one, by name, or that every digest the runs recorded is the pre-run one, or that the check holds no stream."""
+    streams = compared["streams"]
+    differ = [f for f, s in streams.items() if s["matches"] is False]
+    unread = [f for f, s in streams.items() if s["matches"] is None]
+    n_compared = len(streams) - len(unread)
+    if not streams:
+        line = "the check holds no stream, so no digest was compared"
+    elif differ:
+        line = (f"{len(differ)} of the {len(streams)} stream{'' if len(streams) == 1 else 's'} "
+                f"{'has' if len(differ) == 1 else 'have'} a run digest other than the pre-run one: {', '.join(differ)}")
+    elif n_compared:
+        line = (f"every run digest equals the pre-run one on the {n_compared} stream{'' if n_compared == 1 else 's'} "
+                f"compared")
+    else:
+        line = "no released run read a stream of the check at its cap"
+    return line + (f" (not read by a released run at the check's cap: {', '.join(unread)})"
+                   if unread and len(unread) < len(streams) else "")
+
+
+def against_data_check(check: dict, out_dirs) -> dict:
+    """Each stream of a data check beside the digests the run manifests of ``out_dirs`` recorded for it at the
+    check's cap, under ``<out dir>/<stream>`` (a scaling twin reads the points of the fold it copies, so it is
+    compared too; a dir that read the stream at another cap, as a preflight does, is not). ``matches``: every
+    recorded digest equals the one taken before the runs; None when none was recorded or the check had none."""
+    cap = check["request"]["n_samples"]
+    recorded = []
+    for d in out_dirs:
+        mf = Path(d) / "manifest.json"
+        streams = json.loads(mf.read_text(encoding="utf-8")).get("streams", {}) if mf.exists() else {}
+        recorded += [(f"{result_key(d)}/{name}", s) for name, s in sorted(streams.items())
+                     if s.get("content_sha256") and s.get("n_samples_cap") == cap]
+    out = {}
+    for fold, entry in check["streams"].items():
+        mine = {where: s["content_sha256"] for where, s in recorded
+                if C.twin_base(s.get("fold", "")) == fold and s.get("data_seed") == entry.get("data_seed")}
+        pre = entry.get("stream_sha256")
+        out[fold] = {"pre_run": pre, "recorded": mine,
+                     "matches": None if not (pre and mine) else all(v == pre for v in mine.values())}
+    return {"n_samples": cap, "streams": out}
 
 
 def result_key(d: Path) -> str:
@@ -195,12 +263,18 @@ def build(out_dirs: list[Path], into: Path, plan_path: Path | None = None, confi
     dup = sorted({k for k in keys if keys.count(k) > 1})
     if dup:
         raise SystemExit(f"two out dirs would go to the same place in the bundle: {dup}")
+    checks = []
+    if plan_path is not None:
+        from . import runall
+
+        # read before anything is written, so that a file of another layout leaves nothing behind
+        checks = [(p, read_data_check(p)) for p in data_check_files(runall.load_plan(plan_path)) if p.is_file()]
     partial = into.parent / f".{into.name}.partial-{os.getpid()}"
     if partial.exists():
         _make_writable(partial)
         shutil.rmtree(partial)
     try:
-        _write(partial, out_dirs, keys, prov, why, plan_path, configs, extra, logs, code_archives)
+        _write(partial, out_dirs, keys, prov, why, plan_path, configs, extra, logs, code_archives, checks)
         if into.exists():
             into.rmdir()
         os.rename(partial, into)
@@ -214,7 +288,7 @@ def build(out_dirs: list[Path], into: Path, plan_path: Path | None = None, confi
     return into
 
 
-def _write(into: Path, out_dirs, keys, prov, why, plan_path, configs, extra, logs, code_archives) -> None:
+def _write(into: Path, out_dirs, keys, prov, why, plan_path, configs, extra, logs, code_archives, checks=()) -> None:
     from . import manifest as M
 
     plan = None
@@ -270,6 +344,10 @@ def _write(into: Path, out_dirs, keys, prov, why, plan_path, configs, extra, log
         log = Path(plan["state_dir"]) / "runall.jsonl"
         if log.exists():
             _copy(log, into / "runall.jsonl")
+        for check, content in checks:
+            _copy(check, into / check.name)
+            compared = against_data_check(content, out_dirs)
+            (into / f"{check.stem}_against_runs.json").write_text(json.dumps(compared, indent=2), encoding="utf-8")
     for x in extra:
         x = Path(x)
         (shutil.copytree(x, into / "extra" / x.name) if x.is_dir() else _copy(x, into / "extra" / x.name))
@@ -389,8 +467,11 @@ def main(argv=None) -> int:
         raise SystemExit(f"out dirs not found: {missing}")
     out = build(dirs, into, plan_path=plan_path, configs=configs, extra=extra, logs=a.logs,
                 allow_dirty=a.allow_dirty)
+    # the comparisons of the plan's data checks with the runs, as the bundle holds them
+    notes = [f"\ndata check ({p.name}): " + data_check_note(json.loads(p.read_text(encoding="utf-8")))
+             for p in sorted(out.glob("*_against_runs.json"))]
     print(f"release written to {out}; MANIFEST.json {sha256(out / 'MANIFEST.json')} "
-          f"(also in {out.parent / (out.name + '.MANIFEST.sha256')}); check it with --verify {out}")
+          f"(also in {out.parent / (out.name + '.MANIFEST.sha256')}); check it with --verify {out}" + "".join(notes))
     return 0
 
 

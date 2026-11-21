@@ -27,7 +27,9 @@ def test_every_campaign_loads_and_plans(name):
     with contextlib.redirect_stdout(io.StringIO()):
         inv = K.inventory(cfg, Path(cfg["out_dir"]))
     assert inv["n_runnable"] > 0
-    assert cfg["protocol"]["runtime_gate"] is False and cfg["protocol"]["data_seed"] == "per_run"
+    # the headroom probe reads one realisation of every generated stream, the one set aside for choosing
+    assert cfg["protocol"]["runtime_gate"] is False and cfg["protocol"]["data_seed"] == (
+        C.SELECTION_DATA_SEED if name == "headroom_probe_v2" else "per_run")
 
 
 def test_full_v2_runs_five_seeds_on_real_streams_and_ten_realisations_on_generated_ones():
@@ -140,17 +142,20 @@ def test_the_freeze_reading_takes_the_online_arm_and_window_20_from_e3():
 def test_the_plan_opens_with_a_preflight_of_every_campaign_that_requires_every_job_ok():
     plan = runall.load_plan(DIR / "v2_all.json")
     pre = [s for s in plan["steps"] if s["name"].startswith("preflight ")]
-    assert plan["steps"][:len(pre)] == pre
+    assert plan["steps"][2:2 + len(pre)] == pre                 # after the two prechecks
     # the preflight also runs the declared readings once on a miniature (module steps, blocking by default)
     assert [s["name"] for s in pre if "campaign" not in s] == [
         "preflight equivalence", "preflight held-out choice", "preflight static reference on blocks",
-        "preflight static reference (declared path)", "preflight primary contrasts", "preflight e3 contrasts",
-        "preflight fidelity_v2_birch_global5 beside full_v2", "preflight fidelity_v2_birch_global20 beside full_v2",
+        "preflight static reference (declared path)", "preflight challenger timing audit",
+        "preflight partition identity", "preflight primary contrasts", "preflight e3 contrasts",
+        "preflight e8 contrasts", "preflight fidelity_v2_birch_global5 beside full_v2",
+        "preflight fidelity_v2_birch_global20 beside full_v2",
         "preflight fidelity_v2_hpstream_init2000 beside full_v2"]
     assert all(s.get("blocking", True) is True for s in pre if "campaign" not in s)
     pre = [s for s in pre if "campaign" in s]
     assert all(s["require_ok"] for s in pre)
-    assert {s["name"].split()[1] for s in pre} == set(B.campaigns()) - {"full_v2_repeat"}
+    assert {s["name"].split()[1] for s in pre} == set(B.campaigns()) - {"full_v2_repeat", "timeout_probe_v2",
+                                                                       "headroom_probe_v2"}
     assert [s["stage"] for s in pre if " full_v2 " in s["name"]] == ["runs", "sweep", "oracle"]
     for s in pre:
         cfg = K.load_config(runall.step_config(plan, s))
@@ -162,12 +167,13 @@ def test_the_birch_global_phase_is_compared_on_the_default_arm_only():
         assert K.load_config(DIR / f"{n}.json")["arms"] == ["default"]
 
 
-def test_the_plan_ends_with_the_reports_and_the_release():
+def test_the_plan_ends_with_the_release_and_each_report_follows_the_campaign_it_reads():
     plan = runall.load_plan(DIR / "v2_all.json")
     names = [s["name"] for s in plan["steps"]]
     assert names[-1] == "release" and plan["steps"][-1]["module"] == "conf_pipeline.release"
-    for n in ("full_v2 report", "full_v2 robustness", "full_v2 held-out choice", "quality against cost"):
-        assert names.index("e8_factorial runs") < names.index(n) < names.index("release")
+    for n, stage in (("full_v2 report", "full_v2 oracle"), ("full_v2 robustness", "full_v2 oracle"),
+                     ("full_v2 held-out choice", "full_v2 oracle"), ("quality against cost", "budgets_v2 ec20_2")):
+        assert names.index(stage) < names.index(n) < names.index("release")
     budgets = next(s for s in plan["steps"] if s["name"] == "quality against cost")["args"]
     assert sum(a.startswith("ec") and "=" in a for a in budgets) == 6
 
@@ -269,7 +275,7 @@ def test_the_plan_reads_the_sources_before_the_lock_and_again_under_the_declared
     assert names.index("label reach of the real streams") + 1 == names.index(pre["name"]) < names.index("full_v2 runs")
     assert post["args"] == ["sources", "--out-dir", f"{B.OUT}/full_v2"] and post["blocking"] is False
     assert names.index(post["name"]) > names.index("full_v2 runs")
-    assert len(plan["steps"]) == 73
+    assert len(plan["steps"]) == 83
 
 
 def test_the_declared_rule_for_an_informative_source_is_well_formed_and_states_the_protocol():
@@ -347,7 +353,8 @@ def test_the_contrast_steps_are_handed_the_declared_headroom_rule_and_run_once_o
     names = [s["name"] for s in plan["steps"]]
     steps = {s["name"]: s for s in plan["steps"] if s.get("module") == "conf_pipeline.report"
              and "--contrasts" in s["args"]}
-    assert set(steps) == {"preflight e3 contrasts", "full_v2 contrasts", "e3 contrasts"}
+    assert set(steps) == {"preflight e3 contrasts", "preflight e8 contrasts", "full_v2 contrasts", "e3 contrasts",
+                          "e8 contrasts"}
     h = B.DECLARED["headroom"]
     for s in steps.values():
         arg = lambda flag: s["args"][s["args"].index(flag) + 1]  # noqa: E731
@@ -371,16 +378,17 @@ def test_the_declared_file_states_what_the_headroom_rule_compares_and_on_which_m
     assert not {"headroom.anchor", "headroom.metric"} & set(B.DECLARED["placeholders"])   # decisions, not placeholders
 
 
-def test_only_the_miniature_of_the_mechanism_campaign_runs_two_tuner_seeds_so_that_the_headroom_split_has_a_half_to_read():
+def test_only_the_miniatures_the_contrast_report_reads_run_two_tuner_seeds_so_that_the_headroom_split_has_a_half():
     plan = runall.load_plan(DIR / "v2_all.json")
-    assert len(plan["steps"]) == 73
+    assert len(plan["steps"]) == 83
     seeds = {}
     for s in plan["steps"]:
         if s["name"].startswith("preflight ") and "campaign" in s:
             cfg = K.load_config(runall.step_config(plan, s))
             seeds[s["name"]] = {tuple(g["tuner_seeds"]) for g in cfg["groups"]}
-    assert seeds["preflight e3_mechanism_v2 runs"] == {(101, 102)}
-    assert all(v == {(101,)} for k, v in seeds.items() if k != "preflight e3_mechanism_v2 runs"), seeds
+    two = {"preflight e3_mechanism_v2 runs", "preflight e8_factorial runs"}
+    assert all(seeds[k] == {(101, 102)} for k in two), seeds
+    assert all(v == {(101,)} for k, v in seeds.items() if k not in two), seeds
 
 
 def test_the_declared_headroom_split_reads_the_two_directions_apart():
@@ -441,9 +449,9 @@ def test_the_plans_declared_readings_refuse_a_dir_made_before_the_declaration():
 def test_every_step_has_a_phase_and_the_plan_names_its_declared_analysis():
     plan = B.plan()
     assert plan["declared"] == f"conf_pipeline/campaigns/{B.DECLARED_FILE}"
-    assert {s["phase"] for s in plan["steps"]} == {"prelock", "run"}
+    assert {s["phase"] for s in plan["steps"]} == {"prelock", "probe", "run"}
     prelock = [s["name"] for s in plan["steps"] if s["phase"] == "prelock"]
-    assert all(n.startswith(("preflight ", "label reach", "repeat ")) for n in prelock)
+    assert all(n.startswith(("precheck ", "preflight ", "label reach", "repeat ")) for n in prelock)
     assert not [s["name"] for s in plan["steps"] if s["phase"] == "run" and s["name"].startswith(B.PRELOCK_STEPS)]
     names = [s["name"] for s in plan["steps"]]
     assert max(names.index(n) for n in prelock) < names.index("full_v2 runs")          # the prelock phase comes first
@@ -490,7 +498,8 @@ def test_the_placeholders_name_the_values_still_to_decide_not_the_keys_that_hold
 
 def test_the_prelock_steps_come_first_and_no_run_stage_writes_under_a_prelock_dir():
     plan = json.loads((DIR / "v2_all.json").read_text(encoding="utf-8"))
-    assert [s["phase"] for s in plan["steps"]] == ["prelock"] * 26 + ["run"] * 47      # counted here, not derived
+    assert [s["phase"] for s in plan["steps"]] == (["prelock"] * 31 + ["probe"] * 4  # counted here, not derived
+                                                   + ["run"] * 48)
 
     def out_dir(step):
         cfg = runall.merge(json.loads((C.REPO_ROOT / step["campaign"]).read_text(encoding="utf-8")),
@@ -502,3 +511,943 @@ def test_the_prelock_steps_come_first_and_no_run_stage_writes_under_a_prelock_di
     assert (len(pre), len(run)) == (12, 16)
     # a stale prelock dir is renamed: nothing of the run phase may sit in it or under it
     assert not [(str(p), str(r)) for p in pre for r in run if r == p or p in r.parents]
+
+
+def test_every_v2_campaign_closes_two_conditions_and_the_timeout_exactly_when_it_was_measured():
+    measured = B.TIMEOUT_MEASUREMENT is not None
+    assert ("timeout_measured" in B.closed_conditions()) == measured
+    for name in B.campaigns():
+        ms = K.measurement_status(K.load_config(DIR / f"{name}.json"))
+        # the timeout probe runs under a limit of its own, not under the measured timeout: it closes the condition
+        # by decision, measured or not (a probe's status is not read for the paper)
+        probe = name == "timeout_probe_v2"
+        closed = measured or probe
+        assert {c: (v["status"], v.get("by")) for c, v in ms["conditions"].items()} == {
+            "two_machines": ("closed", "decision"), "real_stream_smoke": ("closed", "evidence"),
+            "timeout_measured": ("closed", "decision") if probe else ("closed", "evidence") if measured
+            else ("open", None)}, name
+        # no algorithm of a v2 campaign has an open issue: while the timeout is a projection, it alone keeps
+        # the campaign not eligible
+        assert ms["reasons"] == ([] if closed else [K.OPEN_CONDITIONS["timeout_measured"]]), name
+        assert ms["paper_confirmation"] == (
+            "eligible on the known measurement issues" if closed else "not eligible"), name
+
+
+def test_a_filled_timeout_measurement_closes_the_third_condition_only_if_it_gives_the_timeout(monkeypatch):
+    probe = "conf_pipeline/out/timeout_probe_v2"
+    monkeypatch.setitem(B.OPERATIONAL, "timeout_s", 172800)
+    monkeypatch.setitem(B.OPERATIONAL, "timeout_source", "3 x the longest job of the timeout probe, rounded up")
+    # 3 x 57 000 s = 47.5 h, rounded up to 48 h
+    monkeypatch.setattr(B, "TIMEOUT_MEASUREMENT", {"from": probe, "longest_s": 57000, "factor": 3})
+    closed = B.closed_conditions()
+    assert list(closed) == list(K.OPEN_CONDITIONS) and closed["timeout_measured"]["by"] == "evidence"
+    assert probe in closed["timeout_measured"]["note"] and "57000 s" in closed["timeout_measured"]["note"]
+    cfg = B.campaigns()["e3_mechanism_v2"]
+    K.check_config(cfg)
+    assert K.measurement_status(cfg)["paper_confirmation"] == "eligible on the known measurement issues"
+    # a measurement that does not give OPERATIONAL's timeout would make the note false; the refusal names the
+    # value the rule gives (3 x 50 000 s = 41.7 h, rounded up to 42 h)
+    monkeypatch.setattr(B, "TIMEOUT_MEASUREMENT", {"from": probe, "longest_s": 50000, "factor": 3})
+    with pytest.raises(SystemExit, match=r"set OPERATIONAL\['timeout_s'\] to 151200"):
+        B.closed_conditions()
+
+
+def test_the_smoke_that_closes_real_stream_smoke_is_in_the_plan_as_its_note_says():
+    plan = runall.load_plan(DIR / "v2_all.json")
+    steps = {s["name"]: s for s in plan["steps"]}
+    note = B.closed_conditions()["real_stream_smoke"]["note"]
+    rep = K.load_config(DIR / "full_v2_repeat.json")
+    smoke = rep["protocol"]
+    # the protocol's h, E and C (the condition's words) and the cap, as the note states them
+    assert (smoke["h"], smoke["e_size"], smoke["e_test"]) == (C.H, C.E_SIZE, C.E_TEST)
+    cap = f"{smoke['n_samples']:,}".replace(",", " ")
+    assert f"h {smoke['h']}, E {smoke['e_size']}, C {smoke['e_test']}, {cap} observations" in note
+    assert "(windows, member logs, shadow logs, lifecycle)" in note and smoke["shadow_size"] > 0
+    for name in ("repeat sample a", "repeat sample b", "repeat check"):
+        assert f"'{name}'" in note and steps[name]["phase"] == "prelock", name
+    check = steps["repeat check"]
+    assert check.get("blocking", True) is True and {"--strict", "--require-members"} <= set(check["args"])
+    # the job count, algorithms, streams and arms the note names are those of the sample's inventory
+    names = lambda xs: xs[0] if len(xs) == 1 else ", ".join(xs[:-1]) + " and " + xs[-1]  # noqa: E731
+    algos = [a for g in rep["groups"] for a in g["algos"]]
+    (real,) = [f for f in rep["folds"] if f in C.REAL_FOLDS_V2]
+    for side in ("a", "b"):
+        cfg = K.load_config(runall.step_config(plan, steps[f"repeat sample {side}"]))
+        with contextlib.redirect_stdout(io.StringIO()):
+            inv = K.inventory(cfg, Path(cfg["out_dir"]))
+        assert inv["n_skipped"] == 0 and cfg["protocol"] == smoke
+        seen = {k: {j[k] for j in inv["jobs"]} for k in ("algo", "fold", "arm")}
+        assert seen == {"algo": set(algos), "fold": set(rep["folds"]), "arm": set(rep["arms"])}
+        assert (f"each run {inv['n_runnable']} jobs: the algorithms {names(algos)} on the streams "
+                f"{names(rep['folds'])} ({real} is real) under the arms {names(rep['arms'])}, with full_v2's "
+                "protocol in every key but the cap") in note
+        assert check["args"][check["args"].index(f"--{side}") + 1] == cfg["out_dir"]
+
+
+def test_no_v2_campaign_and_no_run_phase_step_sets_another_h_or_a_larger_e_or_c_than_the_protocol():
+    """No v2 campaign file and no campaign step of the run phase (the budgets and the freeze points included)
+    sets another h than the protocol's, or an e_size or an e_test above the protocol's."""
+    plan = runall.load_plan(DIR / "v2_all.json")
+    cfgs = {name: K.load_config(DIR / f"{name}.json") for name in B.campaigns()}
+    cfgs.update({s["name"]: K.load_config(runall.step_config(plan, s)) for s in plan["steps"]
+                 if "campaign" in s and s["phase"] == "run"})
+    assert {"budgets_v2 ec5_2", "budgets_v2 ec20_2", "freeze_v2 k60", "full_v2 oracle"} <= set(cfgs)
+    for name, cfg in cfgs.items():
+        p = cfg["protocol"]
+        assert p["h"] == C.H and p["e_size"] <= C.E_SIZE and p["e_test"] <= C.E_TEST, name
+
+
+def test_the_repeat_sample_runs_full_v2s_protocol_in_every_key_but_the_cap():
+    full = K.load_config(DIR / "full_v2.json")["protocol"]
+    rep = K.load_config(DIR / "full_v2_repeat.json")
+    assert sorted(full) == sorted(rep["protocol"])
+    assert [k for k in full if full[k] != rep["protocol"][k]] == ["n_samples"]
+    assert (full["n_samples"], rep["protocol"]["n_samples"]) == (C.N_SAMPLES_CAP, 30000)
+    argv = K.run_argv(rep, rep["groups"][0], Path("x"), 1)
+    assert argv[argv.index("--shadow-size") + 1] == "10" and "--snapshot-eval" in argv
+
+
+def test_e8_runs_the_mechanism_branches_on_ten_streams_that_see_each_kind_of_change_once_early_and_once_late():
+    from collections import Counter
+
+    cfg = K.load_config(DIR / "e8_factorial.json")
+    with contextlib.redirect_stdout(io.StringIO()):
+        inv = K.inventory(cfg, Path(cfg["out_dir"]))
+    mech = B.e8_mechanism_folds()
+    assert mech == ["fd_abrupt_location_overlap_early", "fd_abrupt_location_imbalance_late",
+                    "fd_abrupt_scale_overlap_late", "fd_abrupt_scale_imbalance_early",
+                    "fd_abrupt_density_overlap_early", "fd_abrupt_density_imbalance_late",
+                    "fd_abrupt_count_overlap_late", "fd_abrupt_count_imbalance_early",
+                    "fd_stationary_overlap", "fd_stationary_imbalance"]
+    drift = [RV.design_of(f) for f in mech[:8]]
+    assert {d["type"] for d in drift} == {"abrupt"} and {d["difficulty"] for d in drift} == {"overlap", "imbalance"}
+    timings = {}
+    for d in drift:
+        timings.setdefault(d["mechanism"], Counter())[d["timing"]] += 1
+    assert timings == {m: Counter(early=1, late=1) for m in ("location", "scale", "density", "count")}
+    assert [RV.design_of(f) for f in mech[8:]] == [None, None]
+    # why this pair (the builder's comment): under overlap and noise each mechanism would be seen at one timing only
+    half = [d for d in map(RV.design_of, B.e8_folds()) if d is not None and d["type"] == "abrupt"]
+    timing = lambda diff: {d["mechanism"]: d["timing"] for d in half if d["difficulty"] == diff}  # noqa: E731
+    assert timing("overlap") == timing("noise") != timing("imbalance")
+    assert cfg["arms"] == [*B.E8_BASE_ARMS, *B.E8_BRANCH_ARMS] == [
+        "default", "confstream", "frozen_prefix", "frozen_ensemble", "portfolio_renewal", "random_after_prefix"]
+    assert B.E8_BRANCH_ARMS == list(C.BRANCH_ARMS) and set(B.E8_BRANCH_ARMS) <= set(B.E3_ARMS)
+    groups = {g["name"]: g for g in cfg["groups"]}
+    assert groups["other_streams_three_arms"]["arms"] == B.E8_BASE_ARMS
+    assert "arms" not in groups["mechanism_streams_six_arms"] and groups["mechanism_streams_six_arms"]["folds"] == mech
+    arms = {}
+    for j in inv["jobs"]:
+        arms.setdefault(j["fold"], set()).add(j["arm"])
+    assert len(arms) == len(B.e8_folds()) == 56
+    assert {f for f, a in arms.items() if a == set(cfg["arms"])} == set(mech)
+    assert {f for f, a in arms.items() if a == set(B.E8_BASE_ARMS)} == set(B.e8_folds()) - set(mech)
+    assert (inv["n_runnable"], inv["n_skipped"]) == (17820, 0)
+    assert inv["by_group"] == {"other_streams_three_arms": 46 * 3 * 90, "mechanism_streams_six_arms": 10 * 6 * 90}
+    # nine algorithms x ten realisations on every stream and arm a group runs
+    cells = Counter((j["fold"], j["arm"]) for j in inv["jobs"])
+    assert set(cells.values()) == {90}
+
+
+def test_e3_runs_frozen_reinit_beside_frozen_prefix_on_every_algorithm_stream_and_seed():
+    from conf_pipeline import report
+
+    cfg = K.load_config(DIR / "e3_mechanism_v2.json")
+    with contextlib.redirect_stdout(io.StringIO()):
+        inv = K.inventory(cfg, Path(cfg["out_dir"]))
+    assert cfg["arms"][cfg["arms"].index("frozen_prefix") + 1] == "frozen_reinit" and cfg["arms"] == B.E3_ARMS
+    assert (inv["n_runnable"], inv["by_arm"]["frozen_reinit"]) == (8505, 1215)
+    cells = lambda arm: {(j["algo"], j["fold"], j["seed"]) for j in inv["jobs"] if j["arm"] == arm}  # noqa: E731
+    assert cells("frozen_reinit") == cells("frozen_prefix") == cells("confstream")
+    assert len(cells("frozen_reinit")) == 9 * (13 * 5 + 7 * 10)
+    # the contrast report reads it against the frozen single model and against the online arm
+    pairs = {(a, b) for a, b, _ in report.CONTRASTS}
+    assert {("frozen_reinit", "frozen_prefix"), ("confstream", "frozen_reinit")} <= pairs
+
+
+def test_the_e8_contrasts_read_the_mechanism_streams_and_their_trial_a_miniature_in_the_campaigns_layout():
+    plan = runall.load_plan(DIR / "v2_all.json")
+    names = [s["name"] for s in plan["steps"]]
+    steps = {s["name"]: s for s in plan["steps"]}
+    at = names.index("e8_factorial runs")
+    assert names[at + 1:at + 3] == ["factor effects", "e8 contrasts"]            # the two readings of the factorial
+    mech = B.e8_mechanism_folds()
+    # the ten streams on which every arm ran: the anchor and the branch contrasts stand on the same cells
+    assert steps["e8 contrasts"] == {"name": "e8 contrasts", "module": "conf_pipeline.report", "blocking": False,
+                                     "args": ["--out-dir", f"{B.OUT}/e8_factorial", "--folds", ",".join(mech),
+                                              *B.CONTRAST_ARGS],
+                                     "reads": [f"{B.OUT}/e8_factorial"], "phase": "run"}
+    assert names.index("preflight e8 contrasts") == names.index("preflight e8_factorial runs") + 1
+    cfg = K.load_config(runall.step_config(plan, steps["preflight e8_factorial runs"]))
+    held = [f for f in mech if f in cfg["folds"]]
+    # blocking: no "blocking" key, as every preflight command; the mechanism streams the miniature holds
+    assert steps["preflight e8 contrasts"] == {
+        "name": "preflight e8 contrasts", "module": "conf_pipeline.report",
+        "args": ["--out-dir", f"{B.OUT}/_preflight/e8_factorial", "--folds", ",".join(held), *B.CONTRAST_ARGS],
+        "reads": [f"{B.OUT}/_preflight/e8_factorial"], "phase": "prelock"}
+    # two drift streams and the control of the first one's difficulty, with every arm: three source blocks, so that
+    # the interval over blocks is computed; and one stream of the group that runs the base arms alone
+    assert held == cfg["folds"][:3] == [*mech[:2], f"fd_stationary_{RV.design_of(mech[0])['difficulty']}"]
+    assert len({C.source_block(f) for f in held}) == 3
+    own = next(g for g in K.load_config(DIR / "e8_factorial.json")["groups"] if "arms" in g)
+    assert cfg["folds"][3:] == own["folds"][:1] and cfg["folds"][3] not in mech
+    groups = {g["name"]: g for g in cfg["groups"]}
+    assert set(groups) == {"preflight_every_arm", "preflight_own_arms"}
+    # in the campaign's order: the group with arms of its own first, so that the other one adds arms to a run
+    # manifest that already exists, as the campaign's second group does
+    e8_order = ["arms" in g for g in K.load_config(DIR / "e8_factorial.json")["groups"]]
+    assert ["arms" in g for g in cfg["groups"]] == e8_order == [True, False]
+    assert groups["preflight_every_arm"]["folds"] == held and "arms" not in groups["preflight_every_arm"]
+    assert groups["preflight_own_arms"]["folds"] == cfg["folds"][3:]
+    assert groups["preflight_own_arms"]["arms"] == own["arms"] == B.E8_BASE_ARMS
+    # two halves for the declared split, in both groups
+    assert all(g["tuner_seeds"] == B.PREFLIGHT_SEEDS_SPLIT == [101, 102] for g in cfg["groups"])
+    with contextlib.redirect_stdout(io.StringIO()):
+        inv = K.inventory(cfg, Path(cfg["out_dir"]))
+    assert {(j["fold"], j["arm"]) for j in inv["jobs"]} == (
+        {(f, a) for f in held for a in cfg["arms"]} | {(cfg["folds"][3], a) for a in B.E8_BASE_ARMS})
+    assert len(cfg["arms"]) == 6 and inv["n_runnable"] == 9 * 2 * (3 * 6 + 1 * 3) == 378
+
+
+def _copy_of_the_campaign_files(tmp_path, monkeypatch):
+    """A copy of the generated files in ``tmp_path``, which the builder then reads as its own dir."""
+    for name in B.files():
+        (tmp_path / name).write_bytes((DIR / name).read_bytes())
+    monkeypatch.setattr(B, "HERE", tmp_path)
+    if B.TIMEOUT_MEASUREMENT is not None:
+        # the dir a filled measurement names, as --check reads it, under a root of the test's own
+        monkeypatch.setattr(B, "ROOT", tmp_path / "root")
+        _measured_dir(B.TIMEOUT_MEASUREMENT)
+
+
+def test_the_check_of_the_campaign_files_passes_on_what_the_generator_writes_and_writes_nothing(
+        tmp_path, monkeypatch, capsys):
+    _copy_of_the_campaign_files(tmp_path, monkeypatch)
+    before = {p.name: p.stat().st_mtime_ns for p in tmp_path.iterdir()}
+    assert B.main(["--check"]) == 0
+    assert capsys.readouterr().out == f"the {len(B.files())} files in {tmp_path} are what the generator writes\n"
+    assert {p.name: p.stat().st_mtime_ns for p in tmp_path.iterdir()} == before
+
+
+def test_the_check_names_a_campaign_file_that_differs_or_is_missing_and_exits_1(tmp_path, monkeypatch, capsys):
+    _copy_of_the_campaign_files(tmp_path, monkeypatch)
+    changed = tmp_path / "e8_factorial.json"
+    changed.write_text(changed.read_text(encoding="utf-8").replace('"default"', '"scaled_default"', 1),
+                       encoding="utf-8")
+    assert B.main(["--check"]) == 1
+    n, fix = len(B.files()), "run python -m conf_pipeline.campaigns.build_v2"
+    assert capsys.readouterr().out.splitlines() == [
+        f"differs: {changed}", f"1 of the {n} files in {tmp_path} is not what the generator writes: {fix}"]
+    assert changed.read_text(encoding="utf-8") != B.files()["e8_factorial.json"]           # it wrote nothing
+    (tmp_path / B.DECLARED_FILE).unlink()
+    assert B.main(["--check"]) == 1
+    out = capsys.readouterr().out.splitlines()
+    assert f"missing: {tmp_path / B.DECLARED_FILE}" in out
+    assert out[-1] == f"2 of the {n} files in {tmp_path} are not what the generator writes: {fix}"
+    assert not (tmp_path / B.DECLARED_FILE).exists()
+
+
+def test_the_check_finds_a_decision_edited_in_the_builder_and_not_regenerated(tmp_path, monkeypatch, capsys):
+    _copy_of_the_campaign_files(tmp_path, monkeypatch)
+    # a value no guard of the builder reads: the timeout would be refused by closed_conditions once
+    # TIMEOUT_MEASUREMENT is filled in, and the test must hold before and after
+    monkeypatch.setitem(B.OPERATIONAL, "workers", B.OPERATIONAL["workers"] + 1)
+    assert B.main(["--check"]) == 1
+    out = capsys.readouterr().out
+    assert f"differs: {tmp_path / 'full_v2.json'}" in out and B.DECLARED_FILE not in out
+
+
+def test_the_check_of_the_campaign_files_runs_through_its_command_line():
+    import os
+    import subprocess
+    import sys
+
+    proc = subprocess.run([sys.executable, "-m", "conf_pipeline.campaigns.build_v2", "--check"], capture_output=True,
+                          text=True, cwd=str(C.REPO_ROOT), env={**os.environ, "PYTHONHASHSEED": "0"})
+    m = B.TIMEOUT_MEASUREMENT
+    if m is not None and not (B.ROOT / m["from"] / "campaign" / "manifest.json").is_file():
+        # a tree that does not hold the measured dir (a clone, a copy): the check names it; where the dir is, it
+        # must match, below
+        assert proc.returncode == 1 and f"TIMEOUT_MEASUREMENT names {m['from']}, which has no campaign" in proc.stdout
+        return
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert proc.stdout == f"the {len(B.files())} files in {B.HERE} are what the generator writes\n"
+
+
+def test_the_plan_opens_with_the_check_of_the_campaign_files_and_of_the_real_streams():
+    from conf_pipeline import data_check as DC
+
+    plan = runall.load_plan(DIR / "v2_all.json")
+    first, second = plan["steps"][:2]
+    # blocking (no "blocking" key, as every prelock command), of the prelock phase, and run at every execution
+    assert first == {"name": "precheck campaign files", "module": "conf_pipeline.campaigns.build_v2",
+                     "args": ["--check"], "reads": [], "always": True, "phase": "prelock"}
+    assert second["name"] == "precheck data of the real streams" and second["module"] == "conf_pipeline.data_check"
+    assert "blocking" not in second and second["phase"] == "prelock" and "precheck " in B.PRELOCK_STEPS
+    args = DC.build_parser().parse_args(second["args"])
+    assert args.folds == list(C.REAL_FOLDS_V2) == B.REAL
+    assert (args.n_samples, args.h) == (B.PROTOCOL["n_samples"], B.PROTOCOL["h"]) == (C.N_SAMPLES_CAP, C.H)
+    assert args.expect == {f: B.STREAM_WINDOWS[f] for f in B.REAL}
+    assert args.out == Path(plan["state_dir"]) / "data_check.json"
+
+
+def test_the_two_readings_of_the_main_run_are_tried_on_full_v2s_miniature_with_the_real_steps_arguments():
+    plan = runall.load_plan(DIR / "v2_all.json")
+    names = [s["name"] for s in plan["steps"]]
+    steps = {s["name"]: s for s in plan["steps"]}
+    full, mini = f"{B.OUT}/full_v2", f"{B.OUT}/_preflight/full_v2"
+    for pre, real in (("preflight challenger timing audit", "challenger timing audit"),
+                      ("preflight partition identity", "partition identity on the run")):
+        p, r = steps[pre], steps[real]
+        assert "blocking" not in p and p["phase"] == "prelock" and p["module"] == r["module"]
+        assert p["args"] == [mini if a == full else a for a in r["args"]] and mini in p["args"]
+        assert names.index("preflight full_v2 oracle") < names.index(pre) < names.index("full_v2 runs")
+    # the real timing audit stops the plan; the identity reading has no pass criterion and does not
+    assert "blocking" not in steps["challenger timing audit"] and "--strict" in steps["challenger timing audit"]["args"]
+    assert steps["partition identity on the run"]["blocking"] is False
+    # what both read is what the miniature writes: snapshot readings, member logs, and the arms the audit checks
+    cfg = K.load_config(runall.step_config(plan, steps["preflight full_v2 runs"]))
+    assert cfg["out_dir"] == mini and {"confstream", "frozen_prefix"} <= set(cfg["arms"])
+    argv = K.run_argv(cfg, cfg["groups"][0], Path(mini), 1)
+    assert {"--snapshot-eval", "--log-members"} <= set(argv)
+
+
+def test_every_miniature_job_has_an_hour():
+    plan = runall.load_plan(DIR / "v2_all.json")
+    minis = [s for s in plan["steps"] if s["name"].startswith("preflight ") and "campaign" in s]
+    assert {"preflight fidelity_v2_birch_global5 runs", "preflight fidelity_v2_birch_global20 runs"} <= {
+        s["name"] for s in minis}
+    for s in minis:
+        cfg = K.load_config(runall.step_config(plan, s))
+        argv = K.run_argv(cfg, cfg["groups"][0], Path(cfg["out_dir"]), 1)
+        assert cfg["operational"]["timeout_s"] == 3600 and argv[argv.index("--timeout") + 1] == "3600", s["name"]
+
+
+# --- the two probes: measurements for decisions of the author's, run once before the lock (plan 4b) ------------
+
+def test_the_timeout_probe_runs_every_algorithm_on_kdd99_under_full_v2s_protocol_on_the_two_longest_arms():
+    cfg = K.load_config(DIR / "timeout_probe_v2.json")
+    with contextlib.redirect_stdout(io.StringIO()):
+        inv = K.inventory(cfg, Path(cfg["out_dir"]))
+    assert (inv["n_runnable"], inv["n_skipped"]) == (18, 0)
+    assert {(j["fold"], j["seed"]) for j in inv["jobs"]} == {("kdd99", 101)}
+    assert {j["algo"] for j in inv["jobs"]} == set(B.ALGOS) and len(B.ALGOS) == 9
+    assert inv["by_arm"] == {"confstream": 9, "frozen_prefix_matched": 9}
+    assert cfg["protocol"] == K.load_config(DIR / "full_v2.json")["protocol"]           # shadows, snapshots, the cap
+    argv = K.run_argv(cfg, cfg["groups"][0], Path(cfg["out_dir"]), 1)
+    assert argv[argv.index("--shadow-size") + 1] == "10" and "--snapshot-eval" in argv
+    # the matched arm's ensemble before the freeze on kdd99's 99 scored windows: the largest any arm builds
+    p = B.PROTOCOL
+    sizes = C.matched_sizes(B.STREAM_WINDOWS["kdd99"], p["freeze_after_window"], p["e_size"], p["e_test"])
+    assert sizes[:2] == (98, 49)
+    assert "98 members and 49 challengers" in cfg["description"] and "once before the lock" in cfg["description"]
+    assert cfg["out_dir"] == f"{B.OUT}/timeout_probe_v2"
+
+
+def test_the_timeout_probe_runs_under_a_week_of_its_own_and_every_other_campaign_under_the_operational_timeout(
+        monkeypatch):
+    cfg = K.load_config(DIR / "timeout_probe_v2.json")
+    assert cfg["operational"]["timeout_s"] == B.TIMEOUT_PROBE_LIMIT_S == 604800 != B.OPERATIONAL["timeout_s"]
+    source = cfg["operational"]["timeout_source"]
+    assert "one week" in source and "lower bound" in source and "would not finish in a week" in source
+    assert {k: v for k, v in cfg["operational"].items() if k not in ("timeout_s", "timeout_source")} == {
+        k: v for k, v in B.OPERATIONAL.items() if k not in ("timeout_s", "timeout_source")}
+    argv = K.run_argv(cfg, cfg["groups"][0], Path(cfg["out_dir"]), 1)
+    assert argv[argv.index("--timeout") + 1] == "604800"                 # the limit its jobs are run under
+    for name in B.campaigns():
+        if name != "timeout_probe_v2":
+            assert K.load_config(DIR / f"{name}.json")["operational"] == B.OPERATIONAL, name
+    # once the timeout is measured, every campaign closes timeout_measured by evidence but the probe, whose timeout_s
+    # is not the measured one and which closes it by decision; the guard compares the measurement with OPERATIONAL
+    # and is not tripped by the probe's limit. A factor of the test's own (3 x 57 000 s = 48 h), whatever
+    # TIMEOUT_FACTOR the author sets
+    monkeypatch.setitem(B.OPERATIONAL, "timeout_s", 172800)
+    monkeypatch.setitem(B.OPERATIONAL, "timeout_source", "3 x the longest job of the timeout probe, rounded up")
+    monkeypatch.setattr(B, "TIMEOUT_MEASUREMENT", {"from": f"{B.OUT}/timeout_probe_v2", "longest_s": 57000,
+                                                   "factor": 3})
+    camps = B.campaigns()
+    for name, c in camps.items():
+        K.check_config(c)
+        closed = K.measurement_status(c)["conditions"]["timeout_measured"]
+        assert (closed["status"], closed["by"]) == ("closed", "decision" if name == "timeout_probe_v2" else "evidence")
+    assert camps["timeout_probe_v2"]["operational"]["timeout_s"] == 604800
+    assert camps["e3_mechanism_v2"]["operational"]["timeout_s"] == 172800
+
+
+def test_the_headroom_probe_reads_the_realisation_set_aside_for_choosing_of_what_the_contrasts_read():
+    from conf_pipeline import run as R
+
+    cfg = K.load_config(DIR / "headroom_probe_v2.json")
+    with contextlib.redirect_stdout(io.StringIO()):
+        inv = K.inventory(cfg, Path(cfg["out_dir"]))
+    assert (inv["n_runnable"], inv["n_skipped"]) == (544, 0)            # 17 streams x 2 arms x 8 x 2 tuner seeds
+    assert cfg["folds"] == [*C.SYNTH_FOLDS, *B.e8_mechanism_folds()] and len(cfg["folds"]) == 17
+    assert cfg["arms"] == B.DECLARED["headroom"]["anchor"] == ["confstream", "frozen_prefix"]
+    assert {j["seed"] for j in inv["jobs"]} == {101, 102}
+    # the algorithms the contrast readings read: the implementation variants are left out of them (run_table)
+    algos = {j["algo"] for j in inv["jobs"]}
+    assert algos == set(B.ALGOS) - set(C.IMPL_VARIANTS) and len(algos) == 8 and "DenStreamPatchedFast" not in algos
+    assert "implementation variants" in cfg["description"]
+    assert "the readings of the evaluation realisations (data seeds 1001 to 1010) do not read it" in cfg["description"]
+    # the generated streams of e3 and the streams on which e8 runs the mechanism branches
+    e3, e8 = (K.load_config(DIR / f"{n}.json") for n in ("e3_mechanism_v2", "e8_factorial"))
+    assert [f for f in e3["folds"] if C.is_synthetic(f)] == list(C.SYNTH_FOLDS)
+    assert next(g for g in e8["groups"] if "arms" not in g)["folds"] == B.e8_mechanism_folds()
+    assert cfg["protocol"] == {**B.PROTOCOL, "data_seed": C.SELECTION_DATA_SEED} and C.SELECTION_DATA_SEED == 1000
+    planned = []
+    for g in cfg["groups"]:
+        with contextlib.redirect_stdout(io.StringIO()):
+            planned += R.plan_jobs(R.build_parser().parse_args(K.run_argv(cfg, g, Path(cfg["out_dir"]), 1,
+                                                                          dry_run=True)))[0]
+    assert len(planned) == 544 and {j["data_seed"] for j in planned} == {1000}
+    # and the campaigns the contrasts are read on never draw it: their realisations are 1001-1010
+    for other in (e3, e8):
+        jobs = []
+        for g in other["groups"]:
+            with contextlib.redirect_stdout(io.StringIO()):
+                jobs += R.plan_jobs(R.build_parser().parse_args(K.run_argv(other, g, Path(other["out_dir"]), 1,
+                                                                           dry_run=True)))[0]
+        assert {j["data_seed"] for j in jobs} - {None} == set(range(1001, 1011)), other["name"]
+
+
+def test_the_four_probe_steps_stand_between_the_repeat_check_and_the_run_and_no_probe_has_a_miniature():
+    plan = runall.load_plan(DIR / "v2_all.json")
+    names = [s["name"] for s in plan["steps"]]
+    steps = {s["name"]: s for s in plan["steps"]}
+    probe = [s["name"] for s in plan["steps"] if s["phase"] == "probe"]
+    assert probe == ["timeout probe runs", "timeout probe reading", "headroom probe runs", "headroom probe reading"]
+    assert all(n.startswith(B.PROBE_STEPS) for n in probe) and B.PROBE_STEPS == ("timeout probe ", "headroom probe ")
+    assert names.index("repeat check") + 1 == names.index(probe[0])
+    assert names.index(probe[-1]) + 1 == names.index("full_v2 runs")
+    timeout, headroom = f"{B.OUT}/timeout_probe_v2", f"{B.OUT}/headroom_probe_v2"
+    for name in ("timeout probe runs", "headroom probe runs"):
+        campaign = f"conf_pipeline/campaigns/{name.split()[0]}_probe_v2.json"
+        assert steps[name] == {"name": name, "campaign": campaign, "stage": "runs", "phase": "probe"}
+    reading = steps["timeout probe reading"]
+    assert reading["module"] == "conf_pipeline.cost" and reading["blocking"] is False
+    # --timeout: the campaigns' timeout, not the probe's own week (test_the_timeout_probe_reading_lists_...)
+    assert reading["args"] == ["--from", timeout, "--campaign", "conf_pipeline/campaigns/timeout_probe_v2.json",
+                               "--stat", "max", "--timeout", str(B.OPERATIONAL["timeout_s"]),
+                               "--propose-timeout", str(B.TIMEOUT_FACTOR), "--out", f"{timeout}/report/cost.csv"]
+    assert reading["reads"] == [timeout]
+    assert float(reading["args"][reading["args"].index("--propose-timeout") + 1]) == B.TIMEOUT_FACTOR
+    assert steps["headroom probe reading"] == {"name": "headroom probe reading",
+                                               "module": "conf_pipeline.readings_declared", "blocking": False,
+                                               "args": ["headroom-probe", "--out-dir", headroom, "--exploratory"],
+                                               "reads": [headroom], "phase": "probe"}
+    for name, d in (("timeout probe runs", timeout), ("headroom probe runs", headroom)):
+        assert K.load_config(runall.step_config(plan, steps[name]))["out_dir"] == d
+    # no miniature: no step of the plan runs either campaign but its own
+    assert [s["name"] for s in plan["steps"] if "campaign" in s and "probe_v2" in s["campaign"]] == [
+        "timeout probe runs", "headroom probe runs"]
+
+
+def test_no_prelock_dir_holds_a_probe_dir_and_no_run_stage_writes_under_one():
+    plan = runall.load_plan(DIR / "v2_all.json")
+    dirs = {}
+    for s in plan["steps"]:
+        if "campaign" in s:
+            dirs.setdefault(s["phase"], set()).add(
+                (C.REPO_ROOT / K.load_config(runall.step_config(plan, s))["out_dir"]).resolve())
+    assert len(dirs["probe"]) == 2
+    for p in dirs["probe"]:
+        assert not [str(q) for q in dirs["prelock"] | dirs["run"] if q == p or p in q.parents or q in p.parents]
+
+
+# --- each reading stands right after the last campaign stage it reads (plan 4b) --------------------------------
+
+def _stage_dir(step: dict) -> str:
+    """The out dir of a campaign stage: its config's with the step's override merged in, as runall._out_dir reads
+    it, without writing the derived config."""
+    cfg = json.loads((C.REPO_ROOT / step["campaign"]).read_text(encoding="utf-8"))
+    return runall.merge(cfg, step.get("override") or {})["out_dir"]
+
+
+def test_the_run_phase_runs_first_the_campaigns_the_paper_rests_on_most():
+    from collections import Counter
+
+    plan = runall.load_plan(DIR / "v2_all.json")
+    assert [s["name"] for s in plan["steps"] if "campaign" in s and s["phase"] == "run"] == [
+        "full_v2 runs", "full_v2 sweep", "full_v2 oracle", "e3_mechanism_v2 runs", "e8_factorial runs",
+        "freeze_v2 k10", "freeze_v2 k40", "freeze_v2 k60", "full_v2_prefix runs", "signals_v2 runs",
+        "fidelity_v2_birch_global5 runs", "fidelity_v2_birch_global20 runs", "fidelity_v2_hpstream_init2000 runs",
+        "budgets_v2 ec15_7", "budgets_v2 ec10_5", "budgets_v2 ec5_2", "budgets_v2 ec20_5", "budgets_v2 ec20_2"]
+    assert len(plan["steps"]) == 83 and plan["steps"][-1]["name"] == "release"
+    assert Counter(s["phase"] for s in plan["steps"]) == {"prelock": 31, "probe": 4, "run": 48}
+
+
+def test_every_reading_of_the_run_phase_stands_right_after_the_last_campaign_stage_it_reads():
+    plan = runall.load_plan(DIR / "v2_all.json")
+    steps = plan["steps"]
+    prelock = {_stage_dir(s) for s in steps if "campaign" in s and s["phase"] == "prelock"}
+    audits = ("challenger timing audit", "partition identity on the run")
+    made = {}                                   # out dir -> position of the last stage so far that writes it
+    for i, s in enumerate(steps):
+        if "campaign" in s:
+            if s["phase"] in ("run", "probe"):
+                made[_stage_dir(s)] = i
+            continue
+        if s["phase"] != "run":
+            continue
+        assert s["reads"] and all(d in made or d in prelock for d in s["reads"]), s["name"]
+        last = max(made[d] for d in s["reads"] if d in made)
+        assert not [t["name"] for t in steps[last + 1:i] if "campaign" in t], s["name"]
+        # and no later stage writes a dir it read; only the two audits read full_v2's runs before its sweep
+        later = [t["name"] for t in steps[i + 1:] if "campaign" in t and _stage_dir(t) in s["reads"]]
+        assert later == (["full_v2 sweep", "full_v2 oracle"] if s["name"] in audits else []), s["name"]
+    names = [s["name"] for s in steps]
+    at = names.index("full_v2 runs")
+    assert names[at + 1:at + 4] == [*audits, "full_v2 sweep"]
+    assert steps[at + 1].get("blocking", True) is True and steps[at + 2]["blocking"] is False
+
+
+def test_the_prelock_and_probe_commands_read_the_stages_of_their_phase_before_them():
+    plan = runall.load_plan(DIR / "v2_all.json")
+    steps = plan["steps"]
+    for i, s in enumerate(steps):
+        if "module" not in s or s["phase"] == "run":
+            continue
+        if s["name"] == "label reach by source block (pre-lock)":
+            # the file the step before it writes into full_v2's dir, before any campaign has made the dir
+            assert s["reads"] == [f"{B.OUT}/full_v2"] and steps[i - 1]["name"] == "label reach of the real streams"
+            continue
+        before = {_stage_dir(t) for t in steps[:i] if "campaign" in t and t["phase"] == s["phase"]}
+        assert set(s["reads"]) <= before, s["name"]
+
+
+def test_every_command_step_reads_the_campaign_dirs_its_arguments_name():
+    """``reads`` is written out where a step is built; checked here against the campaign-stage out dirs a step's
+    arguments name (``--out-dir D``, ``K=D`` ...), but for the label reach, which writes into full_v2's dir and
+    reads no campaign's results, and the release, which reads every campaign-stage dir of the plan."""
+    plan = runall.load_plan(DIR / "v2_all.json")
+    steps = {s["name"]: s for s in plan["steps"]}
+    dirs = {_stage_dir(s) for s in plan["steps"] if "campaign" in s}
+    for s in plan["steps"]:
+        if "module" not in s:
+            assert "reads" not in s, s["name"]
+            continue
+        assert isinstance(s["reads"], list) and all(isinstance(d, str) for d in s["reads"]), s["name"]
+        assert len(set(s["reads"])) == len(s["reads"]), s["name"]
+        if s["name"] not in ("label reach of the real streams", "release"):
+            assert set(s["reads"]) == {d for a in s["args"] for d in (a, a.split("=", 1)[-1]) if d in dirs}, s["name"]
+    assert [s["name"] for s in plan["steps"] if "module" in s and not s["reads"]] == [
+        "precheck campaign files", "precheck data of the real streams", "label reach of the real streams"]
+    assert {n: len(steps[n]["reads"]) for n in (
+        "criterion choice", "freeze points", "quality against cost", "three scalings",
+        "fidelity_v2_birch_global5 beside full_v2", "repeat check", "full_v2 report")} == {
+        "criterion choice": 2, "freeze points": 4, "quality against cost": 6, "three scalings": 2,
+        "fidelity_v2_birch_global5 beside full_v2": 2, "repeat check": 2, "full_v2 report": 1}
+    # the release copies the dirs of the three phases (release.plan_out_dirs): a miniature made again makes it
+    # run again; 30 dirs: 12 prelock (10 miniatures, the repeat sample's two), 2 probe, 16 run
+    release = steps["release"]["reads"]
+    assert release == list(dict.fromkeys(_stage_dir(s) for s in plan["steps"] if "campaign" in s))
+    assert {p: len({_stage_dir(s) for s in plan["steps"] if "campaign" in s and s["phase"] == p})
+            for p in ("prelock", "probe", "run")} == {"prelock": 12, "probe": 2, "run": 16} and len(release) == 30
+
+
+def test_the_timeout_probe_reading_lists_the_jobs_past_the_campaigns_timeout_and_proposes_as_before(
+        tmp_path, capsys, monkeypatch):
+    """The probe runs under a week of its own, which its config hands the reading by default: a job past it is
+    stopped and is no measurement, so the jobs listed past that limit are none by construction. The step hands
+    the campaigns' timeout instead; the proposed timeout does not depend on it."""
+    from conf_pipeline import cost
+
+    monkeypatch.chdir(C.REPO_ROOT)
+    plan = runall.load_plan(DIR / "v2_all.json")
+    args = {s["name"]: s for s in plan["steps"]}["timeout probe reading"]["args"]
+    probe = f"{B.OUT}/timeout_probe_v2"
+    assert args[args.index("--campaign") + 1] == "conf_pipeline/campaigns/timeout_probe_v2.json"
+    assert float(args[args.index("--timeout") + 1]) == B.OPERATIONAL["timeout_s"] != B.TIMEOUT_PROBE_LIMIT_S
+    cap = K.load_config(DIR / "timeout_probe_v2.json")["protocol"]["n_samples"]
+    # measured at the probe's own cap: a day past the campaigns' timeout on one job (inside the week), an hour on
+    # another; the numbers follow OPERATIONAL and TIMEOUT_FACTOR, which the author sets
+    past = float(B.OPERATIONAL["timeout_s"] + 24 * 3600)
+    assert past < B.TIMEOUT_PROBE_LIMIT_S
+    (tmp_path / "runs.jsonl").write_text("".join(json.dumps(
+        {"kind": "run", "status": "ok", "algo": algo, "fold": "kdd99", "arm": arm, "seed": 101, "wall_s": wall,
+         "n_samples_cap": cap}) + "\n" for algo, arm, wall in (("CluStream", "frozen_prefix_matched", past),
+                                                               ("DBSTREAM", "confstream", 3600.0))))
+    given = [str(tmp_path) if a == probe else str(tmp_path / "cost.csv") if a == f"{probe}/report/cost.csv" else a
+             for a in args]
+    assert cost.main(given) == 0
+    out = capsys.readouterr().out
+    assert f"jobs projected past the timeout {B.OPERATIONAL['timeout_s']} s: 1\n" in out
+    assert f"  CluStream kdd99 frozen_prefix_matched seed=101: {past / 3600:.2f} h\n" in out
+    at = given.index("--timeout")
+    assert cost.main([*given[:at], *given[at + 2:]]) == 0             # the arguments of the step before plan 4b
+    before = capsys.readouterr().out
+    assert f"jobs projected past the timeout {B.TIMEOUT_PROBE_LIMIT_S} s: 0\n" in before
+    def proposal(text):
+        return [x for x in text.splitlines() if "proposed timeout_s" in x or "measured job:" in x]
+
+    assert proposal(out) == proposal(before) == [
+        f"proposed timeout_s: {cost.proposed_timeout(past, B.TIMEOUT_FACTOR)} (= {B.TIMEOUT_FACTOR:g} x the longest "
+        f"measured job, {past} s, rounded up to a whole hour)",
+        "  the longest measured job: CluStream kdd99 frozen_prefix_matched seed=101"]
+
+
+def test_the_smoke_note_names_what_it_leaves_out_and_the_timeout_probe_runs_every_matched_arm_a_campaign_lists():
+    note = B.closed_conditions()["real_stream_smoke"]["note"]
+    assert "does not cover the campaigns' other algorithms, arms and streams" in note
+    left_out = note.split("does not cover", 1)[1]
+    listed = set()
+    for name in B.campaigns():
+        cfg = K.load_config(DIR / f"{name}.json")
+        listed |= {*cfg["arms"], *(a for g in cfg["groups"] for a in g.get("arms", []))}
+    matched = [a for a in C.MATCHED_ARMS if a in listed]
+    assert matched, "no v2 campaign lists a matched arm: the note's pointer to the timeout probe is moot"
+    smoke = K.load_config(DIR / "full_v2_repeat.json")
+    probe = K.load_config(DIR / "timeout_probe_v2.json")
+    for arm in matched:
+        # not smoked, named as not covered, and run at full length by the timeout probe
+        assert arm not in smoke["arms"] and arm in left_out and arm in probe["arms"], arm
+    assert probe["protocol"]["n_samples"] == C.N_SAMPLES_CAP
+    assert "_common.matched_sizes" in left_out and "timeout_probe_v2" in left_out and "phase probe" in left_out
+    plan = runall.load_plan(DIR / "v2_all.json")
+    (step,) = [s for s in plan["steps"] if s.get("campaign") == "conf_pipeline/campaigns/timeout_probe_v2.json"]
+    assert (step["stage"], step["phase"]) == ("runs", "probe")
+
+
+def test_a_filled_timeout_measurement_needs_a_timeout_source_that_is_no_longer_the_placeholder(monkeypatch):
+    if B.TIMEOUT_MEASUREMENT is None:
+        # the words mark today's placeholder, so the refusal below is the one the author meets; it names the
+        # timeout probe, a campaign of the plan's phase probe, as what measures the timeout
+        assert B.TIMEOUT_PLACEHOLDER_WORDS in B.OPERATIONAL["timeout_source"]
+        assert "the measurement of the timeout probe (campaign timeout_probe_v2, phase probe)" in B.OPERATIONAL[
+            "timeout_source"] and "smoke" not in B.OPERATIONAL["timeout_source"]
+        assert [s["phase"] for s in B.plan()["steps"] if s.get("campaign", "").endswith("/timeout_probe_v2.json")] == [
+            "probe"]
+    monkeypatch.setitem(B.OPERATIONAL, "timeout_s", 172800)
+    monkeypatch.setattr(B, "TIMEOUT_MEASUREMENT", {"from": f"{B.OUT}/timeout_probe_v2", "longest_s": 57000,
+                                                   "factor": 3})
+    monkeypatch.setitem(B.OPERATIONAL, "timeout_source",
+                        f"48 h, a projection; {B.TIMEOUT_PLACEHOLDER_WORDS} by the measurement")
+    with pytest.raises(SystemExit, match=r"write in OPERATIONAL\['timeout_source'\] where the timeout comes from"):
+        B.closed_conditions()
+    monkeypatch.setitem(B.OPERATIONAL, "timeout_source", "3 x the longest job of the timeout probe, rounded up")
+    assert B.closed_conditions()["timeout_measured"]["by"] == "evidence"
+
+
+def test_the_two_machines_note_states_the_decision_and_nothing_of_the_papers_content_beyond_it():
+    note = B.closed_conditions()["two_machines"]["note"]
+    assert "repeatability is claimed on one machine only" in note and "repeat check" in note
+    assert "not checked and not claimed" in note and "as a limitation" in note
+    assert not {"hardware", "cost", "floating-point"} & set(note.replace(".", " ").replace(",", " ").split())
+
+
+def test_the_contrast_arguments_of_a_campaign_come_from_one_function_for_its_run_and_its_trial():
+    camps = B.campaigns()
+    steps = {s["name"]: s for s in B.plan()["steps"]}
+    for name, tag in B.CONTRAST_CAMPAIGNS.items():
+        assert steps[f"{tag} contrasts"]["args"][2:] == B.contrast_args(name, camps[name]["folds"])
+        assert steps[f"preflight {tag} contrasts"]["args"][2:] == B.contrast_args(
+            name, B.preflight_override(name, camps[name])["folds"])
+    # e3 and full_v2 read every stream of their dir: their arguments are the declared rule alone
+    assert steps["e3 contrasts"]["args"][2:] == steps["preflight e3 contrasts"]["args"][2:] == B.CONTRAST_ARGS
+    assert steps["full_v2 contrasts"]["args"][2:] == B.CONTRAST_ARGS
+    # the trial's streams are the run's, restricted to those its miniature holds, so the two lists cannot drift
+    arg = lambda args: args[args.index("--folds") + 1].split(",")  # noqa: E731
+    mini = B.preflight_override("e8_factorial", camps["e8_factorial"])["folds"]
+    assert arg(steps["e8 contrasts"]["args"]) == B.e8_mechanism_folds()
+    assert arg(steps["preflight e8 contrasts"]["args"]) == [f for f in B.e8_mechanism_folds() if f in mini]
+
+
+def test_the_ceiling_arms_of_every_dir_the_plan_reads_with_the_headroom_rule_change_on_e8_alone():
+    from conf_pipeline import report
+
+    camps = B.campaigns()
+
+    def present(name, folds=None):
+        with contextlib.redirect_stdout(io.StringIO()):
+            jobs = K.inventory(camps[name], Path(camps[name]["out_dir"]))["jobs"]
+        return {j["arm"] for j in jobs if folds is None or j["fold"] in folds}
+
+    dirs = {"full_v2": present("full_v2") | {"oracle_static"},          # its oracle stage reruns the reference
+            "e3_mechanism_v2": present("e3_mechanism_v2"),
+            "e8_factorial": present("e8_factorial", B.e8_mechanism_folds()),
+            "headroom_probe_v2": present("headroom_probe_v2")}
+    before = {d: sorted({x for a, b, _ in report.CONTRASTS for x in (a, b)} & arms) for d, arms in dirs.items()}
+    after = {d: report.ceiling_arms(arms) for d, arms in dirs.items()}
+    assert {d for d in dirs if before[d] != after[d]} == {"e8_factorial"}
+    assert set(before["e8_factorial"]) - set(after["e8_factorial"]) == {"default"}     # scaled_default-default
+    assert after["e8_factorial"] == ["confstream", "frozen_ensemble", "frozen_prefix", "portfolio_renewal",
+                                     "random_after_prefix"]
+    assert after["full_v2"] == ["confstream", "default", "frozen_prefix", "scaled_default"]
+    assert after["headroom_probe_v2"] == ["confstream", "frozen_prefix"]
+
+
+# --- a probe's provenance against what it decides for; the probes' own configs (fix round of plan 4b) -------------
+
+def _measured_dir(m, protocol=None, longest_s=None):
+    """The dir ``m`` (a ``TIMEOUT_MEASUREMENT``) names, under ``B.ROOT``, as ``build_v2 --check`` reads it: a campaign
+    manifest recording ``protocol`` (full_v2's as generated now by default) and one ok job of ``longest_s`` seconds
+    (the measurement's by default) beside a shorter one and a job that crashed later still."""
+    d = B.ROOT / m["from"]
+    (d / "campaign").mkdir(parents=True, exist_ok=True)
+    (d / "campaign" / "manifest.json").write_text(json.dumps(
+        {"protocol": B.campaigns()["full_v2"]["protocol"] if protocol is None else protocol}))
+    wall = float(m["longest_s"] if longest_s is None else longest_s)
+    (d / "runs.jsonl").write_text("".join(json.dumps(
+        {"kind": "run", "status": status, "algo": "CluStream", "fold": "kdd99", "arm": arm, "seed": 101,
+         "wall_s": w}) + "\n" for status, arm, w in (("ok", "frozen_prefix_matched", wall),
+                                                    ("ok", "confstream", wall / 2), ("error", "confstream", wall * 2))))
+    return d
+
+
+def test_the_check_reads_the_dir_a_filled_measurement_names_and_names_each_problem(tmp_path, monkeypatch, capsys):
+    _copy_of_the_campaign_files(tmp_path, monkeypatch)
+    monkeypatch.setattr(B, "ROOT", tmp_path / "mine")          # a root of this test's own, empty so far
+    m = {"from": f"{B.OUT}/timeout_probe_v2", "longest_s": 57000.5, "factor": 3}
+    monkeypatch.setattr(B, "TIMEOUT_MEASUREMENT", m)
+    monkeypatch.setitem(B.OPERATIONAL, "timeout_s", 172800)                  # 3 x 57 000.5 s, rounded up: 48 h
+    monkeypatch.setitem(B.OPERATIONAL, "timeout_source", "3 x the longest job of the timeout probe, rounded up")
+    # the generator's normal run and closed_conditions do not read the dir: nothing has been made there yet
+    assert B.main([]) == 0 and B.closed_conditions()["timeout_measured"]["by"] == "evidence"
+    capsys.readouterr()
+    # printed once after the problems: the way out, which every --execute needs (--phase probe included); first
+    # the one that edits no file, then the edits of build_v2.py, for before the lock only
+    way_out = ("to go on:\n"
+               f"  - if the dir the measurement names ({m['from']}) was moved, renamed or changed, put it back as it "
+               "was: nothing else is needed, and no file is edited;\n"
+               "  - before the code lock only (an edit of build_v2.py changes the code fingerprint, and once the run "
+               "phase has begun the campaigns that are not complete refuse to resume and the prelock steps are "
+               "stale): either correct TIMEOUT_MEASUREMENT in build_v2.py to what the dir holds, with "
+               "OPERATIONAL['timeout_s'] and OPERATIONAL['timeout_source'], or set it back to None, with "
+               "OPERATIONAL['timeout_s'] back to the value it had before the measurement and "
+               "OPERATIONAL['timeout_source'] back to the placeholder's text (which holds 'to be replaced'); then "
+               "regenerate the files with python -m conf_pipeline.campaigns.build_v2. With None, --phase probe makes "
+               "the measurement again (a complete probe dir only once it is renamed by hand), but only while "
+               "DECLARED['placeholders'] lists an entry: once the list is empty, this check refuses a "
+               "TIMEOUT_MEASUREMENT left None, and as the plan's first step it stops every --execute, --phase probe "
+               "included")
+    assert B.main(["--check"]) == 1
+    assert capsys.readouterr().out == (f"TIMEOUT_MEASUREMENT names {m['from']}, which has no campaign manifest "
+                                       f"({B.ROOT / m['from'] / 'campaign' / 'manifest.json'}): the measurement cannot "
+                                       f"be checked against the protocol and the jobs it was made of\n{way_out}\n")
+    d = _measured_dir(m)
+    assert B.main(["--check"]) == 0
+    assert capsys.readouterr().out == f"the {len(B.files())} files in {tmp_path} are what the generator writes\n"
+    # the dir renamed by hand: the first way out, putting it back, edits no file and needs nothing else
+    d.rename(d.with_name("timeout_probe_v2.moved"))
+    assert B.main(["--check"]) == 1
+    printed = capsys.readouterr().out
+    assert "which has no campaign manifest" in printed and printed.endswith(f"{way_out}\n")
+    assert "an edit of build_v2.py changes the code fingerprint" in printed and "refuse to resume" in printed
+    d.with_name("timeout_probe_v2.moved").rename(d)
+    assert B.main(["--check"]) == 0
+    assert capsys.readouterr().out == f"the {len(B.files())} files in {tmp_path} are what the generator writes\n"
+    # made under another protocol: h moved, the shadow members absent; the measured job not the one stated
+    other = {k: v for k, v in B.campaigns()["full_v2"]["protocol"].items() if k != "shadow_size"}
+    _measured_dir(m, protocol={**other, "h": 500}, longest_s=56000.0)
+    assert B.main(["--check"]) == 1
+    out = capsys.readouterr().out.splitlines()
+    assert out == [
+        f"TIMEOUT_MEASUREMENT names {m['from']}, made under another protocol than full_v2's as generated now: "
+        f"h (500 there, {B.PROTOCOL['h']} now); shadow_size (\"<absent>\" there, 10 now)",
+        f"TIMEOUT_MEASUREMENT gives longest_s = 57000.5, but {m['from']} has 56000.0 s as its longest ok job "
+        "(CluStream kdd99 frozen_prefix_matched)", *way_out.splitlines()]
+    (d / "runs.jsonl").write_text(json.dumps({"kind": "run", "status": "timeout", "algo": "CluStream", "wall_s": 9.0}))
+    assert B.main(["--check"]) == 1
+    assert "has no ok job with a wall_s" in capsys.readouterr().out
+    # a file that differs is named as before, beside the problems of the measurement
+    (tmp_path / "e8_factorial.json").write_text("{}", encoding="utf-8")
+    assert B.main(["--check"]) == 1
+    out = capsys.readouterr().out.splitlines()
+    assert out[0] == f"differs: {tmp_path / 'e8_factorial.json'}" and "is not what the generator writes" in out[-1]
+    assert out.count("to go on:") == 1 and out[-4:-1] == way_out.splitlines()
+    # both edits are accepted by the generator, and --check then passes: the measurement corrected to the dir
+    # (3 x 56 000 s, rounded up to 47 h), or set back to None with the timeout and the text it had before
+    _measured_dir(m, longest_s=56000.0)
+    monkeypatch.setattr(B, "TIMEOUT_MEASUREMENT", {**m, "longest_s": 56000.0})
+    monkeypatch.setitem(B.OPERATIONAL, "timeout_s", 169200)
+    assert B.main([]) == 0 and B.main(["--check"]) == 0
+    monkeypatch.setattr(B, "TIMEOUT_MEASUREMENT", None)
+    monkeypatch.setitem(B.OPERATIONAL, "timeout_s", 172800)
+    monkeypatch.setitem(B.OPERATIONAL, "timeout_source", f"48 h, a projection; {B.TIMEOUT_PLACEHOLDER_WORDS} later")
+    # None passes while a placeholder is listed (one, on the lock day's tree), and is refused once the list is empty
+    monkeypatch.setitem(B.DECLARED, "placeholders", B.DECLARED["placeholders"] or ["headroom.gap"])
+    capsys.readouterr()
+    assert B.main([]) == 0 and B.main(["--check"]) == 0
+    assert way_out not in capsys.readouterr().out
+    monkeypatch.setitem(B.DECLARED, "placeholders", [])
+    assert B.main(["--check"]) == 1
+    printed = capsys.readouterr().out
+    assert printed.startswith("the declared analysis lists no placeholder any more") and way_out not in printed
+
+
+def test_the_timeout_probe_closes_timeout_measured_by_decision_with_a_note_that_is_true_for_it():
+    cfg = K.load_config(DIR / "timeout_probe_v2.json")
+    closed = cfg["closed_conditions"]["timeout_measured"]
+    assert closed["by"] == "decision" and "this campaign is the measurement" in closed["note"]
+    assert f"limit of its own of one week ({B.TIMEOUT_PROBE_LIMIT_S} s" in closed["note"]
+    assert cfg["operational"]["timeout_s"] == B.TIMEOUT_PROBE_LIMIT_S
+    status = K.measurement_status(cfg)
+    assert status["reasons"] == [] and status["paper_confirmation"] == "eligible on the known measurement issues"
+    # the reason the condition would be open (a projection) is false for it, and no reason is recorded
+    assert status["conditions"]["timeout_measured"]["status"] == "closed" and "projection" not in closed["note"]
+    # what its description states: the campaigns that run the matched arm run it without shadows or snapshots
+    for name in ("e3_mechanism_v2", "budgets_v2"):
+        p = K.load_config(DIR / f"{name}.json")
+        assert "frozen_prefix_matched" in p["arms"] and not p["protocol"].get("shadow_size"), name
+        assert not p["protocol"].get("snapshot_eval"), name
+    assert cfg["protocol"]["shadow_size"] and cfg["protocol"]["snapshot_eval"]
+    assert "without shadow members or snapshot readings" in cfg["description"]
+    assert "conservative side for a timeout" in cfg["description"] and "rounded up to an hour" in cfg["description"]
+
+
+def test_the_headroom_probe_runs_two_tuner_seeds_on_the_realisation_set_aside_for_choosing():
+    cfg = K.load_config(DIR / "headroom_probe_v2.json")
+    (group,) = cfg["groups"]
+    assert group["tuner_seeds"] == [101, 102] and cfg["protocol"]["data_seed"] == C.SELECTION_DATA_SEED
+    assert "two tuner seeds" in cfg["description"] and "how far a cell's gap moves between runs" in cfg["description"]
+    with contextlib.redirect_stdout(io.StringIO()):
+        inv = K.inventory(cfg, Path(cfg["out_dir"]))
+    cells = {}
+    for j in inv["jobs"]:
+        cells.setdefault((j["algo"], j["fold"], j["arm"]), set()).add(j["seed"])
+    assert set(map(frozenset, cells.values())) == {frozenset({101, 102})} and len(cells) == 17 * 2 * 8
+
+
+def test_the_factors_reading_reads_every_stream_of_e8_in_exactly_one_of_its_three_tables(tmp_path):
+    import pandas as pd
+
+    # the stream set of each table, by the function the table selects with: each stream of the campaign is in
+    # exactly one, so that none is left unread or read twice
+    cfg = K.load_config(DIR / "e8_factorial.json")
+    streams = list(dict.fromkeys([*cfg["folds"], *(f for g in cfg["groups"] for f in g.get("folds", []))]))
+    tables = {"effects": lambda f: RV.design_of(f) is not None, "stationary": RV.is_stationary_control,
+              "same_identity": lambda f: RV.same_identity_design(f) is not None}
+    read_by = {f: [t for t, reads in tables.items() if reads(f)] for f in streams}
+    assert {f: t for f, t in read_by.items() if len(t) != 1} == {}
+    of = {t: sorted(f for f, by in read_by.items() if by == [t]) for t in tables}
+    assert len(streams) == 56 and {t: len(v) for t, v in of.items()} == {"effects": 48, "stationary": 6,
+                                                                          "same_identity": 2}
+    # the counts the description states
+    assert ("by level of each factor over the 48 factorial streams, and stream by stream on the six stationary "
+            "controls and the two same-identity variants") in cfg["description"]
+    # and the reading itself, through its command line, on a dir with both arms on every stream
+    rows = [{"kind": "run", "algo": "DenStream", "fold": f, "seed": seed, "arm": arm, "status": "ok",
+             "model_seed": None, "config_id": None, RV.METRIC: 0.6 if arm == "confstream" else 0.5}
+            for f in streams for seed in (101, 102) for arm in ("confstream", "frozen_prefix")]
+    out = tmp_path / "e8_factorial"
+    out.mkdir()
+    (out / "runs.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    RV.main(["factors", "--out-dir", str(out)])
+    rep = out / "report" / "readings_v2" / "factors"
+    # a factorial stream has one level of each factor: over the levels of one, every stream is counted once
+    assert pd.read_csv(rep / "effects.csv").groupby("factor")["n_streams"].sum().to_dict() == dict.fromkeys(
+        RV.FACTORS, 48)
+    assert sorted(pd.read_csv(rep / "stationary.csv")["fold"]) == of["stationary"]
+    assert sorted(pd.read_csv(rep / "same_identity.csv")["fold"]) == of["same_identity"]
+
+
+# --- the check of the decisions against the measurement; what the note of a measurement says (fix round z1) -----
+
+def test_the_check_passes_as_before_while_the_declared_analysis_lists_placeholders_and_no_timeout_is_measured(
+        tmp_path, monkeypatch, capsys):
+    _copy_of_the_campaign_files(tmp_path, monkeypatch)
+    # the tree before the decisions: placeholders listed (one, on the lock day's tree), no measurement recorded
+    monkeypatch.setitem(B.DECLARED, "placeholders", B.DECLARED["placeholders"] or ["headroom.gap"])
+    monkeypatch.setattr(B, "TIMEOUT_MEASUREMENT", None)
+    assert B.main([]) == 0
+    capsys.readouterr()
+    assert B.main(["--check"]) == 0
+    assert capsys.readouterr().out == f"the {len(B.files())} files in {tmp_path} are what the generator writes\n"
+
+
+def test_the_check_stops_when_no_placeholder_is_left_but_the_timeout_measurement_is_not_recorded(
+        tmp_path, monkeypatch, capsys):
+    _copy_of_the_campaign_files(tmp_path, monkeypatch)
+    # the decisions made and the list emptied, the measurement forgotten: the generator itself accepts it
+    monkeypatch.setitem(B.DECLARED, "placeholders", [])
+    monkeypatch.setattr(B, "TIMEOUT_MEASUREMENT", None)
+    assert B.main([]) == 0
+    capsys.readouterr()
+    before = {p.name: p.stat().st_mtime_ns for p in tmp_path.iterdir()}
+    assert B.main(["--check"]) == 1
+    printed = capsys.readouterr().out
+    assert printed == (
+        "the declared analysis lists no placeholder any more, but the timeout measurement is not recorded "
+        "(TIMEOUT_MEASUREMENT is None): every campaign generated now but timeout_probe_v2 records the campaign "
+        "condition timeout_measured as open, so that its measurement status is paper confirmation NOT ELIGIBLE. "
+        "Fill in TIMEOUT_MEASUREMENT in build_v2.py (from, longest_s, factor) from the reading of the timeout probe "
+        "(the plan's step 'timeout probe reading'), with OPERATIONAL['timeout_s'] and OPERATIONAL['timeout_source'], "
+        "then regenerate the files with python -m conf_pipeline.campaigns.build_v2\n")
+    assert "to go on:" not in printed                          # not a problem of a filled measurement and its dir
+    assert {p.name: p.stat().st_mtime_ns for p in tmp_path.iterdir()} == before          # it wrote nothing
+    # what the line says of the campaigns is what their configs record, in the words the campaign prints
+    for name, cfg in B.campaigns().items():
+        ms = K.measurement_status(cfg)
+        cond = ms["conditions"]["timeout_measured"]
+        if name == "timeout_probe_v2":
+            assert (cond["status"], cond["by"]) == ("closed", "decision")
+        else:
+            assert cond["status"] == "open" and f"paper confirmation {ms['paper_confirmation'].upper()}" in printed
+    (step,) = [s for s in B.plan()["steps"] if s["name"] == "timeout probe reading"]
+    assert step["module"] == "conf_pipeline.cost" and "--propose-timeout" in step["args"]
+
+
+def test_the_check_passes_once_no_placeholder_is_left_and_a_consistent_measurement_is_filled_in(
+        tmp_path, monkeypatch, capsys):
+    _copy_of_the_campaign_files(tmp_path, monkeypatch)
+    monkeypatch.setattr(B, "ROOT", tmp_path / "mine")
+    m = {"from": f"{B.OUT}/timeout_probe_v2", "longest_s": 123456.7, "factor": 3}
+    monkeypatch.setitem(B.DECLARED, "placeholders", [])
+    monkeypatch.setattr(B, "TIMEOUT_MEASUREMENT", m)
+    monkeypatch.setitem(B.OPERATIONAL, "timeout_s", 370800)                  # 3 x 123 456.7 s, rounded up: 103 h
+    monkeypatch.setitem(B.OPERATIONAL, "timeout_source", "3 x the longest job of the timeout probe, rounded up")
+    _measured_dir(m)
+    assert B.main([]) == 0
+    capsys.readouterr()
+    assert B.main(["--check"]) == 0
+    assert capsys.readouterr().out == f"the {len(B.files())} files in {tmp_path} are what the generator writes\n"
+
+
+def test_the_note_of_a_measurement_says_what_the_factor_covers_and_what_the_timeout_probe_ran(monkeypatch):
+    names = lambda xs: xs[0] if len(xs) == 1 else ", ".join(xs[:-1]) + " and " + xs[-1]  # noqa: E731
+    probe_dir, other_dir = f"{B.OUT}/timeout_probe_v2", f"{B.OUT}/somewhere_else"
+    monkeypatch.setitem(B.OPERATIONAL, "timeout_s", 172800)                  # 3 x 57 000 s, rounded up: 48 h
+    monkeypatch.setitem(B.OPERATIONAL, "timeout_source", "3 x the longest job of the timeout probe, rounded up")
+    covers = ("the factor covers what the measurement does not hold: the streams, arms and tuner seeds it did not "
+              "run, and the load of a full machine")
+    monkeypatch.setattr(B, "TIMEOUT_MEASUREMENT", {"from": probe_dir, "longest_s": 57000, "factor": 3})
+    camps = B.campaigns()
+    probe = camps["timeout_probe_v2"]
+    assert probe["out_dir"] == probe_dir
+    # the items the note names are those of the probe's config and inventory as generated
+    algos = [a for g in probe["groups"] for a in g["algos"]]
+    with contextlib.redirect_stdout(io.StringIO()):
+        inv = K.inventory(probe, Path(probe["out_dir"]))
+    seen = {k: {j[k] for j in inv["jobs"]} for k in ("algo", "fold", "arm", "seed")}
+    seeds = [s for g in probe["groups"] for s in g["tuner_seeds"]]
+    assert seen == {"algo": set(algos), "fold": set(probe["folds"]), "arm": set(probe["arms"]), "seed": set(seeds)}
+    assert len(algos) == len(set(algos)) == 9 and probe["protocol"] == camps["full_v2"]["protocol"]
+    expected = (f"timeout_s is 3 x the longest job of {probe_dir} (57000 s), rounded up to an hour; {covers}, since a "
+                "probe of a few jobs does not keep every worker busy as a campaign does. "
+                f"{probe_dir} is the out dir of the campaign timeout_probe_v2, which runs {len(algos)} algorithms on "
+                f"the stream {names(probe['folds'])} under the arms {names(probe['arms'])}, with tuner seed "
+                f"{names([str(s) for s in seeds])} and full_v2's protocol")
+    assert (len(probe["folds"]), len(probe["arms"]), len(seeds)) == (1, 2, 1)          # the plurals written above
+    for name, cfg in camps.items():
+        closed = cfg["closed_conditions"]["timeout_measured"]
+        if name == "timeout_probe_v2":
+            assert closed["by"] == "decision" and "this campaign is the measurement" in closed["note"]
+        else:
+            assert closed == {"by": "evidence", "note": expected}, name
+    assert json.loads(B.files()["e3_mechanism_v2.json"])["closed_conditions"]["timeout_measured"]["note"] == expected
+    # every item is read off the probe's config: a probe of other streams, arms, seeds, algorithms and protocol is
+    # named so
+    group = {**probe["groups"][0], "algos": ["DBSTREAM"], "tuner_seeds": [101, 102]}
+    other = {**camps, "timeout_probe_v2": {**probe, "folds": ["covtype", "kdd99"], "arms": ["confstream"],
+                                           "groups": [group], "protocol": {**probe["protocol"], "h": 500}}}
+    assert B.closed_conditions(other)["timeout_measured"]["note"] == expected.split(", which runs ")[0] + (
+        ", which runs 1 algorithm on the streams covtype and kdd99 under the arm confstream, with tuner seeds 101 and "
+        "102 and a protocol other than full_v2's")
+    # without the generated configs, or for a measurement of another dir, the note says only what is known
+    busy = "as far as its jobs did not keep every worker busy"
+    assert B.closed_conditions()["timeout_measured"]["note"] == (
+        f"timeout_s is 3 x the longest job of {probe_dir} (57000 s), rounded up to an hour; {covers} {busy}")
+    monkeypatch.setattr(B, "TIMEOUT_MEASUREMENT", {"from": other_dir, "longest_s": 57000, "factor": 3})
+    note = B.campaigns()["e3_mechanism_v2"]["closed_conditions"]["timeout_measured"]["note"]
+    assert note == f"timeout_s is 3 x the longest job of {other_dir} (57000 s), rounded up to an hour; {covers} {busy}"
+    assert "out dir of the campaign" not in note

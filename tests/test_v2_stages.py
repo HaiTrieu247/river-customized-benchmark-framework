@@ -88,3 +88,21 @@ def test_the_oracle_stage_is_not_done_before_the_sweep(tmp_path):
     _, cfg = _cfg(tmp_path)
     missing = K.stage_missing(cfg, Path(cfg["out_dir"]), "oracle")
     assert missing and "sweep" in missing[0]
+
+
+def test_a_reference_campaign_with_arms_per_group_is_refused_and_the_oracle_reruns_the_reference_alone(
+        tmp_path, monkeypatch):
+    monkeypatch.setenv("PYTHONHASHSEED", C.PYTHONHASHSEED)
+    path, cfg = _cfg(tmp_path, folds=["scale_drift", "k_drift"],
+                     groups=[{"name": "g", "algos": ["DBSTREAM"], "folds": ["scale_drift"], "tuner_seeds": [101, 102],
+                              "arms": ["confstream"]},
+                             {"name": "h", "algos": ["DBSTREAM"], "folds": ["k_drift"], "tuner_seeds": [101]}])
+    # the sweep's incumbents and the oracle rerun assume that every group ran every arm: such a campaign never starts
+    with pytest.raises(SystemExit, match="reference block"):
+        K.main(["--config", str(path), "--stage", "runs", "--execute"])
+    assert not Path(cfg["out_dir"]).exists()
+    # and the oracle stage's commands rerun the reference alone, whatever arms a group names
+    for g in cfg["groups"]:
+        o = K.oracle_argv(cfg, g, tmp_path / "out", 1)
+        assert o[o.index("--arms") + 1] == "oracle_static", g["name"]
+    assert [g["arms"] for g in K.oracle_config(cfg)["groups"]] == [["oracle_static"], ["oracle_static"]]

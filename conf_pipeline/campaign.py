@@ -142,13 +142,17 @@ RESOLVED: dict[str, str] = {
 #: to them as to it): DenStreamPatched and DenStreamPatchedFast number DBSCAN's macro clusters from 0 on every
 #: call, CluStreamPyramidal keeps CluStream's offline k-means.
 INHERITS_LABELLING: dict[str, str] = {**C.RIVER_CLASS, "CluStreamPyramidal": "CluStream"}
-#: Conditions on the campaign as a whole, open as of the code that carries this list (docs/MECHANISM_CAMPAIGN.md).
-OPEN_CONDITIONS: tuple[str, ...] = (
-    "repeatability across two machines not checked (one-machine smoke only)",
-    "no smoke on a real stream at the campaign's h, E, C",
-    "the timeout is a projection for CluStream on kdd99 without the gate (operational.timeout_source), not a "
-    "measurement at the campaign's protocol",
-)
+#: Conditions on the campaign as a whole (docs/MECHANISM_CAMPAIGN.md), id -> the condition. Each one is open
+#: unless the campaign's config closes it (``closed_conditions``: id -> ``{"by": ..., "note": ...}``, checked by
+#: ``check_config``); an open one keeps the campaign from confirming the paper (``measurement_status``).
+OPEN_CONDITIONS: dict[str, str] = {
+    "two_machines": "repeatability across two machines not checked (one-machine smoke only)",
+    "real_stream_smoke": "no smoke on a real stream at the protocol's h, E and C",
+    "timeout_measured": "the timeout is a projection for CluStream on kdd99 without the gate "
+                        "(operational.timeout_source), not a measurement at the campaign's protocol",
+}
+#: How a config closes a condition: by a decision of the paper's author, or by evidence the run plan produces.
+CLOSED_BY: tuple[str, ...] = ("decision", "evidence")
 
 
 #: Why a GAP-6 issue no longer limits a campaign run under the snapshot rule (``score_partition``).
@@ -182,16 +186,22 @@ def _algo_status(algo: str, score_partition: str = "sequential") -> dict:
 
 
 def measurement_status(cfg: dict) -> dict:
-    """Per algorithm of the config, its known measurement issue or none; and whether the campaign's
-    results may stand as confirmation for the paper: never while an algorithm in the inventory has an
-    open issue or a condition of ``OPEN_CONDITIONS`` is open. Runs, dry runs and diagnostics go ahead."""
+    """Per algorithm of the config, its known measurement issue or none; per condition of
+    ``OPEN_CONDITIONS``, open or closed by the config (``closed_conditions``) and how; and whether the
+    campaign's results may stand as confirmation for the paper: never while an algorithm in the inventory
+    has an open issue or a condition is open. ``reasons`` lists the blocked algorithms, then the open
+    conditions. Runs, dry runs and diagnostics go ahead."""
     algos = [a for g in cfg["groups"] for a in g["algos"]]
     rule = cfg["protocol"].get("score_partition", "sequential")
     per = {a: _algo_status(a, rule) for a in algos}
     blocked = sorted(a for a, v in per.items() if v["status"] not in ("no known issue", "resolved"))
-    reasons = [f"{a}: {per[a].get('issue', per[a]['status'])}" for a in blocked] + list(OPEN_CONDITIONS)
+    closed = cfg.get("closed_conditions") or {}
+    conditions = {c: {"text": text, "status": "closed", "by": closed[c]["by"], "note": closed[c]["note"]}
+                  if c in closed else {"text": text, "status": "open"} for c, text in OPEN_CONDITIONS.items()}
+    reasons = [f"{a}: {per[a].get('issue', per[a]['status'])}" for a in blocked] + [
+        v["text"] for v in conditions.values() if v["status"] == "open"]
     return {"paper_confirmation": "not eligible" if reasons else "eligible on the known measurement issues",
-            "reasons": reasons, "algorithms": per,
+            "reasons": reasons, "algorithms": per, "conditions": conditions,
             "note": "the status says what results can stand for; it removes no algorithm and stops no job"}
 
 
@@ -208,8 +218,12 @@ def config_sha256(cfg: dict) -> str:
 
 def check_config(cfg: dict) -> None:
     """Refuse a config that ``run`` would not run as written: an unknown arm, algorithm or stream, an
-    algorithm in two groups, a protocol key missing, a value locked to the repo's constants that
-    differs from them, a runtime gate (the campaign protocol runs gate-free only when it says so)."""
+    algorithm in two groups, a group's own arms (``arms``) empty, outside the campaign's or one listed twice, an
+    arm of the campaign that no group runs, a group's own arms in a campaign with a ``reference`` block, a
+    protocol key missing, a value locked to the repo's constants that
+    differs from them, a runtime gate (the campaign protocol runs gate-free only when it says so); and a
+    closed condition (``closed_conditions``) that ``OPEN_CONDITIONS`` does not hold, is closed otherwise than
+    ``CLOSED_BY`` says, or has no note."""
     from .spaces import SPACES
 
     missing = [k for k in ("name", "folds", "arms", "groups", "protocol", "operational") if k not in cfg]
@@ -233,6 +247,18 @@ def check_config(cfg: dict) -> None:
         outside = [f for f in folds if f not in cfg["folds"]]
         if outside:
             raise SystemExit(f"group {g['name']} names folds outside the campaign's: {outside}")
+        # a group may run a part of the campaign's arms (e8_factorial runs the mechanism branches on a part of its
+        # streams); a group without the key runs them all
+        if "arms" in g:
+            if not isinstance(g["arms"], list) or not g["arms"]:
+                raise SystemExit(f"group {g['name']}: arms must be a non-empty list (leave the key out to run every "
+                                 "arm of the campaign)")
+            twice = sorted({a for a in g["arms"] if g["arms"].count(a) > 1})
+            if twice:
+                raise SystemExit(f"group {g['name']} lists the arms {twice} more than once")
+            for a in g["arms"]:
+                if a not in cfg["arms"]:
+                    raise SystemExit(f"group {g['name']} runs the arm {a}, which is not one of the campaign's arms")
         for a in g["algos"]:
             if a not in SPACES:
                 raise SystemExit(f"group {g['name']}: no search space for {a}")
@@ -243,6 +269,11 @@ def check_config(cfg: dict) -> None:
                 seen[(a, f)] = g["name"]
         if not g.get("tuner_seeds"):
             raise SystemExit(f"group {g['name']} names no tuner seed")
+    # the campaign's arms are exactly the union of what its groups run (its manifest lists them as its arms)
+    idle = [a for a in cfg["arms"] if not any(a in g.get("arms", cfg["arms"]) for g in cfg["groups"])]
+    if idle:
+        raise SystemExit(f"no group runs the campaign's arms {idle} ("
+                         + "; ".join(f"group {g['name']} runs {', '.join(g['arms'])}" for g in cfg["groups"]) + ")")
     for key in cfg.get("locked_to_repo_constants", []):
         want = getattr(C, REPO_CONSTANTS[key])
         if proto[key] != want:
@@ -253,21 +284,37 @@ def check_config(cfg: dict) -> None:
         lack = [k for k in REFERENCE_KEYS if k not in ref]
         if lack:
             raise SystemExit(f"campaign reference lacks {lack}")
+        own = [g["name"] for g in cfg["groups"] if "arms" in g]
+        if own:
+            raise SystemExit(f"groups {own} run arms of their own, but the campaign has a reference block: with "
+                             "reference.incumbents the sweep adds to its candidates the incumbents of the online arms "
+                             "(sweep.ONLINE_ARMS) each stream ran, and the reference the oracle stage reruns is chosen "
+                             "among those candidates, so with arms per group two streams could have their reference "
+                             "chosen from different candidate sets")
         both = sorted(set(ref["model_seeds"]) & set(proto["fixed_model_seeds"]))
         if both:
             raise SystemExit(f"reference.model_seeds and protocol.fixed_model_seeds share {both}: the reference "
                              "would be reread on a model seed that selected it (docs/SEED_RULES.md, rule 4)")
     if not isinstance(cfg["operational"].get("timeout_s"), int) or cfg["operational"]["timeout_s"] <= 0:
         raise SystemExit("operational.timeout_s must be a positive integer of seconds")
+    for c, how in (cfg.get("closed_conditions") or {}).items():
+        if c not in OPEN_CONDITIONS:
+            raise SystemExit(f"closed_conditions: {c!r} is not a campaign condition (campaign.OPEN_CONDITIONS: "
+                             f"{', '.join(OPEN_CONDITIONS)})")
+        if not isinstance(how, dict) or how.get("by") not in CLOSED_BY:
+            raise SystemExit(f"closed_conditions.{c}: by must be one of {', '.join(CLOSED_BY)}")
+        if not isinstance(how.get("note"), str) or not how["note"].strip():
+            raise SystemExit(f"closed_conditions.{c}: the note that says what closes it is missing or empty")
 
 
 # --- commands and inventory --------------------------------------------------------------------------
 
 def run_argv(cfg: dict, group: dict, out_dir: Path, workers: int, dry_run: bool = False) -> list[str]:
-    """The ``conf_pipeline.run`` arguments of one group, exactly as the campaign passes them."""
+    """The ``conf_pipeline.run`` arguments of one group, exactly as the campaign passes them: the group's own
+    streams and arms where it names them, the campaign's otherwise."""
     p = cfg["protocol"]
     argv = ["--algos", ",".join(group["algos"]), "--folds", ",".join(group.get("folds", cfg["folds"])),
-            "--arms", ",".join(cfg["arms"]),
+            "--arms", ",".join(group.get("arms", cfg["arms"])),
             "--seed-policy", p["seed_policy"], "--tuner-seeds", ",".join(map(str, group["tuner_seeds"])),
             "--model-seed", str(p["model_seed"]), "--fixed-model-seeds", ",".join(map(str, p["fixed_model_seeds"])),
             "--data-seed", str(p["data_seed"]), "--n-samples", str(p["n_samples"]),
@@ -337,9 +384,15 @@ def sweep_argv(cfg: dict, out_dir: Path, workers: int, dry_run: bool = False) ->
     return argv
 
 
+def oracle_config(cfg: dict) -> dict:
+    """``cfg`` as its oracle stage runs it: ``oracle_static`` is the one arm of the campaign and of every group
+    (the arms a group names of its own are those of the runs stage)."""
+    return {**cfg, "arms": ["oracle_static"], "groups": [{**g, "arms": ["oracle_static"]} for g in cfg["groups"]]}
+
+
 def oracle_argv(cfg: dict, group: dict, out_dir: Path, workers: int, dry_run: bool = False) -> list[str]:
     """The ``conf_pipeline.run`` arguments that rerun the selected reference for one group."""
-    return run_argv({**cfg, "arms": ["oracle_static"]}, group, out_dir, workers, dry_run=dry_run)
+    return run_argv(oracle_config(cfg), {**group, "arms": ["oracle_static"]}, out_dir, workers, dry_run=dry_run)
 
 
 def stage_missing(cfg: dict, out_dir: Path, stage: str) -> list[str]:
@@ -367,7 +420,7 @@ def stage_missing(cfg: dict, out_dir: Path, stage: str) -> list[str]:
         sweep_missing = stage_missing(cfg, out_dir, "sweep")
         if sweep_missing:
             return [f"the sweep stage is not complete ({len(sweep_missing)} missing, first: {sweep_missing[0]})"]
-    inv = inventory(cfg if stage == "runs" else {**cfg, "arms": ["oracle_static"]}, out_dir)
+    inv = inventory(cfg if stage == "runs" else oracle_config(cfg), out_dir)
     from .analysis_support import latest_attempts, seed_key
 
     latest = latest_attempts(C.read_jsonl(out_dir / "runs.jsonl")) if (out_dir / "runs.jsonl").exists() else {}
@@ -389,7 +442,7 @@ def stage_counts(cfg: dict, out_dir: Path, stage: str) -> dict:
         return counts
     from .analysis_support import latest_attempts, seed_key
 
-    inv = inventory(cfg if stage == "runs" else {**cfg, "arms": ["oracle_static"]}, out_dir)
+    inv = inventory(cfg if stage == "runs" else oracle_config(cfg), out_dir)
     latest = latest_attempts(C.read_jsonl(out_dir / "runs.jsonl")) if (out_dir / "runs.jsonl").exists() else {}
     for j in inv["jobs"]:
         row = latest.get((j["algo"], j["fold"], j["arm"], seed_key(j["seed"]), seed_key(j["model_seed"]), j["config_id"]))
@@ -614,8 +667,11 @@ def _print_measurement(ms: dict) -> None:
             print(f"    {a}: resolved, {v['evidence']}")
         else:
             print(f"    {a}: {v['status']}")
-    for c in OPEN_CONDITIONS:
-        print(f"    campaign: open, {c}")
+    for c in ms["conditions"].values():
+        if c["status"] == "closed":
+            print(f"    campaign: closed by {c['by']}, {c['text']} ({c['note']})")
+        else:
+            print(f"    campaign: open, {c['text']}")
 
 
 def _later_stage(cfg: dict, out_dir: Path, workers: int, args) -> None:

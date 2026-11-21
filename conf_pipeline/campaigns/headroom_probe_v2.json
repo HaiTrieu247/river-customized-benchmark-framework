@@ -1,0 +1,96 @@
+{
+  "schema": 1,
+  "name": "headroom_probe_v2",
+  "description": "The cells the thresholds of the headroom rule (headroom.gap, headroom.ceiling) are chosen on, run once before the lock: the generated streams of e3_mechanism_v2 and the ten streams on which e8_factorial runs the mechanism branches, two tuner seeds (two runs of the tuner on one realisation, so that the reading shows how far a cell's gap moves between runs), the two arms of the declared anchor, and every algorithm but the implementation variants (_common.IMPL_VARIANTS), which the contrast readings leave out (analysis_support.run_table). All on data seed 1000, the realisation set aside for choosing (the sweep chooses the static reference of the generated streams on it too); the readings of the evaluation realisations (data seeds 1001 to 1010) do not read it. Read by readings_declared headroom-probe.",
+  "out_dir": "conf_pipeline/out/headroom_probe_v2",
+  "folds": [
+    "scale_drift",
+    "density_drift",
+    "k_drift",
+    "mixed_drift",
+    "static_overlap",
+    "incremental_drift",
+    "evolving",
+    "fd_abrupt_location_overlap_early",
+    "fd_abrupt_location_imbalance_late",
+    "fd_abrupt_scale_overlap_late",
+    "fd_abrupt_scale_imbalance_early",
+    "fd_abrupt_density_overlap_early",
+    "fd_abrupt_density_imbalance_late",
+    "fd_abrupt_count_overlap_late",
+    "fd_abrupt_count_imbalance_early",
+    "fd_stationary_overlap",
+    "fd_stationary_imbalance"
+  ],
+  "arms": [
+    "confstream",
+    "frozen_prefix"
+  ],
+  "groups": [
+    {
+      "name": "selection_realisation",
+      "algos": [
+        "DenStream",
+        "CluStream",
+        "HPStreamStableLabels",
+        "RepStream",
+        "DBSTREAM",
+        "STREAMKMeans",
+        "SOStream",
+        "BIRCH"
+      ],
+      "tuner_seeds": [
+        101,
+        102
+      ]
+    }
+  ],
+  "protocol": {
+    "seed_policy": "split",
+    "model_seed": 201,
+    "fixed_model_seeds": [
+      201
+    ],
+    "data_seed": 1000,
+    "h": 1000,
+    "e_size": 20,
+    "e_test": 10,
+    "freeze_after_window": 20,
+    "n_samples": 100000,
+    "p_reset": 0.01,
+    "half_life_frac": 0.1,
+    "lam": null,
+    "runtime_gate": false,
+    "max_memory_mb": 2048.0,
+    "max_micro_clusters": 10000,
+    "tie_break": "micro_clusters",
+    "log_members": true,
+    "signals": [],
+    "signal_noise": "label",
+    "cmm": true,
+    "score_partition": "snapshot",
+    "stream_scaling": "protocol",
+    "scaling_window": null,
+    "equivalence_margin": 0.05
+  },
+  "locked_to_repo_constants": [],
+  "operational": {
+    "timeout_s": 172800,
+    "workers": 16,
+    "timeout_source": "48 h, twice e3_mechanism.json's projection for its longest job; to be replaced by the measurement of the timeout probe (campaign timeout_probe_v2, phase probe)"
+  },
+  "declared_analysis": {
+    "file": "conf_pipeline/campaigns/declared_v2.json",
+    "sha256": "482c310b7f71050408011710abf1cc3b614bed98e929b3693b21cf601d2cc105"
+  },
+  "closed_conditions": {
+    "two_machines": {
+      "by": "decision",
+      "note": "repeatability is claimed on one machine only (the plan's blocking repeat check compares two runs of the same jobs there); repeatability across machines is not checked and not claimed, and the paper states that as a limitation."
+    },
+    "real_stream_smoke": {
+      "by": "evidence",
+      "note": "the plan's steps 'repeat sample a' and 'repeat sample b' each run 12 jobs: the algorithms CluStream, DBSTREAM and STREAMKMeans on the streams covtype and scale_drift (covtype is real) under the arms default and confstream, with full_v2's protocol in every key but the cap: h 1000, E 20, C 10, 30 000 observations. The plan's blocking step 'repeat check' requires every job ok and identical in the two runs (windows, member logs, shadow logs, lifecycle). This smoke does not cover the campaigns' other algorithms, arms and streams, nor the larger ensemble frozen_prefix_matched builds before the freeze (_common.matched_sizes), which before the lock runs at full length only in the timeout probe (campaign timeout_probe_v2, phase probe)."
+    }
+  }
+}

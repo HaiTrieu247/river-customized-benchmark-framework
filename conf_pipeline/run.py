@@ -1254,9 +1254,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--stream-scaling", default=C.STREAM_SCALING, choices=C.STREAM_SCALING_RULES,
                         help="the scaling rule of the streams, each shared by every model and reading of its run: "
                              "protocol (the default since 2026-11-09: River's StandardScaler(window_size), each point "
-                             "learned then transformed, on every stream but the parameter-drift group, which keeps its "
-                             "coordinates; _common.stream_scaling_of), rolling_standard or none on every stream (none: "
-                             "the supplied coordinates, as out/full)")
+                             "learned then transformed, on every stream but the parameter-drift group and E8's "
+                             "stationary controls, which keep their coordinates; _common.stream_scaling_of), "
+                             "rolling_standard or none on every stream (none: the supplied coordinates, as out/full)")
     parser.add_argument("--scaling-window", type=int, default=C.SCALING_WINDOW,
                         help="the rolling window of --stream-scaling rolling_standard (default: one window h; a "
                              "placeholder)")

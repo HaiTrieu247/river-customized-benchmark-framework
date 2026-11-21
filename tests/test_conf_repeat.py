@@ -174,3 +174,66 @@ def test_the_strict_check_fails_without_members_without_windows_or_on_a_failed_s
     with pytest.raises(SystemExit):
         RP.main(["--a", str(a), "--b", str(b), "--out", str(tmp_path / "rep"), "--strict", "--require-members"])
     RP.main(["--a", str(a), "--b", str(b), "--out", str(tmp_path / "rep2"), "--strict"])
+
+
+def test_the_shadow_members_are_compared_as_the_members_are(tmp_path):
+    ws, members = [_window(1, 0, "aa", 0.1)], [_member(1, 0, "aa", 0.5)]
+
+    def side(name, sha):
+        d = _dir(tmp_path / name, ws, members)
+        (d / "shadow").mkdir()
+        (d / "shadow" / "A__f__seed1__confstream.jsonl").write_text(
+            json.dumps({**_member(1, 5, sha, 0.3), "is_shadow": True}) + "\n")
+        return d
+
+    a = side("a", "ee")
+    (same,) = RP.compare(a, side("b", "ee"))[0].to_dict("records")
+    assert same["identical"] and same["shadow_logged"] and same["shadow_first_divergence_window"] is None
+    jobs, _ = RP.compare(a, side("c", "ff"))
+    (row,) = jobs.to_dict("records")
+    # the trajectory and the members agree: only the shadow member's predictions tell the two runs apart
+    assert row["first_divergence_window"] is None and row["member_first_divergence_window"] is None
+    assert not row["identical"] and row["cause"] == "model or scoring"
+    assert (row["shadow_first_divergence_window"], row["shadow_first_divergence_field"]) == (1, "pred_sha")
+    assert any("shadow window 1" in f for f in RP.strict_failures(jobs))
+
+
+def test_the_strict_check_requires_shadow_logs_of_a_job_run_with_shadow_members_and_of_no_other(tmp_path):
+    def side(name, shadow_size=None, shadow_log=True):
+        d = _split_dir(tmp_path / name, None, None)
+        if shadow_size is not None:
+            summary = json.loads((d / "runs.jsonl").read_text())
+            (d / "runs.jsonl").write_text(json.dumps({**summary, "shadow_size": shadow_size}) + "\n")
+            if shadow_log:
+                (d / "shadow").mkdir()
+                # run creates the log at the start of the job: empty when no member was ever removed
+                (d / "shadow" / "DenStream__f__seedx__default.jsonl").write_text("")
+        return d
+
+    plain, _ = RP.compare(side("a"), side("b"))         # no shadow members and no shadow/ dir: as before
+    assert plain.iloc[0]["shadow_size"] == 0 and not plain.iloc[0]["shadow_logged"] and plain.iloc[0]["identical"]
+    assert RP.strict_failures(plain, require_members=True) == []
+    both, _ = RP.compare(side("c", 10), side("d", 10))
+    assert both.iloc[0]["shadow_logged"] and RP.strict_failures(both, require_members=True) == []
+    lacking, _ = RP.compare(side("e", 10), side("f", 10, shadow_log=False))
+    assert lacking.iloc[0]["identical"] and RP.strict_failures(lacking) == []
+    (failure,) = RP.strict_failures(lacking, require_members=True)
+    assert "shadow logs missing on a side" in failure
+
+
+def test_the_cli_strict_check_fails_on_shadow_rows_that_differ(tmp_path):
+    ws, members = [_window(1, 0, "aa", 0.1)], [_member(1, 0, "aa", 0.5)]
+    for name, sha in (("a", "ee"), ("b", "ee"), ("c", "ff")):
+        d = _dir(tmp_path / name, ws, members)
+        (d / "shadow").mkdir()
+        (d / "shadow" / "A__f__seed1__confstream.jsonl").write_text(
+            json.dumps({**_member(1, 5, sha, 0.3), "is_shadow": True}) + "\n")
+
+    def check(b):
+        return subprocess.run([sys.executable, "-m", "conf_pipeline.repeat", "--a", str(tmp_path / "a"), "--b",
+                               str(tmp_path / b), "--out", str(tmp_path / f"rep_{b}"), "--strict", "--require-members"],
+                              cwd=REPO, capture_output=True, text=True, env={**os.environ, "PYTHONHASHSEED": "0"})
+
+    same, other = check("b"), check("c")
+    assert same.returncode == 0 and "reproduced: 1 jobs identical" in same.stdout, same.stderr
+    assert other.returncode == 1 and "NOT REPRODUCED" in other.stdout and "shadow window 1" in other.stdout

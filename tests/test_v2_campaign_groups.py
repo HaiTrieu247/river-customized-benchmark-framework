@@ -62,3 +62,51 @@ def test_the_sweep_covers_every_group_fold_once():
     cfg = _cfg(reference={"n_points": 2, "sobol_seed": 1, "model_seeds": [301], "incumbents": False})
     s = K.sweep_argv(cfg, Path("x"), 1)
     assert s[s.index("--folds") + 1] == "covtype,scale_drift" and s[s.index("--algos") + 1] == "DBSTREAM"
+
+
+def test_a_group_may_run_a_part_of_the_arms_and_the_inventory_holds_exactly_the_pairs_each_group_runs():
+    cfg = _cfg(arms=["default", "confstream", "frozen_prefix"])
+    cfg["groups"][0]["arms"] = ["default", "confstream"]
+    K.check_config(cfg)
+    inv = K.inventory(cfg, Path("x"))
+    assert {(j["group"], j["arm"]) for j in inv["jobs"]} == {
+        ("real", "default"), ("real", "confstream"),
+        ("synth", "default"), ("synth", "confstream"), ("synth", "frozen_prefix")}
+    assert inv["by_arm"]["frozen_prefix"] == 3                      # the synthetic group's three tuner seeds alone
+    commands = [K.run_argv(cfg, g, Path("x"), 1) for g in cfg["groups"]]
+    assert [a[a.index("--arms") + 1] for a in commands] == ["default,confstream", "default,confstream,frozen_prefix"]
+
+
+def test_a_group_arm_the_campaign_does_not_list_or_a_campaign_arm_no_group_runs_is_refused():
+    cfg = _cfg()
+    cfg["groups"][0]["arms"] = ["confstream", "frozen_prefix"]
+    with pytest.raises(SystemExit, match="group real runs the arm frozen_prefix"):
+        K.check_config(cfg)
+    cfg = _cfg()
+    for g in cfg["groups"]:
+        g["arms"] = ["default"]
+    with pytest.raises(SystemExit, match="no group runs the campaign's arms \\['confstream'\\]") as refused:
+        K.check_config(cfg)
+    assert "group real runs default" in str(refused.value) and "group synth runs default" in str(refused.value)
+    cfg = _cfg()
+    cfg["groups"][1]["arms"] = []
+    with pytest.raises(SystemExit, match="group synth: arms must be a non-empty list"):
+        K.check_config(cfg)
+
+
+def test_a_group_that_lists_an_arm_twice_is_refused_for_that_reason():
+    cfg = _cfg()
+    cfg["groups"][0]["arms"] = ["default", "confstream", "default"]
+    with pytest.raises(SystemExit, match=r"group real lists the arms \['default'\] more than once"):
+        K.check_config(cfg)
+
+
+def test_a_campaign_with_a_reference_may_not_give_a_group_arms_of_its_own():
+    reference = {"n_points": 2, "sobol_seed": 1, "model_seeds": [301], "incumbents": True}
+    K.check_config(_cfg(reference=reference))                       # every group runs every arm: accepted
+    cfg = _cfg(reference=reference)
+    cfg["groups"][1]["arms"] = ["confstream"]
+    with pytest.raises(SystemExit, match=r"groups \['synth'\] run arms of their own, but the campaign has a "
+                                         "reference block") as refused:
+        K.check_config(cfg)
+    assert "incumbents" in str(refused.value) and "chosen from different candidate sets" in str(refused.value)

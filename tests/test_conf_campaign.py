@@ -212,7 +212,7 @@ def test_the_measurement_status_keeps_every_algorithm_and_never_calls_the_campai
     assert not [a for a, v in snap["algorithms"].items() if v["status"] == "open"]
     assert {a for a, v in snap["algorithms"].items() if v["status"] == "resolved"} == {
         "BIRCH", "CluStream", "DBSTREAM", "DenStream", "HPStreamStableLabels"}
-    assert snap["paper_confirmation"] == "not eligible" and snap["reasons"] == list(K.OPEN_CONDITIONS)
+    assert snap["paper_confirmation"] == "not eligible" and snap["reasons"] == list(K.OPEN_CONDITIONS.values())
     m = K.build_manifest(cfg, CONFIG, tmp_path / "out", inv)
     assert m["measurement_status"] == snap
     # the sequential rule, the one before 2026-11-08: the four labelling issues are open again
@@ -249,7 +249,7 @@ def test_a_subclass_inherits_its_river_class_issue_and_an_algorithm_never_audite
     # with the campaign conditions cleared, a not-audited algorithm still keeps the campaign not eligible
     saved = K.OPEN_CONDITIONS
     try:
-        K.OPEN_CONDITIONS = ()
+        K.OPEN_CONDITIONS = {}
         only = {**cfg, "groups": [{"name": "g", "algos": ["SOStream", "KMeans"], "tuner_seeds": [101]}]}
         assert K.measurement_status(only)["paper_confirmation"] == "not eligible"
         clean = {**cfg, "groups": [{"name": "g", "algos": ["SOStream", "HPStreamStableLabels"], "tuner_seeds": [101]}]}
@@ -343,3 +343,51 @@ def test_the_dry_run_prints_the_open_placeholders_and_refuses_a_stale_hash(tmp_p
         with pytest.raises(SystemExit, match="build_v2"):
             K.main(["--config", str(path), "--out-dir", str(tmp_path / "out2"), *extra])
     assert not (tmp_path / "out2").exists()
+
+
+def test_a_config_closes_a_campaign_condition_and_only_the_open_ones_remain_reasons(cfg):
+    note = "the author's decision, stated in the paper"
+    one = {**cfg, "closed_conditions": {"two_machines": {"by": "decision", "note": note}}}
+    K.check_config(one)
+    ms = K.measurement_status(one)
+    assert ms["reasons"] == [K.OPEN_CONDITIONS["real_stream_smoke"], K.OPEN_CONDITIONS["timeout_measured"]]
+    assert list(ms["conditions"]) == ["two_machines", "real_stream_smoke", "timeout_measured"]
+    assert ms["conditions"]["two_machines"] == {"text": K.OPEN_CONDITIONS["two_machines"], "status": "closed",
+                                                "by": "decision", "note": note}
+    assert ms["conditions"]["timeout_measured"] == {"text": K.OPEN_CONDITIONS["timeout_measured"], "status": "open"}
+    assert ms["paper_confirmation"] == "not eligible"
+    # all three closed: an inventory without an open issue is eligible, one with an algorithm never audited is not
+    every = {c: {"by": "evidence", "note": f"what closes {c}"} for c in K.OPEN_CONDITIONS}
+    groups = lambda *algos: [{"name": "g", "algos": list(algos), "tuner_seeds": [101]}]  # noqa: E731
+    clean = {**cfg, "groups": groups("SOStream", "HPStreamStableLabels"), "closed_conditions": every}
+    K.check_config(clean)
+    assert K.measurement_status(clean)["reasons"] == []
+    assert K.measurement_status(clean)["paper_confirmation"] == "eligible on the known measurement issues"
+    unaudited = {**clean, "groups": groups("SOStream", "KMeans")}
+    assert K.measurement_status(unaudited)["paper_confirmation"] == "not eligible"
+
+
+def test_a_config_may_not_close_an_unknown_condition_in_an_unknown_way_or_without_a_note(cfg):
+    for closed, match in (({"two_machine": {"by": "decision", "note": "x"}}, "'two_machine' is not a campaign"),
+                          ({"two_machines": {"by": "vote", "note": "x"}}, "closed_conditions.two_machines: by must"),
+                          ({"two_machines": {"by": "decision", "note": " "}}, "closed_conditions.two_machines: .*note"),
+                          ({"timeout_measured": {"by": "evidence"}}, "closed_conditions.timeout_measured: .*note")):
+        with pytest.raises(SystemExit, match=match):
+            K.check_config({**cfg, "closed_conditions": closed})
+    assert "closed_conditions" not in cfg          # a config without the key is valid and closes nothing
+    K.check_config(cfg)
+    assert {v["status"] for v in K.measurement_status(cfg)["conditions"].values()} == {"open"}
+
+
+def test_the_dry_run_prints_each_campaign_condition_open_or_closed_with_its_note(tmp_path, capsys):
+    # the v2 config with two conditions closed here, whatever the generated file closes
+    cfg = json.loads(V2_E3_CONFIG.read_text(encoding="utf-8"))
+    cfg["closed_conditions"] = {"two_machines": {"by": "decision", "note": "one machine, stated"},
+                                "real_stream_smoke": {"by": "evidence", "note": "the repeat sample"}}
+    path = tmp_path / "closed.json"
+    path.write_text(json.dumps(cfg), encoding="utf-8")
+    K.main(["--config", str(path), "--out-dir", str(tmp_path / "out")])
+    lines = [ln.strip() for ln in capsys.readouterr().out.splitlines() if ln.strip().startswith("campaign: ")]
+    assert lines == [f"campaign: closed by decision, {K.OPEN_CONDITIONS['two_machines']} (one machine, stated)",
+                     f"campaign: closed by evidence, {K.OPEN_CONDITIONS['real_stream_smoke']} (the repeat sample)",
+                     f"campaign: open, {K.OPEN_CONDITIONS['timeout_measured']}"]

@@ -1,20 +1,28 @@
 """Writes the campaign configs and the plan of the v2 full run (spec 2026-11-12, sections 2-6 and 12).
 
     python -m conf_pipeline.campaigns.build_v2          # rewrites conf_pipeline/campaigns/*_v2*.json, v2_all.json
+    python -m conf_pipeline.campaigns.build_v2 --check  # writes nothing; exit 1 if a file on disk is not what it writes
 
 The files are generated so that the stream lists, the seeds and the protocol are stated once.
-``tests/test_v2_campaign_files.py`` checks that the files on disk are what this module writes.
+``tests/test_v2_campaign_files.py`` checks that the files on disk are what this module writes, and so does the
+plan's first step (``--check``), before anything runs. ``--check`` also checks a filled ``TIMEOUT_MEASUREMENT``
+against the dir it names (``measurement_problems``), and refuses a ``TIMEOUT_MEASUREMENT`` left None once
+``DECLARED["placeholders"]`` is empty; nothing else here reads that dir.
 """
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
+import math
 from pathlib import Path
 
 from conf_pipeline import _common as C
 from conf_pipeline import variants as V
 
 HERE = Path(__file__).resolve().parent
+#: What the dir of ``TIMEOUT_MEASUREMENT["from"]`` is relative to, as the paths of the plan are: the repository.
+ROOT = C.REPO_ROOT
 OUT = "conf_pipeline/out"
 #: HPStream is read through its label-stable variant in every v2 run (user's decision, 2026-11-12).
 ALGOS = ["DenStream", "CluStream", "HPStreamStableLabels", "RepStream", "DBSTREAM", "STREAMKMeans", "SOStream",
@@ -26,8 +34,12 @@ REAL_TWINS = list(C.UNSCALED_TWIN_FOLDS_V2)
 SYNTH = list(C.SYNTH_FOLDS)
 SYNTH_TWINS = list(C.SCALED_TWIN_FOLDS)
 MAIN_ARMS = ["default", "scaled_default", "confstream", "frozen_prefix"]
-E3_ARMS = ["frozen_prefix", "frozen_ensemble", "portfolio_renewal", "random_after_prefix", "confstream",
-           "frozen_prefix_matched"]
+E3_ARMS = ["frozen_prefix", "frozen_reinit", "frozen_ensemble", "portfolio_renewal", "random_after_prefix",
+           "confstream", "frozen_prefix_matched"]
+#: The factorial's arms on every stream of its design, and the mechanism branches (those of ``E3_ARMS``, the keys
+#: of ``_common.BRANCH_ARMS``) it runs on a part of the design besides (``e8_mechanism_folds``).
+E8_BASE_ARMS = ["default", "confstream", "frozen_prefix"]
+E8_BRANCH_ARMS = ["frozen_ensemble", "portfolio_renewal", "random_after_prefix"]
 
 PROTOCOL = {
     "seed_policy": "split", "model_seed": 201, "fixed_model_seeds": [201], "data_seed": "per_run",
@@ -37,11 +49,99 @@ PROTOCOL = {
     "tie_break": "micro_clusters", "log_members": True, "signals": [], "signal_noise": "label", "cmm": True,
     "score_partition": "snapshot", "stream_scaling": "protocol", "scaling_window": None, "equivalence_margin": 0.05,
 }
-#: Placeholder until the pre-lock smoke measures a gate-free job (spec section 6.3): 48 h, twice the
-#: projection e3_mechanism.json carries for its longest job.
+#: Placeholder until the timeout probe (campaign timeout_probe_v2, phase probe) measures the jobs the timeout is set
+#: from (``TIMEOUT_MEASUREMENT``): 48 h, twice the projection e3_mechanism.json carries for its longest job.
 OPERATIONAL = {"timeout_s": 172800, "workers": 16,
                "timeout_source": "48 h, twice e3_mechanism.json's projection for its longest job; to be replaced by "
-                                 "the measurement of the pre-lock smoke (spec 2026-11-12, section 6.3)"}
+                                 "the measurement of the timeout probe (campaign timeout_probe_v2, phase probe)"}
+#: The measurement ``OPERATIONAL["timeout_s"]`` is set from, filled in by the author once the timeout probe has
+#: run: ``from`` (the out dir measured), ``longest_s`` (its longest job, in seconds) and ``factor`` (timeout_s is
+#: factor x longest_s, rounded up to an hour). While it is None the campaign condition ``timeout_measured``
+#: stays open (``closed_conditions``).
+TIMEOUT_MEASUREMENT: dict | None = None
+#: The timeout the timeout probe's reading proposes (``conf_pipeline.cost --propose-timeout``) is this many times
+#: the longest job the probe measured, rounded up to an hour: the factor covers the arms, streams and tuner seeds the
+#: probe does not run and the load of a full machine. The author's to change.
+TIMEOUT_FACTOR = 3
+#: The timeout probe's own limit, one week. It measures the jobs ``OPERATIONAL["timeout_s"]`` is set from, so it does
+#: not run under that value: its limit only stops a job that would not finish in a week, and a job it stops is
+#: written ``timeout`` and makes the proposed timeout a lower bound (``conf_pipeline.cost`` says so).
+TIMEOUT_PROBE_LIMIT_S = 7 * 24 * 3600
+#: Words of the placeholder ``OPERATIONAL["timeout_source"]``: once ``TIMEOUT_MEASUREMENT`` is filled in,
+#: ``closed_conditions`` refuses a ``timeout_source`` that still holds them.
+TIMEOUT_PLACEHOLDER_WORDS = "to be replaced"
+
+
+def closed_conditions(built: dict | None = None) -> dict:
+    """The campaign conditions (``campaign.OPEN_CONDITIONS``) every v2 campaign closes: id -> how (``by``) and
+    what closes it (``note``). ``timeout_measured`` is closed once ``TIMEOUT_MEASUREMENT`` is filled in, and
+    refused unless it gives ``OPERATIONAL["timeout_s"]`` (the note states how the timeout was derived and what the
+    factor covers) and ``OPERATIONAL["timeout_source"]`` no longer holds ``TIMEOUT_PLACEHOLDER_WORDS``. ``built``:
+    the campaigns as ``campaigns`` generates them, which it passes once the timeout probe is built; when the
+    measurement names the probe's out dir there, the note also says what the probe runs, read off its config, and
+    otherwise only what the measurement states. The timeout probe runs under
+    a limit of its own (``TIMEOUT_PROBE_LIMIT_S``) and closes ``timeout_measured`` by decision, with a note of its
+    own (``campaigns``). The dir the measurement names is read by ``--check`` alone (``measurement_problems``)."""
+    # a preflight miniature inherits the key with the rest of its campaign's config; its status is not read
+    out = {
+        # the decision of the paper's author of 2026-11-21: repeatability is claimed on one machine only
+        "two_machines": {"by": "decision", "note": (
+            "repeatability is claimed on one machine only (the plan's blocking repeat check compares two runs of "
+            "the same jobs there); repeatability across machines is not checked and not claimed, and the paper "
+            "states that as a limitation.")},
+        # prelock steps of plan(); tests/test_v2_campaign_files.py checks every item the note names against the
+        # generated repeat sample and the plan, and that the timeout probe runs every matched arm a campaign lists
+        "real_stream_smoke": {"by": "evidence", "note": (
+            "the plan's steps 'repeat sample a' and 'repeat sample b' each run 12 jobs: the algorithms CluStream, "
+            "DBSTREAM and STREAMKMeans on the streams covtype and scale_drift (covtype is real) under the arms "
+            "default and confstream, with full_v2's protocol in every key but the cap: "
+            f"h {PROTOCOL['h']}, E {PROTOCOL['e_size']}, C {PROTOCOL['e_test']}, 30 000 observations. The plan's "
+            "blocking step 'repeat check' requires every job ok and identical in the two runs (windows, member "
+            "logs, shadow logs, lifecycle). This smoke does not cover the campaigns' other algorithms, arms and "
+            "streams, nor the larger ensemble frozen_prefix_matched builds before the freeze "
+            "(_common.matched_sizes), which before the lock runs at full length only in the timeout probe "
+            "(campaign timeout_probe_v2, phase probe).")},
+    }
+    m = TIMEOUT_MEASUREMENT
+    if m is not None:
+        # the product rounded to the microsecond first, as in cost.proposed_timeout: 2.2 x 54 000 s is 33 h, not 34
+        derived = math.ceil(round(m["factor"] * m["longest_s"], 6) / 3600) * 3600
+        if derived != OPERATIONAL["timeout_s"]:
+            raise SystemExit(f"TIMEOUT_MEASUREMENT gives timeout_s = {derived} ({m['factor']} x {m['longest_s']} s, "
+                             f"rounded up to an hour), but OPERATIONAL['timeout_s'] is {OPERATIONAL['timeout_s']}: "
+                             f"set OPERATIONAL['timeout_s'] to {derived}, or correct TIMEOUT_MEASUREMENT")
+        if TIMEOUT_PLACEHOLDER_WORDS in OPERATIONAL["timeout_source"]:
+            raise SystemExit(f"TIMEOUT_MEASUREMENT is filled in, but OPERATIONAL['timeout_source'] still holds the "
+                             f"placeholder's words {TIMEOUT_PLACEHOLDER_WORDS!r}: write in "
+                             "OPERATIONAL['timeout_source'] where the timeout comes from (for instance "
+                             f"{m['factor']} x the longest job of {m['from']})")
+        note = (f"timeout_s is {m['factor']} x the longest job of {m['from']} ({m['longest_s']} s), rounded up to an "
+                "hour; the factor covers what the measurement does not hold: the streams, arms and tuner seeds it did "
+                "not run, and the load of a full machine")
+        probe = (built or {}).get("timeout_probe_v2")
+        if probe is not None and ROOT / m["from"] == ROOT / probe["out_dir"]:
+            def listed(what: str, xs) -> str:
+                """``what``, plural for more than one item, then the items of ``xs`` once each: 'the arms a and b'."""
+                xs = [str(x) for x in dict.fromkeys(xs)]
+                return (f"{what}{'s' if len(xs) > 1 else ''} "
+                        + (xs[0] if len(xs) == 1 else ", ".join(xs[:-1]) + " and " + xs[-1]))
+
+            groups = probe["groups"]
+            n_algos = len(dict.fromkeys(a for g in groups for a in g["algos"]))
+            folds = [f for g in groups for f in g.get("folds", probe["folds"])]
+            arms = [a for g in groups for a in g.get("arms", probe["arms"])]
+            seeds = [s for g in groups for s in g["tuner_seeds"]]
+            protocol = ("full_v2's protocol" if probe["protocol"] == built["full_v2"]["protocol"]
+                        else "a protocol other than full_v2's")
+            note += (f", since a probe of a few jobs does not keep every worker busy as a campaign does. {m['from']} "
+                     f"is the out dir of the campaign {probe['name']}, which runs {n_algos} "
+                     f"algorithm{'s' if n_algos > 1 else ''} on {listed('the stream', folds)} under "
+                     f"{listed('the arm', arms)}, with {listed('tuner seed', seeds)} and {protocol}")
+        else:
+            note += " as far as its jobs did not keep every worker busy"
+        out["timeout_measured"] = {"by": "evidence", "note": note}
+    return out
+
 
 #: The analysis declared before the runs (docs/ECML2027_WEAKNESSES_AND_PLAN.md, work package 1): the primary
 #: contrasts of each family, the equivalence margins, the rule that calls a real source informative, the
@@ -142,9 +242,12 @@ HELDOUT_CHOICE_ARGS = ["--lobo",
 REFERENCE = {"n_points": C.SWEEP_N_POINTS, "sobol_seed": 1, "model_seeds": [301], "incumbents": True}
 #: The protocol's own budget (20 members, 10 challengers) is not run again as a budget: on the budget arms
 #: (online, frozen prefix, budget-matched frozen prefix) its jobs are exactly e3_mechanism_v2's, under the same
-#: protocol, seeds and streams, so the quality-cost reading takes that point from e3's dir. The two must then
-#: run on one kind of machine, as the cost axis is process time. tests/test_v2_campaign_files.py checks that
-#: the jobs still match.
+#: protocol, seeds and streams, so the quality-cost reading takes that point from e3's dir. The cost axis is the
+#: elapsed wall time inside the job processes (``wall_s``), which depends on the machine and on the number of
+#: workers that run beside each job, and the budgets run weeks after e3: the two must run on one kind of machine
+#: with one number of workers. The quality-against-cost reading marks each budget whose hours are not comparable
+#: with the protocol's own (``readings_v2.budget_table``, columns ``workers``, ``cpu_model``, ``comparable``).
+#: tests/test_v2_campaign_files.py checks that the jobs still match.
 BASE_BUDGET = "ec20_10"
 RUN_BUDGETS = [t for t in V.EC_GRID if t != BASE_BUDGET]
 
@@ -194,7 +297,8 @@ def _campaign(name, description, real, synth, arms, protocol=None, reference=Non
     cfg = {"schema": 1, "name": name, "description": description, "out_dir": f"{OUT}/{name}",
            "folds": [*real, *synth], "arms": arms, "groups": groups or _groups(real, synth, algos),
            "protocol": {**PROTOCOL, **(protocol or {})}, "locked_to_repo_constants": [],
-           "operational": dict(OPERATIONAL), "declared_analysis": dict(DECLARED_REF)}
+           "operational": dict(OPERATIONAL), "declared_analysis": dict(DECLARED_REF),
+           "closed_conditions": closed_conditions()}
     if reference:
         cfg["reference"] = dict(reference)
     return cfg
@@ -205,6 +309,28 @@ def e8_folds() -> list[str]:
 
     return [*factorial_scenarios(fraction="half"), "stationary_k4", "stationary_k10", "k_drift_same_ids",
             "mixed_drift_same_ids"]
+
+
+def e8_mechanism_folds() -> list[str]:
+    """The streams of e8_factorial that also run the mechanism branches: of the half fraction, the abrupt
+    streams of the difficulties overlap and imbalance (eight: each of the four mechanisms of change once early
+    and once late), then the stationary controls of those two difficulties."""
+    from benchmark.datasets.synthetic.param_drift import factorial_scenarios
+
+    # the half fraction gives each abrupt (mechanism, difficulty) one timing, by the parity of their level indices:
+    # two difficulties of unlike parity see each mechanism of change once early and once late. Four pairs do
+    # (overlap or noise with imbalance or irrelevant); under overlap and noise, say, location and density would only
+    # be seen early and scale and count only late. Under any of the four, the early and the late stream of a
+    # mechanism also differ in difficulty: timing is aliased with the mechanism-by-difficulty interaction (for
+    # location, overlap is early and imbalance late; for scale, the reverse). No reading of the branch contrasts per
+    # mechanism or per timing is declared: report --contrasts pools the ten streams per stream group and over all ten,
+    # with no breakdown by mechanism or by timing. The anchor alone is read by level of each factor, over the 48
+    # factorial streams of e8_folds, and stream by stream on its six stationary controls and two same-identity
+    # variants (readings_v2 factors)
+    pair = ("overlap", "imbalance")
+    drift = [f for f in factorial_scenarios(fraction="half", controls=False)
+             if f.startswith("fd_abrupt_") and f.split("_")[3] in pair]
+    return [*drift, *(f"fd_stationary_{d}" for d in pair)]
 
 
 def campaigns() -> dict[str, dict]:
@@ -225,10 +351,27 @@ def campaigns() -> dict[str, dict]:
     out["signals_v2"] = _campaign(
         "signals_v2", "Review point 4: label-free selection criteria other than the silhouette, on the real streams; "
         "the criterion is chosen leaving one source block out.", REAL, [], list(C.SIGNAL_ARMS))
+    mechanism = e8_mechanism_folds()
     out["e8_factorial"] = _campaign(
         "e8_factorial", "Review point 8: the half-fraction factorial of drift type, mechanism, difficulty and "
-        "timing, its stationary controls and the same-identity variants, ten realisations each.",
-        [], e8_folds(), ["default", "confstream", "frozen_prefix"])
+        "timing, its stationary controls and the same-identity variants, ten realisations each. The default, "
+        "online and frozen-prefix arms run on every stream; the mechanism branches also run on ten of them "
+        "(build_v2.e8_mechanism_folds): the abrupt streams of the difficulties overlap and imbalance, each "
+        "mechanism of change once early and once late, and the stationary controls of those two difficulties. "
+        "Within a mechanism of change the early and the late stream also differ in difficulty (timing is aliased "
+        "with the mechanism-by-difficulty interaction), as under the three other balanced pairs of difficulties; no "
+        "reading of the branch contrasts per mechanism or per timing is declared: report --contrasts pools the ten "
+        "streams per stream group (the eight drift streams; the two controls, whose two source blocks are too few "
+        "for an interval) and over all ten, with no breakdown by mechanism or by timing. readings_v2 factors reads "
+        "online minus frozen-prefix on every stream: by level of each factor over the 48 factorial streams, and "
+        "stream by stream on the six stationary controls and the two same-identity variants, a variant without its "
+        "design (k_drift or mixed_drift, which this campaign does not run).",
+        [], e8_folds(), [*E8_BASE_ARMS, *E8_BRANCH_ARMS],
+        groups=[{"name": "other_streams_three_arms", "algos": ALGOS,
+                 "folds": [f for f in e8_folds() if f not in mechanism], "tuner_seeds": SYNTH_SEEDS,
+                 "arms": list(E8_BASE_ARMS)},
+                {"name": "mechanism_streams_six_arms", "algos": ALGOS, "folds": mechanism,
+                 "tuner_seeds": SYNTH_SEEDS}])
     out["budgets_v2"] = _campaign(
         "budgets_v2", "Review point 10: quality against cost under the ensemble sizes of variants.EC_GRID; runall "
         "overrides e_size, e_test and out_dir per budget. The protocol's own budget (ec20_10) is not run here: "
@@ -251,19 +394,75 @@ def campaigns() -> dict[str, dict]:
     out["full_v2_repeat"] = _campaign(
         "full_v2_repeat", "Repeatability sample and pre-lock smoke: 12 jobs at the protocol's h, E and C on 30 000 "
         "observations, run twice by runall and compared by conf_pipeline.repeat.",
-        ["covtype"], ["scale_drift"], ["default", "confstream"], protocol={"n_samples": 30000},
+        ["covtype"], ["scale_drift"], ["default", "confstream"],
+        # full_v2's protocol in every key but the cap (tests/test_v2_campaign_files.py checks it)
+        protocol={"n_samples": 30000, "shadow_size": 10, "snapshot_eval": True},
         groups=[{"name": "sample", "algos": ["CluStream", "DBSTREAM", "STREAMKMeans"], "tuner_seeds": [101]}])
+    # the two probes (PROBE_STEPS): each run once before the lock for a decision of the author's, never again.
+    # The matched arm's sizes before the freeze on kdd99, whose windows 1-99 are scored (window 0 calibrates)
+    e_m, c_m, _ = C.matched_sizes(STREAM_WINDOWS["kdd99"], PROTOCOL["freeze_after_window"], PROTOCOL["e_size"],
+                                  PROTOCOL["e_test"])
+    out["timeout_probe_v2"] = _campaign(
+        "timeout_probe_v2", "The jobs operational.timeout_s is measured on, run once before the lock: every "
+        "algorithm on kdd99 under full_v2's protocol, one tuner seed, on the arm that tunes throughout (confstream) "
+        "and on frozen_prefix_matched, which evaluates as many models but builds before the freeze the largest "
+        f"ensemble any arm builds ({e_m} members and {c_m} challengers over the {STREAM_WINDOWS['kdd99']} scored "
+        f"windows, against the protocol's {PROTOCOL['e_size']} and {PROTOCOL['e_test']}); the only full-length run "
+        "of that ensemble before the lock. e3_mechanism_v2 and budgets_v2 run frozen_prefix_matched without shadow "
+        "members or snapshot readings: measured with them, its time is on the conservative side for a timeout. The "
+        "timeout proposed is build_v2.TIMEOUT_FACTOR times its longest job, rounded up to an hour.",
+        ["kdd99"], [], ["confstream", "frozen_prefix_matched"], protocol=dict(out["full_v2"]["protocol"]),
+        groups=[{"name": "kdd99_one_tuner_seed", "algos": ALGOS, "tuner_seeds": [101]}])
+    # it measures the jobs the timeout is set from, so it runs under a limit of its own, not under that timeout.
+    # timeout_measured is closed for it by decision with a note that says so: the condition's own reason (the
+    # timeout a projection) is false here. Its manifest's status then reads "eligible on the known measurement
+    # issues"; a probe's status is not read for the paper
+    out["timeout_probe_v2"]["operational"].update(timeout_s=TIMEOUT_PROBE_LIMIT_S, timeout_source=(
+        "one week (build_v2.TIMEOUT_PROBE_LIMIT_S): this probe measures the jobs the other campaigns' timeout is set "
+        "from, so it does not run under that timeout. Its own limit only stops a job that would not finish in a "
+        "week, and a job it stops makes the proposed timeout a lower bound, as conf_pipeline.cost says."))
+    out["timeout_probe_v2"]["closed_conditions"]["timeout_measured"] = {"by": "decision", "note": (
+        "this campaign is the measurement the campaigns' timeout is set from: it runs under a limit of its own of one "
+        f"week ({TIMEOUT_PROBE_LIMIT_S} s, build_v2.TIMEOUT_PROBE_LIMIT_S), not under the campaigns' timeout")}
+    evaluation = f"{SYNTH_SEEDS[0] + C.DATA_SEED_OFFSET} to {SYNTH_SEEDS[-1] + C.DATA_SEED_OFFSET}"
+    out["headroom_probe_v2"] = _campaign(
+        "headroom_probe_v2", "The cells the thresholds of the headroom rule (headroom.gap, headroom.ceiling) are "
+        "chosen on, run once before the lock: the generated streams of e3_mechanism_v2 and the ten streams on which "
+        "e8_factorial runs the mechanism branches, two tuner seeds (two runs of the tuner on one realisation, so "
+        "that the reading shows how far a cell's gap moves between runs), the two arms of the declared anchor, and "
+        "every "
+        "algorithm but the implementation variants (_common.IMPL_VARIANTS), which the contrast readings leave out "
+        f"(analysis_support.run_table). All on data seed {C.SELECTION_DATA_SEED}, the realisation set aside for "
+        "choosing (the sweep chooses the static reference of the generated streams on it too); the readings of the "
+        f"evaluation realisations (data seeds {evaluation}) do not read it. Read by readings_declared headroom-probe.",
+        [], [*SYNTH, *mechanism], list(DECLARED["headroom"]["anchor"]), protocol={"data_seed": C.SELECTION_DATA_SEED},
+        groups=[{"name": "selection_realisation", "algos": [a for a in ALGOS if a not in C.IMPL_VARIANTS],
+                 "tuner_seeds": [101, 102]}])
+    if TIMEOUT_MEASUREMENT is not None:
+        # the note that closes timeout_measured by evidence, made again now that the timeout probe is built, so that
+        # it says what the probe runs when the measurement names the probe's dir (closed_conditions)
+        closed = closed_conditions(out)["timeout_measured"]
+        for c in out.values():
+            if c["closed_conditions"]["timeout_measured"]["by"] == "evidence":
+                c["closed_conditions"]["timeout_measured"] = dict(closed)
     return out
 
 
 #: The preflight: every campaign in miniature, first, every job required ok. A campaign never retries a
 #: failed job and refuses to resume after a code change, so a crash must be found before the long runs.
 PREFLIGHT_PROTOCOL = {"n_samples": 3000, "h": 300, "e_size": 4, "e_test": 2, "freeze_after_window": 3}
-#: The tuner seeds of a preflight miniature: one, except for ``e3_mechanism_v2``, whose contrast report splits the
-#: replicates of a cell into two halves (filter / read) under the declared ``headroom.split``: with one seed there
-#: is nothing to read, so its miniature runs two.
+#: The campaigns the preflight runs no miniature of: the repeat sample, itself a trial before the lock, and the
+#: two probes, measurements made once at the protocol's size (``PROBE_STEPS``) that a miniature would not make.
+NO_MINIATURE = ("full_v2_repeat", "timeout_probe_v2", "headroom_probe_v2")
+#: The campaigns that run the mechanism branches, by the short name their steps carry: the plan reads their paired
+#: contrasts (``report --contrasts``) once on the miniature before the lock (``preflight <name> contrasts``) and
+#: once on the runs (``<name> contrasts``). full_v2's contrasts are read on its runs only.
+CONTRAST_CAMPAIGNS = {"e3_mechanism_v2": "e3", "e8_factorial": "e8"}
+#: The tuner seeds of a preflight miniature: one, except for the campaigns of ``CONTRAST_CAMPAIGNS``, whose
+#: contrast report splits the replicates of a cell into two halves (filter / read) under the declared
+#: ``headroom.split``: with one seed there is nothing to read, so their miniatures run two.
 PREFLIGHT_SEEDS = [101]
-PREFLIGHT_SEEDS_E3 = [101, 102]
+PREFLIGHT_SEEDS_SPLIT = [101, 102]
 PREFLIGHT_FOLDS = ("covtype", "covtype_raw", "scale_drift", "scale_drift_std")
 #: The mechanism miniature reads one stream more: the interval of the declared headroom reading redraws source
 #: blocks and needs three of them (analysis_support.crossfit_groups), where the two streams above give two.
@@ -279,16 +478,48 @@ PREFLIGHT_REFERENCE_ARGS = ["--exploratory", "--from-window",
 
 
 def preflight_override(name: str, cfg: dict) -> dict:
-    wanted = PREFLIGHT_FOLDS_E3 if name == "e3_mechanism_v2" else PREFLIGHT_FOLDS
-    folds = [f for f in cfg["folds"] if f in wanted] or cfg["folds"][:2]
+    if name == "e8_factorial":
+        # what its contrast report reads: two streams the mechanism branches run on and the stationary control of
+        # the first one's difficulty, three source blocks, so that the interval over blocks is computed
+        mechanism = e8_mechanism_folds()
+        difficulty = mechanism[0].split("_")[3]          # fd_<type>_<mechanism>_<difficulty>_<timing>
+        folds = [*mechanism[:2], f"fd_stationary_{difficulty}"]
+    else:
+        wanted = PREFLIGHT_FOLDS_E3 if name == "e3_mechanism_v2" else PREFLIGHT_FOLDS
+        folds = [f for f in cfg["folds"] if f in wanted] or cfg["folds"][:2]
     algos = list(dict.fromkeys(a for g in cfg["groups"] for a in g["algos"]))
     over = {"name": f"preflight_{name}", "out_dir": f"{OUT}/_preflight/{name}", "folds": folds,
-            "groups": [{"name": "preflight", "algos": algos, "tuner_seeds": list(PREFLIGHT_SEEDS_E3 if name == "e3_mechanism_v2" else PREFLIGHT_SEEDS)}],
+            "groups": [{"name": "preflight", "algos": algos,
+                        "tuner_seeds": list(PREFLIGHT_SEEDS_SPLIT if name in CONTRAST_CAMPAIGNS else PREFLIGHT_SEEDS)}],
             "protocol": dict(PREFLIGHT_PROTOCOL),
-            "operational": {"timeout_s": 1800, "workers": 16, "timeout_source": "preflight: a miniature"}}
+            # each job of the two BIRCH miniatures (fidelity_v2_birch_global5, _global20) took about 750 s on
+            # 2026-11-20, and a miniature requires every job ok: an hour leaves them almost five times that
+            "operational": {"timeout_s": 3600, "workers": 16, "timeout_source": "preflight: a miniature"}}
+    if name == "e8_factorial":
+        # the campaign's layout in miniature, so that the trial reads it before the lock, its groups in the campaign's
+        # order: the first stream of the group that runs arms of its own, with those arms, then the streams above with
+        # every arm, a group that adds arms to the run manifest the first one wrote
+        own = next(g for g in cfg["groups"] if "arms" in g)
+        group = {k: v for k, v in over["groups"][0].items() if k != "name"}
+        over["folds"] = [*folds, own["folds"][0]]
+        over["groups"] = [{"name": "preflight_own_arms", **group, "folds": own["folds"][:1], "arms": list(own["arms"])},
+                          {"name": "preflight_every_arm", **group, "folds": folds}]
     if "reference" in cfg:
         over["reference"] = {"n_points": 2}
     return over
+
+
+def contrast_args(name: str, folds) -> list[str]:
+    """The arguments of the paired contrasts (``report --contrasts``) of campaign ``name`` on a dir of the streams
+    ``folds``: the declared rule (``CONTRAST_ARGS``) and, for e8_factorial, the restriction to the streams of
+    ``e8_mechanism_folds`` among ``folds``. On those every arm ran, so the anchor contrast and the branch contrasts
+    that decompose it stand on the same cells and one ceiling rule applies to every cell; the anchor on every stream
+    of the campaign is ``readings_v2 factors``, by level of each factor on the factorial streams and stream by stream
+    on the stationary controls and the same-identity variants. The run's step and the trial on the miniature both
+    take their arguments from here, the trial with the mechanism streams its miniature holds."""
+    if name != "e8_factorial":
+        return list(CONTRAST_ARGS)
+    return ["--folds", ",".join(f for f in e8_mechanism_folds() if f in folds), *CONTRAST_ARGS]
 
 
 #: The campaigns that rerun part of full_v2 with one constructor value pinned (review point 9). The reader of a
@@ -305,8 +536,12 @@ def variant_args(base: str, variant: str) -> list[str]:
 #: on its miniature (preflight) and once on its runs.
 FAMILY_CAMPAIGNS = tuple(dict.fromkeys(fam["campaign"] for fam in DECLARED["families"]))
 #: A step whose name starts with one of these belongs to the phase run before the code is locked (runall.PRELOCK):
-#: the preflight, the reference of the sources, the repeat sample and its check.
-PRELOCK_STEPS = ("preflight ", "label reach", "repeat ")
+#: the checks of the campaign files and of the real streams, the preflight, the reference of the sources, the
+#: repeat sample and its check.
+PRELOCK_STEPS = ("precheck ", "preflight ", "label reach", "repeat ")
+#: A step whose name starts with one of these belongs to the phase of the measurements made once, before the lock,
+#: for a decision of the author's, and never made again (runall.PROBE): the timeout probe and the headroom probe.
+PROBE_STEPS = ("timeout probe ", "headroom probe ")
 
 
 def primary_preflight_name(campaign: str) -> str:
@@ -318,9 +553,30 @@ def primary_preflight_name(campaign: str) -> str:
 
 def plan() -> dict:
     cfg = lambda n: f"conf_pipeline/campaigns/{n}.json"  # noqa: E731
-    steps = []
+    state = f"{OUT}/_runall/v2_all"
+    # every command step names the out dirs it reads (``reads``): the dirs of the campaign stages whose results it
+    # opens, none for a command that reads no campaign's results
+    steps = [
+        # blocking, first: a decision edited here and not regenerated would otherwise run, consistently, under the
+        # campaign files of the previous one. Run at every execution (always), whatever --phase and --only select:
+        # it compares the files every other step is built from with what this module writes, and a hand edit of a
+        # file, or an edit of this module not followed by a regeneration, can make them differ at any time; once
+        # TIMEOUT_MEASUREMENT is filled in it also reads the manifest and the run rows of the dir the measurement
+        # names (measurement_problems), and once DECLARED lists no placeholder it stops while TIMEOUT_MEASUREMENT is
+        # None (every campaign but the timeout probe would record timeout_measured as open). It takes under a second.
+        # Not the data check: it reads about a million observations
+        {"name": "precheck campaign files", "module": "conf_pipeline.campaigns.build_v2", "args": ["--check"],
+         "reads": [], "always": True},
+        # blocking: every real stream loads as a run loads it and reaches the last window STREAM_WINDOWS states
+        # (which decides the streams of a freeze point and how the readings count windows); the digests are kept
+        # in the plan's state dir, where the release compares them with those the runs record
+        {"name": "precheck data of the real streams", "module": "conf_pipeline.data_check",
+         "args": ["--folds", ",".join(REAL), "--n-samples", str(PROTOCOL["n_samples"]), "--h", str(PROTOCOL["h"]),
+                  "--expect", ",".join(f"{f}={STREAM_WINDOWS[f]}" for f in REAL),
+                  "--out", f"{state}/data_check.json"], "reads": []},
+    ]
     for name, c in campaigns().items():
-        if name == "full_v2_repeat":
+        if name in NO_MINIATURE:
             continue
         for stage in (("runs", "sweep", "oracle") if "reference" in c else ("runs",)):
             steps.append({"name": f"preflight {name} {stage}", "campaign": cfg(name), "stage": stage,
@@ -331,33 +587,44 @@ def plan() -> dict:
             # with the very arguments of their real steps, so that a crash or a refusal is found before the lock
             mini = f"{OUT}/_preflight/full_v2"
             steps += [{"name": "preflight equivalence", "module": "conf_pipeline.followup",
-                       "args": ["equivalence", "--out-dir", mini, *EQUIVALENCE_ARGS]},
+                       "args": ["equivalence", "--out-dir", mini, *EQUIVALENCE_ARGS], "reads": [mini]},
                       {"name": "preflight held-out choice", "module": "conf_pipeline.selection",
-                       "args": ["--out-dir", mini, *HELDOUT_CHOICE_ARGS]},
+                       "args": ["--out-dir", mini, *HELDOUT_CHOICE_ARGS], "reads": [mini]},
                       # the sweep and its windows exist by now: the three stages of the miniature ran above
                       {"name": "preflight static reference on blocks", "module": "conf_pipeline.readings_declared",
-                       "args": ["reference", "--out-dir", mini, *PREFLIGHT_REFERENCE_ARGS]},
+                       "args": ["reference", "--out-dir", mini, *PREFLIGHT_REFERENCE_ARGS], "reads": [mini]},
                       # the same reading as the real step runs it: the check against the declared file and
                       # the declared values. The declared region starts after the miniature's last window, so
                       # the blocked constructions have no cell here: the step answers for the declared path alone
                       {"name": "preflight static reference (declared path)", "module": "conf_pipeline.readings_declared",
-                       "args": ["reference", "--out-dir", mini]}]
+                       "args": ["reference", "--out-dir", mini], "reads": [mini]},
+                      # the two readings of the main run, with the arguments of their real steps: the miniature
+                      # runs full_v2's protocol, whose snapshot readings and member and lifecycle logs they read
+                      {"name": "preflight challenger timing audit", "module": "conf_pipeline.followup",
+                       "args": ["post-freeze", "--out-dir", mini, "--workers", "{workers}", "--strict"],
+                       "reads": [mini]},
+                      {"name": "preflight partition identity", "module": "conf_pipeline.identity_audit",
+                       "args": ["--read-run", mini], "reads": [mini]}]
         if name in VARIANT_CAMPAIGNS:
             # blocking: the reader of a variant dir runs once on each miniature beside full_v2's (made above)
             steps.append({"name": f"preflight {name} beside full_v2", "module": "conf_pipeline.readings_v2",
-                          "args": variant_args(f"{OUT}/_preflight/full_v2", f"{OUT}/_preflight/{name}")})
+                          "args": variant_args(f"{OUT}/_preflight/full_v2", f"{OUT}/_preflight/{name}"),
+                          "reads": [f"{OUT}/_preflight/full_v2", f"{OUT}/_preflight/{name}"]})
         if name in FAMILY_CAMPAIGNS:
             # blocking: the declared reading runs once on the miniature of every campaign a declared family names,
             # before the lock, so that a crash of it is found now; the miniature's dir is named after its
             # campaign, which is how the reading matches the family (readings_declared.families_of)
             steps.append({"name": primary_preflight_name(name), "module": "conf_pipeline.readings_declared",
-                          "args": ["primary", "--out-dir", f"{OUT}/_preflight/{name}"]})
-        if name == "e3_mechanism_v2":
+                          "args": ["primary", "--out-dir", f"{OUT}/_preflight/{name}"],
+                          "reads": [f"{OUT}/_preflight/{name}"]})
+        if name in CONTRAST_CAMPAIGNS:
             # blocking: the contrast report checks the headroom rule against the declared file and runs it once on
             # the miniature, which has two tuner seeds so that the split reads a filtering half and a reading half
             # (half_windows, the two directions of the declared split, each aggregated apart, and their mean)
-            steps.append({"name": "preflight e3 contrasts", "module": "conf_pipeline.report",
-                          "args": ["--out-dir", f"{OUT}/_preflight/e3_mechanism_v2", *CONTRAST_ARGS]})
+            steps.append({"name": f"preflight {CONTRAST_CAMPAIGNS[name]} contrasts", "module": "conf_pipeline.report",
+                          "args": ["--out-dir", f"{OUT}/_preflight/{name}",
+                                   *contrast_args(name, preflight_override(name, c)["folds"])],
+                          "reads": [f"{OUT}/_preflight/{name}"]})
     # blocking, before the lock: the k-means reference of every real stream under the protocol's h, cap and
     # scaling, written where robustness and the declared reading of the sources look. The file is not a
     # campaign result (campaign.guard_out_dir does not count it), so full_v2's campaign still starts in this dir.
@@ -367,80 +634,95 @@ def plan() -> dict:
                   "--stream-scaling", PROTOCOL["stream_scaling"],
                   *(["--scaling-window", str(PROTOCOL["scaling_window"])] if PROTOCOL["scaling_window"] is not None
                     else []),
-                  "--out-dir", f"{OUT}/full_v2", "--workers", "{workers}", "--fresh-on-code-change"]},
+                  "--out-dir", f"{OUT}/full_v2", "--workers", "{workers}", "--fresh-on-code-change"],
+         # it reads the streams, and in full_v2's dir only the file it writes there: no campaign's results
+         "reads": []},
         # blocking, before the lock: the table informative_source.min_ari is decided from, read on the real
         # streams themselves; exploratory because no campaign has made the dir yet
         {"name": "label reach by source block (pre-lock)", "module": "conf_pipeline.readings_declared",
-         "args": ["sources", "--out-dir", f"{OUT}/full_v2", "--exploratory"]},
+         "args": ["sources", "--out-dir", f"{OUT}/full_v2", "--exploratory"], "reads": [f"{OUT}/full_v2"]},
     ]
     for side in ("a", "b"):
         steps.append({"name": f"repeat sample {side}", "campaign": cfg("full_v2_repeat"), "stage": "runs",
                       "config_name": f"full_v2_repeat_{side}", "override": {"out_dir": f"{OUT}/full_v2_repeat_{side}"}})
     steps.append({"name": "repeat check", "module": "conf_pipeline.repeat",
                   "args": ["--a", f"{OUT}/full_v2_repeat_a", "--b", f"{OUT}/full_v2_repeat_b", "--strict",
-                           "--require-members"]})
+                           "--require-members"],
+                  "reads": [f"{OUT}/full_v2_repeat_a", f"{OUT}/full_v2_repeat_b"]})
+    # phase probe, run once with --phase probe; neither reading blocks: each informs a value and decides nothing.
+    # The author sets OPERATIONAL["timeout_s"] and TIMEOUT_MEASUREMENT from what the first one prints
+    probe = f"{OUT}/timeout_probe_v2"
+    steps += [
+        {"name": "timeout probe runs", "campaign": cfg("timeout_probe_v2"), "stage": "runs"},
+        # --timeout: the jobs projected past the timeout the other campaigns run under. Without it the reading takes
+        # the probe's own limit of a week from its config and lists no job by construction: a job past that limit
+        # is stopped, and a job that did not finish is no measurement
+        {"name": "timeout probe reading", "module": "conf_pipeline.cost", "blocking": False,
+         "args": ["--from", probe, "--campaign", cfg("timeout_probe_v2"), "--stat", "max",
+                  "--timeout", str(OPERATIONAL["timeout_s"]),
+                  "--propose-timeout", str(TIMEOUT_FACTOR), "--out", f"{probe}/report/cost.csv"],
+         "reads": [probe]},
+        {"name": "headroom probe runs", "campaign": cfg("headroom_probe_v2"), "stage": "runs"},
+        # --exploratory: the probe is made under the declared file as it stands before the author decides the two
+        # thresholds, so after the decision its dir no longer names the file on disk, and the release's rebuild.sh
+        # reruns every reading of the plan. The reading still takes the anchor, the metric and the declared pair
+        # from the file on disk, and says under which file the dir was made
+        {"name": "headroom probe reading", "module": "conf_pipeline.readings_declared", "blocking": False,
+         "args": ["headroom-probe", "--out-dir", f"{OUT}/headroom_probe_v2", "--exploratory"],
+         "reads": [f"{OUT}/headroom_probe_v2"]},
+    ]
+    # phase run: each campaign's stages, then the readings they complete. A command step stands right after the
+    # last campaign stage it reads (``reads``), so that a run cut short still leaves the tables of every campaign
+    # that finished; the campaigns the paper rests on most run first (full_v2, the mechanism campaign, the
+    # factorial, the freeze points) and the budgets last. The readings of a campaign close with those the declared
+    # analysis names on it (``declared_readings``). No reading but the timing audit blocks; each can be rerun
+    full, e3, e8 = f"{OUT}/full_v2", f"{OUT}/e3_mechanism_v2", f"{OUT}/e8_factorial"
+
+    def declared_readings(name: str) -> list[dict]:
+        """The readings of campaign ``name``'s dir that the declared analysis names: the primary contrasts declared
+        before the runs when a family names the campaign (``FAMILY_CAMPAIGNS``), the paired contrasts when it runs
+        the mechanism branches (``CONTRAST_CAMPAIGNS``)."""
+        d, out = f"{OUT}/{name}", []
+        if name in FAMILY_CAMPAIGNS:
+            out.append({"name": f"primary contrasts ({name})", "module": "conf_pipeline.readings_declared",
+                        "blocking": False, "args": ["primary", "--out-dir", d], "reads": [d]})
+        if name in CONTRAST_CAMPAIGNS:
+            out.append({"name": f"{CONTRAST_CAMPAIGNS[name]} contrasts", "module": "conf_pipeline.report",
+                        "blocking": False, "args": ["--out-dir", d, *contrast_args(name, campaigns()[name]["folds"])],
+                        "reads": [d]})
+        return out
+
     steps.append({"name": "full_v2 runs", "campaign": cfg("full_v2"), "stage": "runs"})
-    # blocking: a challenger scored on a window it had learned would void every later stage (spec 12.1)
+    # blocking: a challenger scored on a window it had learned would void every later stage (spec 12.1); tried on
+    # full_v2's miniature before the lock (preflight challenger timing audit)
     steps.append({"name": "challenger timing audit", "module": "conf_pipeline.followup",
-                  "args": ["post-freeze", "--out-dir", f"{OUT}/full_v2", "--workers", "{workers}", "--strict"]})
+                  "args": ["post-freeze", "--out-dir", full, "--workers", "{workers}", "--strict"], "reads": [full]})
+    # not blocking: the reading has no pass criterion (it writes descriptive tables), so blocking it would only ever
+    # catch a crash, and a crash is looked for before the lock by its blocking trial on the miniature (preflight
+    # partition identity). A crash of this step is recorded, does not stop the plan, and the step can be run again
     steps.append({"name": "partition identity on the run", "module": "conf_pipeline.identity_audit",
                   "blocking": False,
-                  "args": ["--read-run", f"{OUT}/full_v2"]})
+                  "args": ["--read-run", full], "reads": [full]})
     steps.append({"name": "full_v2 sweep", "campaign": cfg("full_v2"), "stage": "sweep"})
     steps.append({"name": "full_v2 oracle", "campaign": cfg("full_v2"), "stage": "oracle"})
-    for name in ("e3_mechanism_v2", "full_v2_prefix", "fidelity_v2_birch_global5", "fidelity_v2_birch_global20",
-                 "fidelity_v2_hpstream_init2000", "signals_v2"):
-        steps.append({"name": f"{name} runs", "campaign": cfg(name), "stage": "runs"})
-    for tag in RUN_BUDGETS:
-        steps.append({"name": f"budgets_v2 {tag}", "campaign": cfg("budgets_v2"), "stage": "runs",
-                      "config_name": f"budgets_v2_{tag}",
-                      "override": {"name": f"budgets_v2_{tag}", "out_dir": f"{OUT}/budgets_v2_{tag}",
-                                   "protocol": dict(V.EC_GRID[tag])}})
-    for k in FREEZE_POINTS:
-        folds = freeze_folds(k)
-        steps.append({"name": f"freeze_v2 k{k}", "campaign": cfg("freeze_v2"), "stage": "runs",
-                      "config_name": f"freeze_v2_k{k}",
-                      "override": {"name": f"freeze_v2_k{k}", "out_dir": freeze_dir(k), "folds": folds,
-                                   "groups": _groups([f for f in REAL if f in folds], [f for f in SYNTH if f in folds]),
-                                   "protocol": {"freeze_after_window": k}}})
-    steps.append({"name": "e8_factorial runs", "campaign": cfg("e8_factorial"), "stage": "runs"})
-    # readings of the finished runs that the framework already has; none blocks, each can be rerun
+    # readings of the finished runs that the framework already has
     for sub, extra in (("survivors", []), ("lagged-validity", []), ("equivalence", EQUIVALENCE_ARGS)):
         steps.append({"name": f"full_v2 {sub}", "module": "conf_pipeline.followup", "blocking": False,
-                      "args": [sub, "--out-dir", f"{OUT}/full_v2", *extra]})
-    # E8's recovery after drift (needs the static reference: the drift streams of full_v2 have one) and E3's
-    # check that the branches share the online arm's prefix
+                      "args": [sub, "--out-dir", full, *extra], "reads": [full]})
+    # E8's recovery after drift (needs the static reference: the drift streams of full_v2 have one)
     steps.append({"name": "full_v2 recovery", "module": "conf_pipeline.followup", "blocking": False,
-                  "args": ["recovery", "--out-dir", f"{OUT}/full_v2"]})
-    steps.append({"name": "e3 prefix identity", "module": "conf_pipeline.followup", "blocking": False,
-                  "args": ["prefix-identity", "--out-dir", f"{OUT}/e3_mechanism_v2"]})
-    # the primary contrasts declared before the runs, one reading per campaign a family names
-    for campaign_name in FAMILY_CAMPAIGNS:
-        steps.append({"name": f"primary contrasts ({campaign_name})", "module": "conf_pipeline.readings_declared",
-                      "blocking": False, "args": ["primary", "--out-dir", f"{OUT}/{campaign_name}"]})
+                  "args": ["recovery", "--out-dir", full], "reads": [full]})
     # which real source blocks the declared rule calls informative, read under the declared file
     steps.append({"name": "informative sources", "module": "conf_pipeline.readings_declared", "blocking": False,
-                  "args": ["sources", "--out-dir", f"{OUT}/full_v2"]})
+                  "args": ["sources", "--out-dir", full], "reads": [full]})
     # the static reference of the real streams picked on every other block of windows and read on the rest
     steps.append({"name": "static reference on blocks", "module": "conf_pipeline.readings_declared",
-                  "blocking": False, "args": ["reference", "--out-dir", f"{OUT}/full_v2"]})
-    # the readings written for the review's open points (conf_pipeline.readings_v2)
-    for name, args in (("replay on common windows", ["replay", "--out-dir", f"{OUT}/full_v2"]),
-                       ("three scalings", ["scaling", "--rolling", f"{OUT}/full_v2", "--prefix", f"{OUT}/full_v2_prefix"]),
-                       ("criterion choice", ["criterion", "--silhouette", f"{OUT}/full_v2",
-                                             "--signals", f"{OUT}/signals_v2"]),
-                       ("factor effects", ["factors", "--out-dir", f"{OUT}/e8_factorial"]),
-                       ("freeze points", ["freeze", "--online", f"{OUT}/e3_mechanism_v2", "--dirs",
-                                          *[f"{k}={freeze_dir(k)}"
-                                            for k in sorted([*FREEZE_POINTS, C.FREEZE_AFTER_WINDOW])],
-                                          "--out", f"{OUT}/e3_mechanism_v2"])):
-        steps.append({"name": name, "module": "conf_pipeline.readings_v2", "blocking": False, "args": args})
-    # each fidelity variant beside the protocol's runs of full_v2: the same algorithm, stream, arm and seeds
-    for name in VARIANT_CAMPAIGNS:
-        steps.append({"name": f"{name} beside full_v2", "module": "conf_pipeline.readings_v2", "blocking": False,
-                      "args": variant_args(f"{OUT}/full_v2", f"{OUT}/{name}")})
-    # the reports the paper's tables and figures are read from; none blocks, each can be rerun
-    full = f"{OUT}/full_v2"
+                  "blocking": False, "args": ["reference", "--out-dir", full], "reads": [full]})
+    # the readings written for the review's open points (conf_pipeline.readings_v2): this one, and below each other
+    # one after the last campaign it reads
+    steps.append({"name": "replay on common windows", "module": "conf_pipeline.readings_v2", "blocking": False,
+                  "args": ["replay", "--out-dir", full], "reads": [full]})
+    # the reports the paper's tables and figures are read from
     for name, module, args in (
             ("full_v2 report", "conf_pipeline.report", ["--out-dir", full]),
             ("full_v2 contrasts", "conf_pipeline.report", ["--out-dir", full, *CONTRAST_ARGS]),
@@ -449,20 +731,108 @@ def plan() -> dict:
             ("full_v2 robustness", "conf_pipeline.robustness", ["--out-dir", full]),
             ("full_v2 selection", "conf_pipeline.selection", ["--out-dir", full]),
             ("full_v2 held-out choice", "conf_pipeline.selection", ["--out-dir", full, *HELDOUT_CHOICE_ARGS]),
-            ("full_v2 figure data", "conf_pipeline.followup", ["figure", "--out-dir", full]),
-            ("e3 contrasts", "conf_pipeline.report",
-             ["--out-dir", f"{OUT}/e3_mechanism_v2", *CONTRAST_ARGS]),
-            ("quality against cost", "conf_pipeline.readings_v2",
-             ["budgets", "--dirs", *[f"{tag}={budget_dir(tag)}" for tag in V.EC_GRID],
-              "--out", f"{OUT}/e3_mechanism_v2"])):
-        steps.append({"name": name, "module": module, "blocking": False, "args": args})
-    # last: the immutable release of every out dir above (refused on a tree with uncommitted changes)
+            ("full_v2 figure data", "conf_pipeline.followup", ["figure", "--out-dir", full])):
+        steps.append({"name": name, "module": module, "blocking": False, "args": args, "reads": [full]})
+    steps += declared_readings("full_v2")
+    steps.append({"name": "e3_mechanism_v2 runs", "campaign": cfg("e3_mechanism_v2"), "stage": "runs"})
+    # E3's check that the branches share the online arm's prefix
+    steps.append({"name": "e3 prefix identity", "module": "conf_pipeline.followup", "blocking": False,
+                  "args": ["prefix-identity", "--out-dir", e3], "reads": [e3]})
+    steps += declared_readings("e3_mechanism_v2")
+    steps.append({"name": "e8_factorial runs", "campaign": cfg("e8_factorial"), "stage": "runs"})
+    steps.append({"name": "factor effects", "module": "conf_pipeline.readings_v2", "blocking": False,
+                  "args": ["factors", "--out-dir", e8], "reads": [e8]})
+    steps += declared_readings("e8_factorial")
+    for k in FREEZE_POINTS:
+        folds = freeze_folds(k)
+        steps.append({"name": f"freeze_v2 k{k}", "campaign": cfg("freeze_v2"), "stage": "runs",
+                      "config_name": f"freeze_v2_k{k}",
+                      "override": {"name": f"freeze_v2_k{k}", "out_dir": freeze_dir(k), "folds": folds,
+                                   "groups": _groups([f for f in REAL if f in folds], [f for f in SYNTH if f in folds]),
+                                   "protocol": {"freeze_after_window": k}}})
+    # every freeze point beside e3_mechanism_v2's online arm; the protocol's window 20 is e3's own frozen arm
+    steps.append({"name": "freeze points", "module": "conf_pipeline.readings_v2", "blocking": False,
+                  "args": ["freeze", "--online", e3, "--dirs",
+                           *[f"{k}={freeze_dir(k)}" for k in sorted([*FREEZE_POINTS, C.FREEZE_AFTER_WINDOW])],
+                           "--out", e3],
+                  "reads": [e3, *(freeze_dir(k) for k in FREEZE_POINTS)]})
+    # the campaigns read beside full_v2: the scalings and the criteria of review point 4, then each fidelity
+    # variant beside the protocol's runs (the same algorithm, stream, arm and seeds)
+    for name, reading, args in (
+            ("full_v2_prefix", "three scalings", ["scaling", "--rolling", full, "--prefix", f"{OUT}/full_v2_prefix"]),
+            ("signals_v2", "criterion choice", ["criterion", "--silhouette", full, "--signals", f"{OUT}/signals_v2"]),
+            *((v, f"{v} beside full_v2", variant_args(full, f"{OUT}/{v}")) for v in VARIANT_CAMPAIGNS)):
+        steps.append({"name": f"{name} runs", "campaign": cfg(name), "stage": "runs"})
+        steps.append({"name": reading, "module": "conf_pipeline.readings_v2", "blocking": False, "args": args,
+                      "reads": [full, f"{OUT}/{name}"]})
+        steps += declared_readings(name)
+    for tag in RUN_BUDGETS:
+        steps.append({"name": f"budgets_v2 {tag}", "campaign": cfg("budgets_v2"), "stage": "runs",
+                      "config_name": f"budgets_v2_{tag}",
+                      "override": {"name": f"budgets_v2_{tag}", "out_dir": f"{OUT}/budgets_v2_{tag}",
+                                   "protocol": dict(V.EC_GRID[tag])}})
+    # the protocol's own budget is read from e3's dir (BASE_BUDGET)
+    steps.append({"name": "quality against cost", "module": "conf_pipeline.readings_v2", "blocking": False,
+                  "args": ["budgets", "--dirs", *[f"{tag}={budget_dir(tag)}" for tag in V.EC_GRID], "--out", e3],
+                  "reads": [budget_dir(tag) for tag in V.EC_GRID]})
+    # last: the immutable release of every out dir above (refused on a tree with uncommitted changes). It copies the
+    # dir of every campaign stage of the plan, of the three phases (release.plan_out_dirs), so it reads them all,
+    # each once: a miniature made again makes it read again, as a campaign of the run phase made again does. A
+    # release is written once, into a dir with no content: one that must be read again is refused until
+    # conf_pipeline/out/release_v2 is moved aside, with release_v2.MANIFEST.sha256 beside it renamed to match (a
+    # refused release leaves that file as it is; one that succeeds writes its own there, and --verify of the old
+    # bundle looks for <bundle>.MANIFEST.sha256). The author is told by the [reread] line of the release followed
+    # by its [fail] line, and by the last line of the execution, which names it. It also bundles the reports the
+    # readings write, which its reads do not answer for: it waits for every step before it (waits_for_all). While
+    # one of them is not done (a reading that failed, a probe not run, a stale prelock step under --phase run) or
+    # did not pass (a miniature with a failed job under --phase run), the plain command and --phase print [wait]
+    # instead of running it and name it in the last line. --only release runs it anyway, after a line that says how
+    # many steps before it are not done or did not pass, and writes no marker: the release stays not done, so a later
+    # plain command tries it again once those steps are done and pass, and that release is refused while release_v2
+    # has content ([fail] release) until the bundle made by --only is moved aside as above
+    configs = campaigns()
+    stage_dirs = [(s.get("override") or {}).get("out_dir", configs[Path(s["campaign"]).stem]["out_dir"])
+                  for s in steps if "campaign" in s]
     steps.append({"name": "release", "module": "conf_pipeline.release", "blocking": False,
-                  "args": ["--plan", "conf_pipeline/campaigns/v2_all.json", "--into", f"{OUT}/release_v2"]})
+                  "args": ["--plan", "conf_pipeline/campaigns/v2_all.json", "--into", f"{OUT}/release_v2"],
+                  "reads": list(dict.fromkeys(stage_dirs)), "waits_for_all": True})
     for step in steps:
-        step["phase"] = "prelock" if step["name"].startswith(PRELOCK_STEPS) else "run"
-    return {"name": "v2_all", "state_dir": f"{OUT}/_runall/v2_all",
+        step["phase"] = ("prelock" if step["name"].startswith(PRELOCK_STEPS)
+                         else "probe" if step["name"].startswith(PROBE_STEPS) else "run")
+    return {"name": "v2_all", "state_dir": state,
             "declared": f"conf_pipeline/campaigns/{DECLARED_FILE}", "steps": steps}
+
+
+def measurement_problems() -> list[str]:
+    """What ``--check`` finds wrong with a filled ``TIMEOUT_MEASUREMENT``, read off the dir it names (``from``,
+    relative to ``ROOT``): the dir or its campaign manifest missing; a key of the protocol the manifest records
+    (``protocol``, what ``campaign.check_resume`` compares on a resume) that differs from full_v2's protocol as
+    generated now; a longest measured ok job (``cost.longest_measured``) other than ``longest_s``. None while the
+    measurement is not filled in. ``closed_conditions`` and the generator's normal run do not read the dir."""
+    m = TIMEOUT_MEASUREMENT
+    if m is None:
+        return []
+    from conf_pipeline import cost
+    from conf_pipeline import manifest as M
+
+    d = Path(m["from"]) if Path(m["from"]).is_absolute() else ROOT / m["from"]
+    path = d / "campaign" / "manifest.json"
+    if not path.is_file():
+        return [f"TIMEOUT_MEASUREMENT names {m['from']}, which has no campaign manifest ({path}): the measurement "
+                "cannot be checked against the protocol and the jobs it was made of"]
+    recorded = json.loads(path.read_text(encoding="utf-8")).get("protocol") or {}
+    now = campaigns()["full_v2"]["protocol"]
+    differ = [f"{k} ({M.canonical(recorded.get(k, '<absent>'))} there, {M.canonical(now.get(k, '<absent>'))} now)"
+              for k in sorted(set(recorded) | set(now))
+              if M.canonical(recorded.get(k, "<absent>")) != M.canonical(now.get(k, "<absent>"))]
+    out = [f"TIMEOUT_MEASUREMENT names {m['from']}, made under another protocol than full_v2's as generated now: "
+           + "; ".join(differ)] if differ else []
+    longest = cost.longest_measured(d)
+    if longest is None or float(longest["wall_s"]) != float(m["longest_s"]):
+        found = "has no ok job with a wall_s" if longest is None else (
+            f"has {longest['wall_s']} s as its longest ok job ({longest['algo']} {longest['fold']} {longest['arm']})")
+        out.append(f"TIMEOUT_MEASUREMENT gives longest_s = {m['longest_s']}, but {m['from']} {found}")
+    return out
 
 
 def files() -> dict[str, str]:
@@ -473,11 +843,73 @@ def files() -> dict[str, str]:
     return out
 
 
-def main() -> None:
-    for name, text in files().items():
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(prog="python -m conf_pipeline.campaigns.build_v2",
+                                     description=__doc__.splitlines()[0])
+    parser.add_argument("--check", action="store_true",
+                        help="write nothing: name every file on disk that differs from what this module writes or "
+                             "is missing, every problem of a filled TIMEOUT_MEASUREMENT with the dir it names "
+                             "(measurement_problems), and a TIMEOUT_MEASUREMENT left None once DECLARED lists no "
+                             "placeholder, and exit 1 if there is one")
+    args = parser.parse_args(argv)
+    texts = files()
+    if args.check:
+        bad = []
+        for name, text in texts.items():
+            path = HERE / name
+            if not path.exists():
+                bad.append(f"missing: {path}")
+            elif path.read_bytes() != text.encode("utf-8"):
+                bad.append(f"differs: {path}")
+        problems = measurement_problems()
+        # the decisions declared made while the measurement the timeout is set from is not recorded: the campaigns
+        # generated now close timeout_measured nowhere but in the timeout probe. Kept apart from the problems (a
+        # filled measurement that its dir does not bear out), whose way out reads TIMEOUT_MEASUREMENT['from']. While
+        # a placeholder is listed, runall refuses the run phase, and the prelock and probe phases need no measurement
+        unmeasured = not DECLARED["placeholders"] and TIMEOUT_MEASUREMENT is None
+        for line in bad + problems:
+            print(line)
+        if unmeasured:
+            closing = [n for n, c in campaigns().items() if "timeout_measured" in c["closed_conditions"]]
+            print("the declared analysis lists no placeholder any more, but the timeout measurement is not recorded "
+                  "(TIMEOUT_MEASUREMENT is None): every campaign generated now"
+                  + (f" but {', '.join(closing)}" if closing else "") + " records the campaign condition "
+                  "timeout_measured as open, so that its measurement status is paper confirmation NOT ELIGIBLE. Fill "
+                  "in TIMEOUT_MEASUREMENT in build_v2.py (from, longest_s, factor) from the reading of the timeout "
+                  "probe (the plan's step 'timeout probe reading'), with OPERATIONAL['timeout_s'] and "
+                  "OPERATIONAL['timeout_source'], then regenerate the files with python -m "
+                  "conf_pipeline.campaigns.build_v2")
+        if problems:
+            # the way out: the plan's first step stops every --execute until then, --phase probe included. During
+            # the run phase only a dir moved or changed by hand gives a problem, and putting it back edits no file;
+            # the two edits of this module are accepted by the generator (closed_conditions checks timeout_s and
+            # timeout_source only while the measurement is filled in), but they change the code fingerprint
+            print("to go on:\n"
+                  f"  - if the dir the measurement names ({TIMEOUT_MEASUREMENT['from']}) was moved, renamed or "
+                  "changed, put it back as it was: nothing else is needed, and no file is edited;\n"
+                  "  - before the code lock only (an edit of build_v2.py changes the code fingerprint, and once the "
+                  "run phase has begun the campaigns that are not complete refuse to resume and the prelock steps "
+                  "are stale): either correct TIMEOUT_MEASUREMENT in build_v2.py to what the dir holds, with "
+                  "OPERATIONAL['timeout_s'] and OPERATIONAL['timeout_source'], or set it back to None, with "
+                  "OPERATIONAL['timeout_s'] back to the value it had before the measurement and "
+                  "OPERATIONAL['timeout_source'] back to the placeholder's text (which holds "
+                  f"{TIMEOUT_PLACEHOLDER_WORDS!r}); then regenerate the files with python -m "
+                  "conf_pipeline.campaigns.build_v2. With None, --phase probe makes the measurement again (a "
+                  "complete probe dir only once it is renamed by hand), but only while DECLARED['placeholders'] "
+                  "lists an entry: once the list is empty, this check refuses a TIMEOUT_MEASUREMENT left None, and as "
+                  "the plan's first step it stops every --execute, --phase probe included")
+        if bad:
+            print(f"{len(bad)} of the {len(texts)} files in {HERE} {'is' if len(bad) == 1 else 'are'} not what the "
+                  "generator writes: run python -m conf_pipeline.campaigns.build_v2")
+        if bad or problems or unmeasured:
+            return 1
+        print(f"the {len(texts)} files in {HERE} are what the generator writes")
+        return 0
+    for name, text in texts.items():
         (HERE / name).write_text(text, encoding="utf-8")
         print(f"wrote {HERE / name}")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

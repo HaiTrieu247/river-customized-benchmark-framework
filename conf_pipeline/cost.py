@@ -22,12 +22,19 @@ measured cost (e.g. the gate-free overhead of the online arms, stated as an assu
 assumption, e.g. ``HPStreamStableLabels=HPStream``),
 ``--stat max`` reads a cell's slowest measured run instead of the mean (what a timeout is checked against),
 ``--timeout`` lists every job projected past it, and ``--out`` writes the per-job projection as CSV.
+The longest projected job is always named. ``--propose-timeout FACTOR`` also proposes a timeout: FACTOR times
+the longest ok job measured in ``--from`` (its ``wall_s``, not a projection), rounded up to a whole hour, as
+``build_v2.closed_conditions`` derives ``timeout_s`` from ``TIMEOUT_MEASUREMENT``; it writes nothing, and exits 1
+when no ok job was measured. A job of ``--from`` that its limit stopped (status ``timeout``) ran longer than any it
+measured, so the proposal is then a lower bound, and its line says so; a job that failed otherwise does not make it
+one.
 """
 
 from __future__ import annotations
 
 import argparse
 import heapq
+import math
 from pathlib import Path
 
 import numpy as np
@@ -104,6 +111,24 @@ def over_timeout(jobs: list[dict], timeout_s: float) -> list[dict]:
                   key=lambda j: -j["cost_s"])
 
 
+def longest_measured(src: Path) -> dict | None:
+    """The row of ``src``'s ``runs.jsonl`` with the largest ``wall_s`` among the ok runs (a job that failed or
+    timed out is no measurement of a whole job), or None when no ok run has one."""
+    best = None
+    for r in C.read_jsonl(Path(src) / "runs.jsonl"):
+        if r.get("status") == "ok" and r.get("wall_s") is not None and (
+                best is None or float(r["wall_s"]) > float(best["wall_s"])):
+            best = r
+    return best
+
+
+def proposed_timeout(longest_s: float, factor: float) -> int:
+    """``factor`` x ``longest_s`` seconds, rounded up to a whole hour: the value ``build_v2.closed_conditions``
+    requires of ``OPERATIONAL["timeout_s"]`` once ``TIMEOUT_MEASUREMENT`` names that job and that factor. The
+    product is rounded to the microsecond first, so that a float error (2.2 x 54 000 s) does not add an hour."""
+    return math.ceil(round(factor * longest_s, 6) / 3600) * 3600
+
+
 def summarise(jobs: list[dict], workers: int) -> dict:
     known = sorted((j["cost_s"] for j in jobs if j["cost_s"] is not None), reverse=True)
     loads = [0.0] * max(1, workers)
@@ -122,7 +147,7 @@ def _csv(v: str) -> list[str]:
     return [x.strip() for x in v.split(",") if x.strip()]
 
 
-def main(argv=None) -> None:
+def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--from", dest="src", required=True, help="a measured out dir (its runs.jsonl)")
     parser.add_argument("--algos", default=",".join(C.ALGOS))
@@ -144,6 +169,9 @@ def main(argv=None) -> None:
                         help="what a measured cell costs: the mean of its runs, or the slowest (max)")
     parser.add_argument("--timeout", type=float, default=None, help="list the jobs projected past this many seconds")
     parser.add_argument("--out", default=None, help="write the per-job projection here (CSV)")
+    parser.add_argument("--propose-timeout", type=float, default=None, metavar="FACTOR",
+                        help="also print FACTOR x the longest ok job measured in --from (its wall_s), rounded up to "
+                             "a whole hour; exit 1 when no ok job was measured. Nothing is written")
     args = parser.parse_args(argv)
     proxy = dict(p.split("=", 1) for p in _csv(args.proxy))
     arm_factor = {a: float(v) for a, v in (p.split("=", 1) for p in _csv(args.arm_factor))}
@@ -173,6 +201,10 @@ def main(argv=None) -> None:
     print(f"{s['n_jobs']} jobs ({s['n_unknown']} unmeasured, left out), {s['cpu_h']:.2f} CPU-h, "
           f"wall on {args.workers} workers: {s['makespan_h']:.2f} h longest-first "
           f"(no schedule under {s['lower_bound_h']:.2f} h)")
+    top = max((j for j in jobs if j["cost_s"] is not None), key=lambda j: j["cost_s"], default=None)
+    print("longest projected job: " + (f"{top['algo']} {top['fold']} {top['arm']} seed={top['seed']}: "
+                                       f"{top['cost_s'] / 3600:.2f} h" if top is not None
+                                       else "none (no job of the projection was measured)"))
     if proxy:
         print("proxies (assumed): " + ", ".join(f"{a} read as {b}" for a, b in proxy.items()))
     if algo_proxy:
@@ -208,7 +240,30 @@ def main(argv=None) -> None:
             w.writeheader()
             w.writerows(jobs)
         print(f"per-job projection: {args.out}")
+    if args.propose_timeout is not None:
+        longest = longest_measured(Path(args.src))
+        if longest is None:
+            print(f"no timeout proposed: no ok job of {args.src} has a measured wall_s (runs.jsonl)")
+            return 1
+        wall = float(longest["wall_s"])
+        stopped = sum(1 for r in C.read_jsonl(Path(args.src) / "runs.jsonl") if r.get("status") == "timeout")
+        bound = (f"; a lower bound: {stopped} {'job was' if stopped == 1 else 'jobs were'} stopped by "
+                 f"{'its' if stopped == 1 else 'their'} limit and did not finish" if stopped else "")
+        print(f"proposed timeout_s: {proposed_timeout(wall, args.propose_timeout)} (= {args.propose_timeout:g} x the "
+              f"longest measured job, {wall} s, rounded up to a whole hour{bound})")
+        print(f"  the longest measured job: {longest['algo']} {longest['fold']} {longest['arm']} "
+              f"seed={longest.get('seed')}")
+        other: dict = {}
+        for r in C.read_jsonl(Path(args.src) / "runs.jsonl"):
+            if r.get("status") not in ("ok", "skipped"):
+                other[r.get("status")] = other.get(r.get("status"), 0) + 1
+        if other:
+            print(f"  {sum(other.values())} jobs of {args.src} are not ok ("
+                  + ", ".join(f"{k} {v}" for k, v in sorted(other.items(), key=str))
+                  + "): the proposal reads the ok jobs only, and a job that timed out ran at least as long as its "
+                  "timeout")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

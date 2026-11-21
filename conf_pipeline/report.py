@@ -183,9 +183,10 @@ def scaling_text(runs) -> str:
     parts = ", ".join(f"`{g}`: {' and '.join(v)}" for g, v in by.items())
     mixed = len({s for v in by.values() for s in v}) > 1
     return (f"Stream scaling per group: {parts}." + (
-        " The groups were read under different scalings (the protocol's rule: the parameter-drift streams keep "
-        "their coordinates), so a figure pooled over groups (`all`) mixes two preprocessings and is not a "
-        "result of either; read the groups apart, and the parameter-drift group beside its scaled twins "
+        " The groups were read under different scalings (the protocol's rule: the parameter-drift streams and "
+        "E8's stationary controls keep their coordinates), so a figure pooled over groups (`all`) mixes two "
+        "preprocessings and is not a result of either; read the groups apart, and the parameter-drift group "
+        "beside its scaled twins "
         "(`report --scaling-sensitivity`)." if mixed else ""))
 
 
@@ -1523,23 +1524,38 @@ CONTRASTS: tuple[tuple[str, str, str], ...] = (
 )
 
 
+def ceiling_arms(present) -> list[str]:
+    """The arms the ceiling of the headroom rule is checked over on a reading of the arms ``present``: every arm of
+    a contrast of ``CONTRASTS`` whose two arms are both present, a contrast that can be read there. An arm that only
+    contrasts which cannot be read compare (``default`` where no ``scaled_default`` ran) is not checked.
+    ``report --contrasts`` and ``readings_declared headroom-probe`` both take their arms from here."""
+    have = set(present)
+    return sorted({x for a, b, _ in CONTRASTS if a in have and b in have for x in (a, b)})
+
+
 COST_COLS = ["contrast", "group", "n_cells", "post_freeze_s_a", "post_freeze_s_b", "cost_ratio_median",
              "evaluations_per_window_a", "evaluations_per_window_b"]
 #: Run identity columns of a window row, as many as the rows carry.
 _RUN_ID = ("algo", "fold", "arm", "seed", "tuner_seed", "model_seed")
 
 
-def contrast_costs(out_dir: Path) -> pd.DataFrame:
+def contrast_costs(out_dir: Path, folds=None) -> pd.DataFrame:
     """What each side of every ``CONTRASTS`` pair spends after the freeze, beside its quality: per run, the
     ensemble's CPU seconds over the windows after its freeze window (``tail_freeze_window``, the protocol's
     ``FREEZE_AFTER_WINDOW`` for runs that predate it) and the mean number of models evaluated per window;
     then per (algorithm, stream) the mean over runs, and per stream group, over the cells both arms ran,
     the mean seconds of each side and the median ratio a / b. A contrast between arms of unequal cost is
-    not a matched-budget comparison; this table says how unequal."""
+    not a matched-budget comparison; this table says how unequal. ``folds``: the streams read (``--folds``),
+    every stream of the dir when None."""
+    from . import analysis_support as AS
+
     win, runs = load_windows(out_dir), current_runs(out_dir)
     if win.empty or runs.empty or "ensemble_runtime_s" not in win:
         return pd.DataFrame(columns=COST_COLS)
-    ok = runs[runs["status"] == "ok"]
+    # the cells the contrasts read: what analysis_support.run_table leaves out by design, and the streams a
+    # restriction leaves out, are left out here too
+    read = [AS.left_out_reason(r) is None and (folds is None or r["fold"] in folds) for r in runs.to_dict("records")]
+    ok = runs[(runs["status"] == "ok") & np.array(read, dtype=bool)]
     ids = [c for c in _RUN_ID if c in win and c in ok]
     t0 = {}
     for r in ok.to_dict("records"):
@@ -1597,9 +1613,37 @@ def _scaled_changed(runs: pd.DataFrame) -> dict[tuple, bool | None]:
     return out
 
 
+def dir_folds(out_dir: Path) -> list[str]:
+    """The streams ``out_dir`` holds, sorted: those its run rows name and those its campaign's inventory plans."""
+    out_dir = Path(out_dir)
+    have = {r.get("fold") for r in C.read_jsonl(out_dir / "runs.jsonl")} if (out_dir / "runs.jsonl").exists() else set()
+    camp = out_dir / "campaign" / "manifest.json"
+    if camp.exists():
+        inv = json.loads(camp.read_text(encoding="utf-8")).get("inventory", {})
+        have |= {j.get("fold") for j in [*inv.get("jobs", []), *inv.get("skipped", [])]}
+    return sorted(f for f in have if isinstance(f, str))
+
+
+def read_folds(out_dir: Path, folds) -> list[str] | None:
+    """``folds``, the streams a contrast reading is restricted to (``--folds``), checked against ``out_dir``: None
+    without a restriction. A stream named twice, a scaling-sensitivity twin (no contrast reads one) or a stream the
+    dir does not hold (``dir_folds``) is refused: the reading would hold no row of it, with nothing said."""
+    if folds is None:
+        return None
+    folds = list(folds)
+    twice = sorted({f for f in folds if folds.count(f) > 1})
+    twins = [f for f in folds if f in C.TWIN_FOLDS]
+    absent = sorted(set(folds) - set(dir_folds(out_dir)))
+    if not folds or twice or twins or absent:
+        raise SystemExit(f"--folds must name streams {out_dir} holds, each once and none a scaling twin: "
+                         + "; ".join(x for x in (not folds and "none named", twice and f"named twice: {twice}",
+                                                  twins and f"twins: {twins}", absent and f"not held: {absent}") if x))
+    return folds
+
+
 def contrast_tables(out_dir: Path, threshold: float = C.MIN_CEILING_GAIN, n_boot: int = 2000,
                     boot_seed: int = 0, level: float = 0.95,
-                    headroom: dict | None = None) -> dict[str, pd.DataFrame]:
+                    headroom: dict | None = None, folds=None) -> dict[str, pd.DataFrame]:
     """The five ``CONTRASTS`` on ``out_dir``'s latest ok runs, for ARI and (where the windows have it) NMI.
 
     ``scaled_default`` of an algorithm without a distance parameter reads its ``default`` windows in
@@ -1614,10 +1658,16 @@ def contrast_tables(out_dir: Path, threshold: float = C.MIN_CEILING_GAIN, n_boot
     (``analysis_support.replicate_halves``); with ``crossfit`` each direction is a subset of its own
     (``headroom_a``, ``headroom_b``) and ``headroom`` holds only the mean of the two in ``groups``
     (``analysis_support.crossfit_groups``). ``headroom_cells`` lists every cell per filtering half and why it is
-    in or out, ``headroom`` counts the cells per stream group."""
+    in or out, ``headroom`` counts the cells per stream group. The ceiling is checked over ``ceiling_arms``.
+
+    ``folds`` (``--folds``, checked by ``read_folds``): every table is built on those streams only, the coverage
+    and the costs too; every stream of the dir when None."""
     from . import analysis_support as AS
 
+    folds = read_folds(out_dir, folds)
     runs = AS.run_table(out_dir)
+    if folds is not None:
+        runs = runs[runs["fold"].isin(folds)]
     tw = AS.tail_windows(out_dir, runs, extra=AS.SUPPORT_EXTRA)
     filled_tw, filled = AS.fill_identical_windows(tw)
     changed = _scaled_changed(runs)
@@ -1635,7 +1685,7 @@ def contrast_tables(out_dir: Path, threshold: float = C.MIN_CEILING_GAIN, n_boot
         directions = {"none": [("all", filled_tw, filled_tw)], "alternate": [("a", half["a"], half["b"])],
                       "cross": [("a", half["a"], half["b"]), ("b", half["b"], half["a"])],
                       "crossfit": [("a", half["a"], half["b"]), ("b", half["b"], half["a"])]}[split]
-        arms = sorted({x for a, b, _ in CONTRASTS for x in (a, b)} & set(filled_tw["arm"])) if len(filled_tw) else []
+        arms = ceiling_arms(filled_tw["arm"]) if len(filled_tw) else []
         n_filters = len(directions)
         parts = []
         for name, filter_tw, read_tw in directions:
@@ -1696,6 +1746,10 @@ def contrast_tables(out_dir: Path, threshold: float = C.MIN_CEILING_GAIN, n_boot
         inv = json.loads(camp.read_text(encoding="utf-8")).get("inventory", {})
         expected = {}
         for j in inv.get("jobs", []):
+            # a job run_table leaves out by design is not expected either (contrasts.md names what it leaves out:
+            # left_out_lines), nor is one of a stream the restriction leaves out
+            if AS.left_out_reason(j) is not None or (folds is not None and j.get("fold") not in folds):
+                continue
             expected[j["arm"]] = expected.get(j["arm"], 0) + 1
     summary = []
     if headroom is not None and len(head_cells):
@@ -1724,7 +1778,7 @@ def contrast_tables(out_dir: Path, threshold: float = C.MIN_CEILING_GAIN, n_boot
     head_summary.attrs["ceiling_arms"] = arms          # for contrasts.md; not a column of headroom.csv
     return {"pairs": cat(pairs), "cells": cat(cells), "algo_blocks": cat(algo_blocks), "blocks": cat(blocks),
             "groups": cat(groups), "point_support": pd.DataFrame(support, columns=POINT_SUPPORT_COLS),
-            "costs": contrast_costs(out_dir),
+            "costs": contrast_costs(out_dir, folds),
             "coverage": AS.coverage(runs, tw, expected),
             "filled": pd.DataFrame({"algo": filled, "scaled_default_read_from": "default"}),
             "headroom_cells": head_cells, "headroom": head_summary}
@@ -1790,13 +1844,74 @@ def point_support_rows(p: pd.DataFrame, contrast: str, metric: str) -> list[dict
     return rows
 
 
-def write_contrasts(out_dir: Path, rep_dir: Path | None = None, threshold: float = C.MIN_CEILING_GAIN,
-                    level: float = 0.95, headroom: dict | None = None, head: tuple[str, ...] = ()) -> list[Path]:
-    """``contrast_tables`` into ``<rep>/contrasts/``: one CSV per level, ``coverage.csv`` and ``contrasts.md``."""
+#: Per kind of ``analysis_support.left_out_reason``: the field that names what is left out, and what it is.
+LEFT_OUT_WORDS: dict[str, tuple[str, str]] = {
+    "diagnostic arm": ("arm", "the diagnostic arms ({names}; `_common.DIAGNOSTIC_ARMS`), a tuner selecting by labels"),
+    "implementation variant": ("algo", "the implementation variants ({names}; `_common.IMPL_VARIANTS`), each read "
+                                       "against the River class it re-implements, never beside the protocol "
+                                       "algorithms"),
+    "scaling twin": ("fold", "the scaling-sensitivity twins ({names}; `_common.TWIN_FOLDS`), read apart by "
+                             "`report --scaling-sensitivity`"),
+}
+
+
+def left_out_lines(out_dir: Path, folds=None) -> list[str]:
+    """The note of ``contrasts.md`` on the jobs its contrasts leave out by design, or nothing: per kind of
+    ``analysis_support.left_out_reason`` that ``out_dir`` holds (on the streams ``folds`` when given), what is left
+    out, its jobs in the campaign's inventory and how many of those are on file (latest attempts, skips aside), or,
+    in a dir without an inventory, its runs on file. A run the inventory does not plan (a reference rerun) is not
+    counted, and a job of two kinds counts under the first. ``coverage.csv`` and ``costs.csv`` leave these jobs out:
+    the coverage expects the inventory's other jobs, those the contrasts read."""
+    from . import analysis_support as AS
+
     out_dir = Path(out_dir)
+    camp = out_dir / "campaign" / "manifest.json"
+    jobs = json.loads(camp.read_text(encoding="utf-8")).get("inventory", {}).get("jobs") if camp.exists() else None
+    runs = out_dir / "runs.jsonl"
+    on_file = ([r for r in AS.latest_attempts(C.read_jsonl(runs)).values() if r.get("status") != "skipped"]
+               if runs.exists() else [])
+    planned = None if jobs is None else {AS.job_identity(j) for j in jobs}
+    kinds: dict[str, dict] = {}
+    for source, rows in (("planned", jobs or []), ("on_file", on_file)):
+        for r in rows:
+            kind = AS.left_out_reason(r)
+            if kind is None or (folds is not None and r.get("fold") not in folds):
+                continue
+            if source == "on_file" and planned is not None and AS.job_identity(r) not in planned:
+                continue
+            k = kinds.setdefault(kind, {"planned": 0, "on_file": 0, "names": set()})
+            k[source] += 1
+            k["names"].add(str(r.get(LEFT_OUT_WORDS[kind][0])))
+    if not kinds:
+        return []
+    named = []
+    for kind in AS.LEFT_OUT_KINDS:
+        if kind in kinds:
+            k = kinds[kind]
+            names = [f"`{n}` of `{C.IMPL_VARIANTS[n]}`" if kind == "implementation variant" else f"`{n}`"
+                     for n in sorted(k["names"])]
+            what = LEFT_OUT_WORDS[kind][1].format(names=", ".join(names))
+            count = (f"{k['planned']} jobs in the campaign's inventory, {k['on_file']} of them on file"
+                     if jobs is not None else f"{k['on_file']} runs on file")
+            named.append(f"{what}: {count}")
+    return [f"**Left out by design.** The contrasts read none of these jobs, and the table below neither expects nor "
+            f"counts them (nor does `costs.csv`): {'; '.join(named)}."
+            + (" A job of two kinds is counted under the first named." if len(named) > 1 else "")
+            + " So a job the table counts as missing is a job of the campaign's inventory, on a stream read here, "
+            "that the reading does not leave out, with no row on file.", ""]
+
+
+def write_contrasts(out_dir: Path, rep_dir: Path | None = None, threshold: float = C.MIN_CEILING_GAIN,
+                    level: float = 0.95, headroom: dict | None = None, head: tuple[str, ...] = (),
+                    folds=None) -> list[Path]:
+    """``contrast_tables`` into ``<rep>/contrasts/``: one CSV per level, ``coverage.csv`` and ``contrasts.md``.
+    ``folds``: the streams read (``--folds``), refused before anything is written when the dir does not hold one."""
+    out_dir = Path(out_dir)
+    folds = read_folds(out_dir, folds)
+    held = len(dir_folds(out_dir)) if folds is not None else None
     rep = (Path(rep_dir) if rep_dir is not None else out_dir / C.REPORT_DIR.name) / "contrasts"
     rep.mkdir(parents=True, exist_ok=True)
-    t = contrast_tables(out_dir, threshold, level=level, headroom=headroom)
+    t = contrast_tables(out_dir, threshold, level=level, headroom=headroom, folds=folds)
     paths = []
     for name, df in t.items():
         if headroom is None and name in ("headroom_cells", "headroom"):
@@ -1806,7 +1921,7 @@ def write_contrasts(out_dir: Path, rep_dir: Path | None = None, threshold: float
         paths.append(path)
     g = t["groups"]
     lines = [
-        "# Paired contrasts of the mechanism campaign (E1, E2, E5)", "",
+        "# Paired contrasts", "",
         *head, *([""] if head else []),
         f"Out dir `{out_dir}`. Each contrast `a-b` is read per replicate on the tail windows both arms read "
         "(the common support): two online arms pair by tuner seed and model seed, a fixed arm's window mean (over its runs) "
@@ -1819,6 +1934,11 @@ def write_contrasts(out_dir: Path, rep_dir: Path | None = None, threshold: float
         "means. A failed job (error, timeout, oom) has no reading and is counted in `coverage.csv`, never "
         "scored. `confstream-random_online` keeps the search space, ensemble size and the schedule of births "
         "and evaluations; it caps no compute, so it is not a matched-compute comparison.", "",
+        *([] if folds is None else [
+            f"**Streams read.** This reading is restricted (`--folds`) to {len(folds)} of the {held} streams the "
+            f"dir holds: {', '.join(f'`{f}`' for f in folds)}. Every table here (cells, pairs, blocks, groups, "
+            "headroom, coverage, costs, point support, filled) is built on these streams only; the restriction "
+            f"leaves the other {held - len(folds)} out.", ""]),
         "**Point support.** Two arms are paired on common windows, not on common points. Per common window "
         "(`point_support.csv`), the points each side's reading rests on are compared through the fingerprint "
         "of their positions (`lag_external_support_sha`, logged since 2026-11-04): `identical`, `differs`, or "
@@ -1898,9 +2018,10 @@ def write_contrasts(out_dir: Path, rep_dir: Path | None = None, threshold: float
                   f"above {headroom['gap']:g} {HEADROOM_METRIC.upper()} and no arm of the ceiling check is above "
                   f"{headroom['ceiling']:g} (`headroom_cells.csv`, with the reason a cell is out; `headroom.csv` "
                   f"counts them per stream group). The cells are chosen on {HEADROOM_METRIC.upper()}, for the NMI "
-                  "readings too. The ceiling check is over the arms of the dir that a contrast of this report "
-                  f"compares ({top_arms}), each on its tail mean; an arm that no contrast compares, such as "
-                  "`oracle_static`, is not in it. `scaled_default-default` is not read on the subset, and no "
+                  "readings too. The ceiling check is over the arms of the contrasts of this report that can be "
+                  f"read here, both of whose arms the reading holds ({top_arms}), each on its tail mean; an arm that "
+                  "no such contrast compares, such as `oracle_static`, is not in it. A cell is checked over those of "
+                  "them it ran. `scaled_default-default` is not read on the subset, and no "
                   f"contrast is read on it where no cell is let in. The cells are {how}.{halves_text}{counts}", ""]
     present = set(t["cells"]["algo"]) if len(t["cells"]) else set()
     for v, ref in sorted(C.LABEL_VARIANTS.items()):
@@ -1911,7 +2032,8 @@ def write_contrasts(out_dir: Path, rep_dir: Path | None = None, threshold: float
     costs = t["costs"]
     from . import analysis_support as AS
 
-    scal = scaling_text(AS.run_table(out_dir))
+    scal = scaling_text(AS.run_table(out_dir) if folds is None else
+                        AS.run_table(out_dir).loc[lambda r: r["fold"].isin(folds)])
     if scal:
         lines += [f"**Stream scaling.** {scal}", ""]
     lines += ["**Cost.** Beside every contrast, what each side spent after the freeze (`costs.csv`): the ensemble's "
@@ -1959,7 +2081,7 @@ def write_contrasts(out_dir: Path, rep_dir: Path | None = None, threshold: float
         if len(supp):
             lines += ["Supplementary, windows with verified identical point support only (the rest left out; "
                       "coverage above):", "", _md_table(supp, cols, 4), ""]
-    lines += ["## Coverage per arm", "",
+    lines += ["## Coverage per arm", "", *left_out_lines(out_dir, folds),
               "Three member-window rates are kept apart, because a member can fail more than one way at once: "
               "`share_partition_*`, the sequential partition without a silhouette whatever the caps did (over "
               "`n_member_windows_partition_read`, the member-windows whose member ran); `share_infeasible_*`, "
@@ -2184,7 +2306,12 @@ def main(argv=None) -> None:
     parser.add_argument("--exploratory", action="store_true",
                         help="with --contrasts: read with values the dir's declared analysis does not state, into "
                              "<out-dir>/report/exploratory/contrasts/")
+    parser.add_argument("--folds", default=None,
+                        help="with --contrasts: read these streams only (comma-separated), each one the dir holds; "
+                             "every table is built on them and contrasts.md says which were read")
     args = parser.parse_args(argv)
+    if args.folds is not None and not args.contrasts:
+        raise SystemExit("--folds belongs to --contrasts")
     if args.scaling_sensitivity:
         paths = write_scaling_sensitivity(Path(args.out_dir))
         C.relabel_reports(paths, args.out_dir)
@@ -2221,7 +2348,8 @@ def main(argv=None) -> None:
             raise SystemExit(f"the headroom rule needs --headroom-gap, --headroom-ceiling and --headroom-split "
                              f"together; given: {some}")
         paths = write_contrasts(out_dir, rep_dir=rep_dir, threshold=args.threshold, level=args.level,
-                                headroom=given if some else None, head=tuple(head))
+                                headroom=given if some else None, head=tuple(head),
+                                folds=None if args.folds is None else [f for f in args.folds.split(",") if f])
         C.relabel_reports(paths, args.out_dir)
         for p in paths:
             print(p)
