@@ -266,10 +266,13 @@ def replicate_view(values: pd.DataFrame, value_cols=("value",), split: bool = Tr
     return pd.concat([online, broadcast], ignore_index=True)[list(out.columns)]
 
 
-def load_windows(out_dir: Path, diagnostic: bool = False, twins: bool = False) -> pd.DataFrame:
+def load_windows(out_dir: Path, diagnostic: bool = False, twins: bool = False,
+                 keys: tuple[str, ...] | None = None) -> pd.DataFrame:
     """``windows.jsonl``; the diagnostic arms' rows only with ``diagnostic``, the scaling-sensitivity
-    twins only with ``twins`` (see ``current_runs``)."""
-    rows = [r for r in C.read_jsonl(Path(out_dir) / "windows.jsonl")
+    twins only with ``twins`` (see ``current_runs``). ``keys`` keeps only those keys of each row as it is
+    read (the file is large); a row without one of them lacks that key, as it does in the whole row."""
+    rows = [r if keys is None else {k: r[k] for k in keys if k in r}
+            for r in C.read_jsonl(Path(out_dir) / "windows.jsonl")
             if (diagnostic or r.get("arm") not in C.DIAGNOSTIC_ARMS)
             and (twins or r.get("fold") not in C.TWIN_FOLDS)]
     if not rows:

@@ -4,11 +4,13 @@
     python -m conf_pipeline.readings_v2 scaling   --rolling .../full_v2 --prefix .../full_v2_prefix
     python -m conf_pipeline.readings_v2 criterion --silhouette .../full_v2 --signals .../signals_v2
     python -m conf_pipeline.readings_v2 factors   --out-dir conf_pipeline/out/e8_factorial
-    python -m conf_pipeline.readings_v2 budgets   --dirs ec20_10=.../e3_mechanism_v2 ec15_7=... --out DIR
+    python -m conf_pipeline.readings_v2 budgets   --dirs ec20_10=.../e3_mechanism_v2 ec15_7=... --out DIR \
+        [--reference ec20_10] [--margin M] [--strict]
     python -m conf_pipeline.readings_v2 freeze    --online .../e3_mechanism_v2 --dirs 10=.../freeze_v2_k10 \
         20=.../e3_mechanism_v2 40=... 60=... --out DIR
     python -m conf_pipeline.readings_v2 variant   --base .../full_v2 --variant .../fidelity_v2_birch_global5 \
         --differs-in pins
+    python -m conf_pipeline.readings_v2 same-identity --variants .../e8_factorial --designs .../e3_mechanism_v2
 
 Each writes CSV tables and a short markdown under ``<out-dir>/report/readings_v2/<name>/`` and reads only
 ``runs.jsonl``, ``windows.jsonl`` and the member and shadow logs. The functions take data frames, so the
@@ -31,6 +33,9 @@ tests state each rule on a table small enough to check by hand.
   predictions through its freeze (``prefix``).
 - ``variant``: the runs of a dir that reran part of another with one setting changed, beside the runs of that
   other dir with the same algorithm, stream, arm and seeds.
+- ``same-identity``: each same-identity variant of one dir beside its design's runs in another, with the same
+  algorithm, arm and seeds, and whether the two runs made the same predictions; a sensitivity reading of the
+  labelling, outside the declared families.
 """
 from __future__ import annotations
 
@@ -219,9 +224,11 @@ def design_of(fold: str) -> dict | None:
 
 
 def paired_gain(runs: pd.DataFrame, a: str = ONLINE, b: str = FROZEN, metric: str = METRIC) -> pd.DataFrame:
-    """Per (algo, fold, seed): ``a`` minus ``b`` on the runs both arms have (a seed is a realisation)."""
+    """Per (algo, fold, seed): ``a`` minus ``b`` on the runs both arms have (a seed is a realisation); no row when
+    ``runs`` holds only one of the two arms."""
     w = runs[runs["arm"].isin([a, b])].pivot_table(index=KEY, columns="arm", values=metric).dropna()
-    return (w[a] - w[b]).rename("gain").reset_index() if len(w) else pd.DataFrame(columns=[*KEY, "gain"])
+    return ((w[a] - w[b]).rename("gain").reset_index() if len(w) and a in w and b in w
+            else pd.DataFrame(columns=[*KEY, "gain"]))
 
 
 def interval(per_seed: pd.Series, n_boot: int = 2000, seed: int = 0) -> tuple[float, float]:
@@ -232,6 +239,11 @@ def interval(per_seed: pd.Series, n_boot: int = 2000, seed: int = 0) -> tuple[fl
     rng = np.random.default_rng(seed)
     means = v[rng.integers(0, len(v), size=(n_boot, len(v)))].mean(axis=1)
     return (float(np.quantile(means, 0.025)), float(np.quantile(means, 0.975)))
+
+
+#: The columns of ``factor_effects`` and of ``_stream_gains``, which a table without a row keeps.
+EFFECT_COLS = ["factor", "level", "gain", "low", "high", "se", "n_realisations", "n_streams"]
+STREAM_GAIN_COLS = ["fold", "gain", "low", "high", "se", "n_realisations", "online_switches_mean"]
 
 
 def factor_effects(gain: pd.DataFrame, n_boot: int = 2000) -> pd.DataFrame:
@@ -247,7 +259,7 @@ def factor_effects(gain: pd.DataFrame, n_boot: int = 2000) -> pd.DataFrame:
             lo, hi = interval(per_seed, n_boot)
             rows.append({"factor": f, "level": level, "gain": float(per_seed.mean()), "low": lo, "high": hi,
                          "se": I.paired_se(per_seed.tolist()), "n_realisations": int(len(per_seed)), "n_streams": int(sub["fold"].nunique())})
-    return pd.DataFrame(rows)
+    return pd.DataFrame(rows, columns=EFFECT_COLS)
 
 
 def is_stationary_control(fold: str) -> bool:
@@ -277,7 +289,7 @@ def _stream_gains(s: pd.DataFrame, n_boot: int) -> pd.DataFrame:
         rows.append({"fold": fold, "gain": float(per_seed.mean()), "low": lo, "high": hi,
                      "se": I.paired_se(per_seed.tolist()), "n_realisations": int(len(per_seed)),
                      "online_switches_mean": float(on["n_switches"].mean()) if "n_switches" in on else np.nan})
-    return pd.DataFrame(rows)
+    return pd.DataFrame(rows, columns=STREAM_GAIN_COLS)
 
 
 def stationary_controls(runs: pd.DataFrame, n_boot: int = 2000) -> pd.DataFrame:
@@ -289,10 +301,9 @@ def stationary_controls(runs: pd.DataFrame, n_boot: int = 2000) -> pd.DataFrame:
 def same_identity_variants(runs: pd.DataFrame, n_boot: int = 2000) -> pd.DataFrame:
     """On each same-identity variant (``same_identity_design``): online minus frozen-prefix, as ``_stream_gains``
     reads it, with the design it is a variant of (``variant_of``) beside the stream. The design is not read here:
-    a variant is read on its own."""
+    a variant is read on its own (``same_identity_tables`` reads it beside its design's runs in another dir)."""
     t = _stream_gains(runs[runs["fold"].map(same_identity_design).notna()], n_boot)
-    if len(t):
-        t.insert(1, "variant_of", t["fold"].map(same_identity_design))
+    t.insert(1, "variant_of", t["fold"].map(same_identity_design))
     return t
 
 
@@ -406,11 +417,17 @@ def frozen_at(out_dir: Path, k: int) -> pd.DataFrame:
 
 # --- quality against cost under the ensemble budgets (point 10) ----------------------------------------
 
-BUDGET_ARMS = (ONLINE, FROZEN, "frozen_prefix_matched")
+#: The two small kept sets (``_common.BRANCH_ARMS``): after the freeze the E members of the ensemble at the freeze
+#: are kept (E is the budget's: 20 at the protocol's own, 10 or 5 at the small budgets of the run plan), chosen among
+#: every window (``frozen_ensemble``) or renewed by fresh copies of their configurations (``portfolio_renewal``),
+#: and nothing new is searched for. They are read at the budgets whose dirs ran them.
+KEPT_SET_ARMS = ("frozen_ensemble", "portfolio_renewal")
+BUDGET_ARMS = (ONLINE, FROZEN, "frozen_prefix_matched", *KEPT_SET_ARMS)
 
 
 def latest_runs(out_dir: Path) -> pd.DataFrame:
-    """The latest attempt of every run of ``out_dir``, whatever its status (a failed run still cost its time)."""
+    """The latest attempt of every run of ``out_dir``, whatever its status (``budget_table`` counts the failed
+    runs, whose time no row records)."""
     r = _frame(Path(out_dir) / "runs.jsonl")
     if r.empty:
         return r
@@ -483,22 +500,11 @@ def _comparable(machine: dict | None, reference: dict | None) -> bool | None:
     return False if False in same else True if all(same) else None
 
 
-def budget_table(budgets: dict[str, pd.DataFrame], metric: str = METRIC,
-                 machines: dict[str, dict] | None = None) -> pd.DataFrame:
-    """``budgets``: budget name -> its runs (``latest_runs``; rows without ``status`` read as ok). Per (budget,
-    arm, stream group): the tail ARI over the (algo, fold, seed) runs that are ok under EVERY budget with that
-    arm (seeds averaged within an (algo, fold) cell, then cells), so a run failing under one budget does not move
-    another's point; the elapsed hours of all the arm's runs in the group, failed ones included (``wall_s``, the
-    wall time inside each job process), in total and per run; the runs and the failed ones. The twins and the
-    implementation variants are left out; a budget with no run, and a group an arm has no run in, have no row.
-    ``machines`` (budget name -> ``machine_of`` its dir) gives each row its budget's ``workers`` and
-    ``cpu_model``, and ``comparable``: whether its hours can be set on one axis with those of the protocol's own
-    budget (the one budget of the table with ``_common.E_SIZE`` members and ``E_TEST`` challengers), as
-    ``_comparable`` reads the two machines; with no such budget or more than one, None on every row but those of a
-    budget whose runs were made on more than one machine or worker count (False). Without ``machines`` the three
-    are None."""
-    cols = ["budget", "e_size", "e_test", "arm", "group", "ari", "hours_total", "hours_per_run", "n_runs",
-            "n_failed", "n_cells", "workers", "cpu_model", "comparable"]
+def _budget_frames(budgets: dict[str, pd.DataFrame], metric: str = METRIC) -> dict[str, pd.DataFrame]:
+    """Per budget of ``budgets`` (budget name -> its runs), the runs of the budget arms, the twins and the
+    implementation variants left out, with ``ok`` (the run is ok and has ``metric``; rows without ``status`` read as
+    ok) and the stream ``group``; a budget left with no run has no entry. ``metric``, ``wall_s``, ``e_size`` and
+    ``e_test``, which a failed run's row lacks (``run._failed_row``), are columns even when no row has them."""
     frames = {}
     for name, runs in budgets.items():
         if runs.empty or "arm" not in runs:
@@ -507,10 +513,40 @@ def budget_table(budgets: dict[str, pd.DataFrame], metric: str = METRIC,
                  & ~runs["algo"].isin(list(C.IMPL_VARIANTS))].copy()
         if r.empty:
             continue
+        for c in (metric, "wall_s", "e_size", "e_test"):
+            if c not in r:
+                r[c] = np.nan
         r["ok"] = r["status"].eq("ok") if "status" in r else True
         r["ok"] &= r[metric].notna()
         r["group"] = r["fold"].map(C.stream_group)
         frames[name] = r
+    return frames
+
+
+def budget_table(budgets: dict[str, pd.DataFrame], metric: str = METRIC,
+                 machines: dict[str, dict] | None = None, reference: str | None = None) -> pd.DataFrame:
+    """``budgets``: budget name -> its runs (``latest_runs``; rows without ``status`` read as ok). Per (budget,
+    arm, stream group): the tail ARI over the (algo, fold, seed) runs that are ok under EVERY budget with that
+    arm (seeds averaged within an (algo, fold) cell, then cells), so a run failing under one budget does not move
+    another's point; the elapsed hours of the arm's ok runs in the group (``wall_s``, the wall time inside each job
+    process), in total and per ok run (NaN without one): a failed run's row records no duration
+    (``run._failed_row``), so a failed run is in no hours and an arm with failed runs is understated (a timed-out
+    run ran at least its time limit); the runs, failed ones included, and the failed ones. A failed row never
+    decides the sizes: ``e_size`` and ``e_test`` are those of the slice's first ok run, or of the budget's first ok
+    run when the slice has none, None when the budget has no ok run. The twins and the implementation variants are
+    left out; a budget with no run, and a group an arm has no run in, have no row.
+    ``machines`` (budget name -> ``machine_of`` its dir) gives each row its budget's ``workers`` and
+    ``cpu_model``, and ``comparable``: whether its hours can be set on one axis with those of the reference budget
+    (``reference_budget``: the budget ``reference`` names, which must be one of ``budgets``, or by default the
+    protocol's own, the one budget of the table with ``_common.E_SIZE`` members and ``E_TEST`` challengers), as
+    ``_comparable`` reads the two machines; with no such budget in the table or more than one, None on every row but
+    those of a budget whose runs were made on more than one machine or worker count (False). Without ``machines``
+    the three are None."""
+    if reference is not None and reference not in budgets:
+        raise ValueError(f"the reference budget {reference!r} is not one of the budgets {sorted(budgets)}")
+    cols = ["budget", "e_size", "e_test", "arm", "group", "ari", "hours_total", "hours_per_run", "n_runs",
+            "n_failed", "n_cells", "workers", "cpu_model", "comparable"]
+    frames = _budget_frames(budgets, metric)
     common = {}
     for arm in BUDGET_ARMS:
         sets = [set(map(tuple, f.loc[f["ok"] & (f["arm"] == arm), KEY].astype(str).values))
@@ -518,30 +554,122 @@ def budget_table(budgets: dict[str, pd.DataFrame], metric: str = METRIC,
         common[arm] = set.intersection(*sets) if sets else set()
     rows = []
     for name, r in sorted(frames.items()):
+        own = _sizes(r[r["ok"]])
         for (arm, group), g in r.groupby(["arm", "group"], sort=True):
             keep = g["ok"] & pd.Series([k in common[arm] for k in map(tuple, g[KEY].astype(str).values)],
                                        index=g.index)
             cells = g[keep].groupby(["algo", "fold"])[metric].mean()
-            hours = pd.to_numeric(g["wall_s"], errors="coerce").fillna(0.0).sum() / 3600.0
-            rows.append({"budget": name, "e_size": int(g["e_size"].iloc[0]), "e_test": int(g["e_test"].iloc[0]),
+            timed = pd.to_numeric(g.loc[g["ok"], "wall_s"], errors="coerce").dropna()   # a failed row has none
+            hours = timed.sum() / 3600.0 if len(timed) else np.nan
+            per_run = hours / len(timed) if len(timed) else np.nan
+            e, c = (s if s is not None else b for s, b in zip(_sizes(g[g["ok"]]), own))
+            rows.append({"budget": name, "e_size": e, "e_test": c,
                          "arm": arm, "group": group, "ari": float(cells.mean()) if len(cells) else np.nan,
-                         "hours_total": float(hours), "hours_per_run": float(hours / len(g)), "n_runs": int(len(g)),
+                         "hours_total": float(hours), "hours_per_run": float(per_run), "n_runs": int(len(g)),
                          "n_failed": int((~g["ok"]).sum()), "n_cells": int(len(cells))})
     machines = machines or {}
-    protocol = {r["budget"] for r in rows if (r["e_size"], r["e_test"]) == (C.E_SIZE, C.E_TEST)}
-    reference = machines.get(protocol.pop()) if len(protocol) == 1 else None
+    ref = machines.get(reference_budget(pd.DataFrame(rows, columns=cols), reference))
     for r in rows:
         m = machines.get(r["budget"]) or {}
-        r.update(workers=m.get("workers"), cpu_model=m.get("cpu_model"), comparable=_comparable(m, reference))
-    return pd.DataFrame(rows, columns=cols)
+        r.update(workers=m.get("workers"), cpu_model=m.get("cpu_model"), comparable=_comparable(m, ref))
+    out = pd.DataFrame(rows, columns=cols)
+    for c in ("e_size", "e_test"):                    # whole numbers beside None, not floats beside NaN
+        if out[c].isna().any():
+            out[c] = pd.Series([None if pd.isna(v) else int(v) for v in out[c]], index=out.index, dtype=object)
+    return out
 
 
-def machine_note(table: pd.DataFrame) -> str:
+def _sizes(runs: pd.DataFrame) -> tuple[int | None, int | None]:
+    """``e_size`` and ``e_test`` of the first of ``runs`` that records each; None for one none records."""
+    first = [runs[c].dropna() for c in ("e_size", "e_test")]
+    return tuple(int(v.iloc[0]) if len(v) else None for v in first)
+
+
+def _reference(table: pd.DataFrame, reference: str | None = None) -> tuple[str, list[str]]:
+    """How the budgets reading names the budget the others are set against, and the budgets of ``table``
+    (``budget_table``'s columns) that are it: the budget ``reference`` names, or by default the protocol's own, every
+    budget with ``_common.E_SIZE`` members and ``E_TEST`` challengers. A budget without a row is not in the table."""
+    if reference is None:
+        return (f"the protocol's own budget ({C.E_SIZE} members, {C.E_TEST} challengers)",
+                sorted(set(table.loc[(table["e_size"] == C.E_SIZE) & (table["e_test"] == C.E_TEST), "budget"])))
+    rows = table[table["budget"] == reference]
+    if rows.empty:
+        return f"the reference budget {reference}", []
+    e, c = rows["e_size"].iloc[0], rows["e_test"].iloc[0]
+    return f"the reference budget {reference} ({e} members, {c} challengers)", [reference]
+
+
+def reference_budget(table: pd.DataFrame, reference: str | None = None) -> str | None:
+    """The budget of ``table`` the others are set against (``_reference``); None when the table holds none, or more
+    than one budget with the protocol's sizes."""
+    held = _reference(table, reference)[1]
+    return held[0] if len(held) == 1 else None
+
+
+#: The columns of ``against_protocol``.
+AGAINST_COLS = ["budget", "e_size", "e_test", "arm", "group", "reference", "value", "delta", "t_low", "t_high",
+                "n_blocks", "n_blocks_above_0", "n_blocks_below_0", "n_cells", "margin", "inside_margin", "hours_ratio"]
+
+
+def against_protocol(budgets: dict[str, pd.DataFrame], quality: pd.DataFrame, reference: str | None,
+                     margin: float | None = None, metric: str = METRIC) -> pd.DataFrame:
+    """Every (budget, arm) of ``budgets`` (``budget_table``'s input) set against the online arm of the budget
+    ``reference``, continued tuning there; that arm itself has no row, the reference's other arms have one. Per
+    stream group, ``delta``: this arm at this budget minus that online arm, paired on the (algo, fold, seed) runs both
+    hold with an ok reading of ``metric``, averaged over the seeds of an (algo, fold) cell, then as ``variant_tables``
+    averages (``_block_means``: in a source block each algorithm's cells, then the algorithms, then the blocks), with
+    the Student interval over the blocks (``t_low``, ``t_high``: none with one block), the two sides averaged the
+    same way (``reference``, ``value``) and the blocks above and below 0; the twins and the implementation variants
+    left out, and a (budget, arm, group) with no ok paired run has no row. ``inside_margin``: whether that interval
+    lies strictly within (-``margin``, +``margin``); None without an interval or without a margin. ``hours_ratio``:
+    the elapsed time (``wall_s``) of this budget and arm summed over the runs ``delta`` pairs in the group, over
+    that of the reference's online arm summed over the same runs (NaN when one of those runs records no duration
+    or the reference's sum is 0), given only where ``quality`` (``budget_table`` of the same budgets) marks this
+    budget ``comparable`` with the reference. A failed run has no reading and no duration (``run._failed_row``), so
+    a run that failed on either side is in neither sum; ``n_failed`` of ``quality`` counts each side's failed runs.
+    No row without a reference."""
+    frames = _budget_frames(budgets, metric)
+    if reference is None or reference not in frames:
+        return pd.DataFrame(columns=AGAINST_COLS)
+    ref = frames[reference]
+    on = ref.loc[ref["ok"] & (ref["arm"] == ONLINE), [*KEY, metric, "wall_s"]].rename(
+        columns={metric: "reference", "wall_s": "reference_s"})
+    hours = quality.set_index(["budget", "arm", "group"]) if len(quality) else pd.DataFrame()
+    rows = []
+    for name, r in sorted(frames.items()):
+        for arm, g in r[r["ok"]].groupby("arm", sort=True):
+            if (name, arm) == (reference, ONLINE):
+                continue
+            pairs = g[[*KEY, metric, "wall_s"]].rename(columns={metric: "value", "wall_s": "value_s"}).merge(on, on=KEY)
+            if pairs.empty:
+                continue
+            pairs["delta"] = pairs["value"] - pairs["reference"]
+            pairs["group"] = pairs["fold"].map(C.stream_group)
+            cells = pairs.groupby(["algo", "fold"], sort=True)[["reference", "value", "delta"]].mean().reset_index()
+            cells = cells.assign(group=cells["fold"].map(C.stream_group), block=cells["fold"].map(C.source_block))
+            for b in _block_means(cells, ["reference", "value", "delta"], C.STREAM_GROUPS):
+                inside = (None if margin is None or pd.isna(b["t_low"])
+                          else bool(-margin < b["t_low"] and b["t_high"] < margin))
+                ratio = np.nan
+                if (name, arm, b["group"]) in hours.index:
+                    comparable = hours.loc[(name, arm, b["group"]), "comparable"]
+                    paired = pairs[pairs["group"] == b["group"]]
+                    mine, base = (pd.to_numeric(paired[c], errors="coerce").sum(skipna=False)
+                                  for c in ("value_s", "reference_s"))
+                    if not pd.isna(comparable) and bool(comparable) and base > 0:
+                        ratio = float(mine / base)
+                rows.append({"budget": name, "e_size": int(g["e_size"].iloc[0]), "e_test": int(g["e_test"].iloc[0]),
+                             "arm": arm, **b, "margin": np.nan if margin is None else float(margin),
+                             "inside_margin": inside, "hours_ratio": ratio})
+    return pd.DataFrame(rows, columns=AGAINST_COLS)
+
+
+def machine_note(table: pd.DataFrame, reference: str | None = None) -> str:
     """The paragraph of the ``budgets`` reading on its cost axis: what the hours are, when the hours of two
     budgets can be set on one axis, and which budgets of ``table`` (``budget_table``) are not comparable with the
-    protocol's own or not known to be."""
-    ref = f"the protocol's own budget ({C.E_SIZE} members, {C.E_TEST} challengers)"
-    protocol = sorted(set(table.loc[(table["e_size"] == C.E_SIZE) & (table["e_test"] == C.E_TEST), "budget"]))
+    reference budget (the one ``reference`` names, by default the protocol's own: ``_reference``) or not known to
+    be."""
+    ref, protocol = _reference(table, reference)
     per = table.drop_duplicates("budget").set_index("budget")["comparable"]
     off = [b for b, v in per.items() if not pd.isna(v) and not v]
     unknown = [b for b, v in per.items() if pd.isna(v)]
@@ -551,11 +679,16 @@ def machine_note(table: pd.DataFrame) -> str:
         first, unknown = [f"No budget is marked comparable with {ref}: it is {held}."], []   # says it for all
     elif not off and not unknown:
         first = [f"Every budget ran on the machine of {ref}, with the same number of workers."]
+    own = "the protocol's own" if reference is None else reference
     last = [*first, *([f"Not comparable with {ref}: {', '.join(off)}."] if off else []),
-            *([f"Not known (no machine recorded for the budget or for the protocol's own): {', '.join(unknown)}."]
+            *([f"Not known (no machine recorded for the budget or for {own}): {', '.join(unknown)}."]
               if unknown else [])]
-    return ("The hours are the elapsed wall time inside the job processes (`wall_s`), summed over the runs, failed "
-            "runs included. They depend on the machine and on how many workers shared it: the hours of two budgets "
+    return ("The hours are the elapsed wall time inside the job processes (`wall_s`) of the ok runs with a "
+            "reading, summed (`hours_total`) and per such run (`hours_per_run`); `n_failed` counts the other runs. A "
+            "failed job (timeout, error, out of memory) has no recorded duration: it is counted in `n_runs` and "
+            "`n_failed` and is not in the hours, so the hours of an arm with failed jobs are understated (a timed-out "
+            "job ran at least its time limit). "
+            "The hours depend on the machine and on how many workers shared it: the hours of two budgets "
             "can be set on one axis only when both ran on one kind of machine (`cpu_model`) with the same number of "
             "workers (`workers`), as the dir's `environment.jsonl` records them (its campaign manifest without one). "
             "The same worker count is not the same load: which arms shared the pool with the budget's is not checked "
@@ -565,26 +698,85 @@ def machine_note(table: pd.DataFrame) -> str:
             + " ".join(last))
 
 
+def against_note(table: pd.DataFrame, reference: str | None = None, margin: float | None = None) -> str:
+    """The paragraph of the ``budgets`` reading on ``against_protocol``: what is set against what and how it is
+    averaged, why ``delta`` is not the gap of two points of ``quality_cost``, at which budgets of ``table``
+    (``budget_table``) each kept-set arm was read, what ``inside_margin`` means, how it differs from the verdict of
+    ``followup equivalence`` and where its margin comes from, what the table can and cannot show, which of its rows
+    repeat declared contrasts, and what ``hours_ratio`` is over and when it is given."""
+    ref, held = _reference(table, reference)
+    if len(held) != 1:
+        why = "not in this table" if not held else f"held by more than one budget ({', '.join(held)})"
+        return f"`against_protocol` has no rows: {ref} is {why}."
+    if not ((table["budget"] == held[0]) & (table["arm"] == ONLINE)).any():
+        return f"`against_protocol` has no rows: {ref} has no run of its online arm ({ONLINE})."
+    order = table.sort_values(["e_size", "e_test"], ascending=False)
+    at = {arm: list(dict.fromkeys(order.loc[order["arm"] == arm, "budget"])) for arm in KEPT_SET_ARMS}
+    kept = "; ".join(f"{arm} at {', '.join(bs) if bs else 'no budget'}" for arm, bs in at.items())
+    given = ("No margin was given (`--margin`): `margin` and `inside_margin` are empty." if margin is None else
+             f"The margin, {margin} in tail ARI, is the value of `--margin`; the run plan's steps hand it the declared "
+             "absolute equivalence margin (`equivalence.absolute` of the declared analysis), the one followup "
+             "equivalence reads.")
+    return (f"`against_protocol` sets each (budget, arm) against continued tuning at {ref}, its "
+            f"online arm ({ONLINE}), which has no row of its own: every (budget, arm, stream group) with an ok paired "
+            "run is listed and none is chosen; one without an ok paired run is left out. "
+            "`delta` is this arm at this budget minus that online arm, on the (algorithm, stream, seed) runs both "
+            "hold with an ok reading, averaged over the seeds of an (algorithm, stream) cell, then in a source block "
+            "over each algorithm's cells, then over the algorithms, then over the blocks of the stream group, with a "
+            f"{BLOCK_LEVEL:.0%} Student interval over the blocks (`t_low`, `t_high`; none with one block); "
+            "`reference` and `value` are the two sides averaged the same way, and `n_blocks_above_0` and "
+            "`n_blocks_below_0` count the blocks on each side of 0. `delta` is a paired difference that weighs each "
+            "source block once, while `ari` in `quality_cost` is a flat mean over the (algorithm, stream) cells that "
+            "every budget with the arm holds: the two weigh the streams differently (on the run plan's real streams "
+            "INSECTS is one block of seven but 7 of the 13 streams) and need not stand on the same runs, so their "
+            "gaps differ by construction and `delta` is not the gap between two points of `quality_cost`. "
+            "The kept-set arms (the E members of the ensemble at the freeze, E being the budget's, kept after the "
+            "freeze and chosen among, or renewed by fresh copies of their configurations; nothing new searched for) "
+            f"are read at the budgets that ran them: {kept}. `inside_margin` "
+            "is true when the whole interval lies strictly within (-`margin`, +`margin`), a difference shown smaller "
+            "than the margin in either direction, and empty without an interval or without a margin. It is not the "
+            "equivalence verdict of `followup equivalence`, which reads a 90% interval (two one-sided tests at 5% "
+            f"each) and gives one of three verdicts: the {BLOCK_LEVEL:.0%} interval here is wider, so the flag is "
+            "stricter, nearly out of reach with the three or four blocks of a synthetic group, and a false flag is "
+            f"not evidence of a difference. {given} The table is descriptive: no combination of budget and arm was "
+            "declared beforehand and the intervals are not adjusted over the combinations, so the table positions "
+            "the kept sets and does not by itself show that a cheap simple procedure suffices. When the reference is "
+            "the protocol's own budget, a row of one of its other arms on the real streams repeats, with the sign "
+            "flipped and an unadjusted interval, the declared contrast of family `real` that sets the online arm "
+            "against that arm, where the family declares one: the declared analysis reads it. "
+            "`hours_ratio` is the hours of this budget and arm over those of the reference's online arm in the same "
+            "stream group, each summed over the runs `delta` pairs, so that the two sides stand on the same runs; "
+            "given only where `comparable` is True: between budgets run on one kind of machine with one number of "
+            "workers. A job that failed (timeout, error, out of memory) has no recorded duration and no reading, so "
+            "its run is in neither side: a budget whose jobs failed can look cheaper or dearer than it was (a "
+            "timed-out job ran at least its time limit), and `n_failed` of both sides is in `quality_cost`.")
+
+
 def budget_marks(comparable: list) -> tuple[list[int], list[int]]:
     """How the quality-cost figure draws the budgets of one arm, given in the order of their hours (``comparable``
     of each, as ``budget_table`` gives it): the positions drawn with a filled marker and joined, in that order, by
-    the arm's line (the budgets comparable with the protocol's own) and those drawn with a hollow marker and joined
+    the arm's line (the budgets comparable with the reference budget) and those drawn with a hollow marker and joined
     to nothing (not comparable, or not known: their hours cannot be read on the line's axis)."""
     solid = [i for i, v in enumerate(comparable) if not pd.isna(v) and bool(v)]
     return solid, [i for i in range(len(comparable)) if i not in solid]
 
 
-#: What a hollow marker of the quality-cost figure says.
-HOLLOW_NOTE = (f"hollow: not run on the machine and worker count of E{C.E_SIZE}C{C.E_TEST}, or not known; "
-               "joined by no line")
+def hollow_note(reference: str = f"E{C.E_SIZE}C{C.E_TEST}") -> str:
+    """What a hollow marker of the quality-cost figure says, ``reference`` the label of the reference budget."""
+    return f"hollow: not run on the machine and worker count of {reference}, or not known; joined by no line"
 
 
-def quality_cost_figure(g: pd.DataFrame, group: str):
+#: What a hollow marker of the quality-cost figure says when the reference is the protocol's own budget.
+HOLLOW_NOTE = hollow_note()
+
+
+def quality_cost_figure(g: pd.DataFrame, group: str, note: str = HOLLOW_NOTE):
     """The quality-cost figure of one stream group (``g``: its rows of ``budget_table``): tail ARI against elapsed
-    hours; per arm, a line through the budgets comparable with the protocol's own (``budget_marks``) and a hollow
-    marker, on no line, for each other budget, with ``HOLLOW_NOTE`` under the axes when there is one. Every budget
-    is drawn. A table made without ``machines`` knows no machine, so all its budgets are hollow and no cost curve is
-    drawn: the points are there to read, but none is set on one hours axis with another."""
+    hours; per arm, a line through the budgets comparable with the reference budget (``budget_marks``) and a hollow
+    marker, on no line, for each other budget, with ``note`` (``hollow_note`` of the reference) under the axes when
+    there is one. Every budget is drawn. A table made without ``machines`` knows no machine, so all its budgets are
+    hollow and no cost curve is drawn: the points are there to read, but none is set on one hours axis with
+    another."""
     import matplotlib
 
     matplotlib.use("Agg")
@@ -606,22 +798,26 @@ def quality_cost_figure(g: pd.DataFrame, group: str):
     ax.set_xlabel("elapsed hours"), ax.set_ylabel("tail ARI"), ax.set_title(f"{group} streams")
     ax.legend(fontsize=7)
     if any_hollow:
-        fig.text(0.5, 0.01, HOLLOW_NOTE, ha="center", va="bottom", fontsize=6)
+        fig.text(0.5, 0.01, note, ha="center", va="bottom", fontsize=6)
     fig.tight_layout(rect=(0, 0.04 if any_hollow else 0, 1, 1))
     return fig
 
 
-def budget_figure(table: pd.DataFrame, out: Path) -> list[Path]:
+def budget_figure(table: pd.DataFrame, out: Path, reference: str | None = None) -> list[Path]:
     """One figure per stream group (``quality_cost_figure``): tail ARI against elapsed hours, a line per arm through
-    the budgets comparable with the protocol's own, a hollow marker for each other budget."""
+    the budgets comparable with the reference budget (``reference_budget``), a hollow marker for each other
+    budget."""
     import matplotlib
 
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
+    ref = table[table["budget"] == reference_budget(table, reference)]
+    note = (hollow_note(f"E{ref['e_size'].iloc[0]}C{ref['e_test'].iloc[0]}") if len(ref)
+            else HOLLOW_NOTE if reference is None else hollow_note(reference))
     paths = []
     for group, g in table.dropna(subset=["ari"]).groupby("group", sort=True):
-        fig = quality_cost_figure(g, group)
+        fig = quality_cost_figure(g, group, note)
         path = Path(out) / f"quality_cost_{group}.png"
         fig.savefig(path, dpi=150)
         plt.close(fig)
@@ -636,12 +832,42 @@ def budget_figure(table: pd.DataFrame, out: Path) -> list[Path]:
 #: What identifies a run in both dirs of a variant reading.
 VARIANT_KEY = ["algo", "fold", "arm", "seed", "model_seed"]
 #: The run-row fields that must be the same in a variant run and its base run, the one named by
-#: ``--differs-in`` left out: what the run reads and how it is tuned and scored. Logging switches (shadow
-#: members, the snapshot evaluation, member logs) are not in it: they change no reading.
+#: ``--differs-in`` left out: what the run reads and how it is tuned and scored. The settings it leaves out are
+#: in ``VARIANT_NOT_COMPARED``.
 VARIANT_PROTOCOL = ("h", "n_samples", "n_samples_cap", "e_size", "e_test", "freeze_after_window", "stream_scaling",
                     "scaling_window", "seed_policy", "score_partition", "tie_break", "selection_signal", "p_reset",
                     "half_life_frac", "lam", "runtime_factor", "max_memory_mb", "max_micro_clusters", "data_seed",
-                    "stream_sha256", "pins")
+                    "stream_sha256", "pins", "calibration_seed", "scaling_rule", "prefix_scaling", "sampler",
+                    "reinit_after_freeze", "freeze_mode", "log_signals", "unit_override", "params_override",
+                    "tail_freeze_window", "tail_from")
+#: The settings of a run that the pairing neither keys on (``VARIANT_KEY``) nor compares (``VARIANT_PROTOCOL``),
+#: each with its kind and reason. ``logging``: a switch, a log's path or its schema: it writes a log or a reading
+#: beside the run's and changes no reading (shadow members, snapshot readings, member logs). ``derived``: a field
+#: that follows from compared ones, or from the code alone. ``not on rows``: a setting no run row carries,
+#: compared between the campaign configs of the plan's variant steps instead (tests/test_v2_campaign_files.py).
+VARIANT_NOT_COMPARED: dict[str, tuple[str, str]] = {
+    "shadow_size": ("logging", "shadow members: scored apart, in no selection, drawing nothing from the tuner"),
+    "snapshot_eval": ("logging", "snapshot readings, made on copies of the members"),
+    "log_members": ("logging", "member logs (a campaign key; a job holds the log's path, member_log)"),
+    "member_log": ("logging", "the member log's path"),
+    "shadow_log": ("logging", "the shadow log's path"),
+    "lifecycle_log": ("logging", "the lifecycle log's path"),
+    "lifecycle_schema": ("logging", "the lifecycle log's schema"),
+    "prediction_log": ("logging", "every member's predictions (a path on a job, true on a row)"),
+    "tuner_seed": ("derived", "seed, seed_policy and arm"),
+    "online_model_seed": ("derived", "model_seed of the arms that tune"),
+    "config_id": ("derived", "it names the point unit_override or params_override gives"),
+    "data_seed_mode": ("derived", "data_seed, and realisation under per_run"),
+    "realisation": ("derived", "data_seed"),
+    "external_metrics": ("derived", "cmm"),
+    "min_true_classes": ("derived", "the code: no job sets it"),
+    "tie_break_rule": ("derived", "tie_break"),
+    "ari_basis": ("derived", "score_partition"),
+    "start_params": ("derived", "algo, h and the stream"),
+    "constructor_params": ("derived", "start_params and pins"),
+    "cmm": ("not on rows", "whether CMM is read"),
+    "signal_noise": ("not on rows", "how the label-free signals read a sentinel label"),
+}
 VARIANT_PAIR_COLS = [*VARIANT_KEY, "base", "variant", "delta", "base_setting", "variant_setting", "status"]
 VARIANT_CELL_COLS = ["algo", "fold", "arm", "group", "block", "base", "variant", "delta", "n_pairs", "se"]
 VARIANT_GROUP_COLS = ["arm", "group", "n_blocks", "n_cells", "base", "variant", "delta", "t_low", "t_high",
@@ -714,11 +940,40 @@ def variant_pairs(base: pd.DataFrame, variant: pd.DataFrame, differs_in: str, me
     return pd.DataFrame(rows, columns=VARIANT_PAIR_COLS)
 
 
+#: The level of the Student interval over the source blocks (``_block_means``).
+BLOCK_LEVEL = 0.95
+
+
+def _block_means(cells: pd.DataFrame, values: list[str], groups) -> list[dict]:
+    """Per stream group of ``groups`` (``all``: every block) that has a cell: ``cells`` holds one row per (algo,
+    fold) cell with its ``group``, its source ``block`` and ``values``, ``delta`` among them. In a source block each
+    algorithm's cells are averaged first, then the algorithms, then the blocks, so that an algorithm that ran more
+    streams of a block weighs no more; ``n_blocks``, ``n_cells``, the means of ``values``, the Student interval of
+    ``delta`` over the blocks at ``BLOCK_LEVEL`` (``t_low``, ``t_high``; NaN with one block) and the blocks above
+    and below 0."""
+    per_algo = cells.groupby(["group", "block", "algo"], sort=True)[values].mean()
+    blocks = per_algo.groupby(["group", "block"], sort=True)[values].mean().reset_index()
+    out = []
+    for group in groups:
+        bs = blocks if group == "all" else blocks[blocks["group"] == group]
+        if bs.empty:
+            continue
+        _, low, high = I.t_interval(bs["delta"].tolist(), BLOCK_LEVEL)
+        out.append({"group": group, "n_blocks": int(len(bs)),
+                    "n_cells": int(len(cells if group == "all" else cells[cells["group"] == group])),
+                    **{v: float(bs[v].mean()) for v in values}, "t_low": low, "t_high": high,
+                    "n_blocks_above_0": int((bs["delta"] > 0).sum()), "n_blocks_below_0": int((bs["delta"] < 0).sum())})
+    return out
+
+
 def variant_tables(base: pd.DataFrame, variant: pd.DataFrame, differs_in: str, metric: str = METRIC,
                    attempted: pd.DataFrame | None = None) -> dict[str, pd.DataFrame]:
     """``variant_pairs`` and its levels: ``cells`` (per (algo, fold, arm): the means over the ok pairs, their
-    number and the standard error of the mean difference over them), ``groups`` (per arm and stream group: a
-    source block's cells averaged first, then the blocks; a Student interval over the blocks, descriptive) and
+    number and the standard error of the mean difference over them), ``groups`` (per arm and stream group: in a
+    source block, each algorithm's cells averaged first, then the algorithms, then the blocks, as
+    ``analysis_support.aggregate_contrast`` averages, so that an algorithm that ran more streams of a block weighs
+    no more; a Student interval over the blocks, descriptive; the implementation variants
+    (``_common.IMPL_VARIANTS``) left out, each shown in ``cells`` against its own run in the base dir) and
     ``summary`` (the settings on each side, the pairs by status, the runs only one dir holds). ``n_base_only``
     counts the base's ok runs, among the (algo, arm) and the streams the variant dir ran or, with ``attempted``
     (``run_rows`` of the variant dir), attempted, that have no ok run of the variant dir beside them: a stream
@@ -731,19 +986,9 @@ def variant_tables(base: pd.DataFrame, variant: pd.DataFrame, differs_in: str, m
                       "base": float(g["base"].mean()), "variant": float(g["variant"].mean()),
                       "delta": float(g["delta"].mean()), "n_pairs": int(len(g)), "se": I.paired_se(g["delta"].tolist())})
     cells = pd.DataFrame(cells, columns=VARIANT_CELL_COLS)
-    groups = []
-    for arm, ca in cells.groupby("arm", sort=True):
-        blocks = ca.groupby(["group", "block"], sort=True)[["base", "variant", "delta"]].mean().reset_index()
-        for group in [*C.STREAM_GROUPS, "all"]:
-            bs = blocks if group == "all" else blocks[blocks["group"] == group]
-            if bs.empty:
-                continue
-            _, low, high = I.t_interval(bs["delta"].tolist())
-            groups.append({"arm": arm, "group": group, "n_blocks": int(len(bs)),
-                           "n_cells": int(len(ca if group == "all" else ca[ca["group"] == group])),
-                           "base": float(bs["base"].mean()), "variant": float(bs["variant"].mean()),
-                           "delta": float(bs["delta"].mean()), "t_low": low, "t_high": high,
-                           "n_blocks_above_0": int((bs["delta"] > 0).sum()), "n_blocks_below_0": int((bs["delta"] < 0).sum())})
+    groups, values = [], ["base", "variant", "delta"]
+    for arm, ca in cells[~cells["algo"].isin(list(C.IMPL_VARIANTS))].groupby("arm", sort=True):
+        groups += [{"arm": arm, **g} for g in _block_means(ca, values, [*C.STREAM_GROUPS, "all"])]
     held = lambda df: {tuple(_setting(r.get(k)) for k in VARIANT_KEY) for r in df.to_dict("records")}  # noqa: E731
     kb, kv = held(_variant_base(base, variant, attempted)), held(variant)
     summary = pd.DataFrame([{
@@ -755,6 +1000,190 @@ def variant_tables(base: pd.DataFrame, variant: pd.DataFrame, differs_in: str, m
         "n_no_reading": int((pairs["status"] == "no reading").sum()),
         "n_base_only": len(kb - kv), "n_variant_only": len(kv - kb)}], columns=VARIANT_SUMMARY_COLS)
     return {"groups": pd.DataFrame(groups, columns=VARIANT_GROUP_COLS), "cells": cells, "pairs": pairs, "summary": summary}
+
+
+# --- the same-identity variants beside their designs (sensitivity) ------------------------------------------------
+
+#: The prediction hashes of a window row on which a variant's run and its design's are compared: those of the
+#: predictions the incumbent (``pred_sha``) and the lagged member (``lag_pred_sha``) made in sequence over the window
+#: (``confstream.prediction_hash``). Under ``score_partition: snapshot`` the lagged reading scores a snapshot of the
+#: lagged member taken at the start of the window, whose hash (``pre_pred_sha``) only the member logs carry: the
+#: check here is of the predictions the runs made in sequence.
+PREDICTION_FIELDS = ("pred_sha", "lag_pred_sha")
+#: The status of a variant run that no ok design run pairs with.
+NO_DESIGN = "no design run"
+SAME_ID_PAIR_COLS = ["algo", "fold", "variant_of", "arm", "seed", "model_seed", "variant", "design", "delta", "status"]
+PREDICTION_COLS = ["same_predictions", "n_windows", "first_differing_window"]
+SAME_ID_ARM_COLS = ["fold", "variant_of", "arm", "variant", "design", "delta", "low", "high", "se", "n_realisations",
+                    "n_pairs", "n_same_predictions", "n_other_predictions", "n_not_logged"]
+SAME_ID_GAIN_COLS = ["fold", "variant_of", "gain_variant", "gain_design", "delta", "low", "high", "se",
+                     "n_realisations", "n_cells"]
+
+
+def same_identity_pairs(designs: pd.DataFrame, variants: pd.DataFrame, metric: str = METRIC,
+                        arms=None) -> pd.DataFrame:
+    """Every run of a same-identity variant (``same_identity_design``) among ``variants`` under ``arms`` (by default
+    the arms ``designs`` holds), beside the run of its design among ``designs`` with the same algorithm, arm, seed and
+    model seed (both ok runs): ``variant_pairs`` on the variant's stream mapped to its design (``variant_of``), with
+    ``stream_sha256``, the stream's digest, as the field the two runs differ in (it covers the labels; the points
+    are the same). ``status`` is ``variant_pairs``', or ``NO_DESIGN`` for a variant run no design run pairs with;
+    ``variant`` and ``design`` are the two readings of ``metric``, ``delta`` = variant - design."""
+    if arms is None:
+        arms = set(designs["arm"]) if len(designs) else set()
+    v = (variants[variants["fold"].map(same_identity_design).notna() & variants["arm"].isin(list(arms))]
+         if len(variants) else variants)
+    if v.empty:
+        return pd.DataFrame(columns=SAME_ID_PAIR_COLS)
+    mapped = v.assign(fold=v["fold"].map(same_identity_design))
+    key = lambda r: tuple(_setting(r.get(k)) for k in VARIANT_KEY)  # noqa: E731
+    found = {key(p): p for p in variant_pairs(designs, mapped, "stream_sha256", metric).to_dict("records")}
+    rows = []
+    for fold, r in zip(v["fold"], mapped.to_dict("records")):
+        p = found.get(key(r))
+        read = ({"variant": pd.to_numeric(r.get(metric), errors="coerce"), "design": np.nan, "delta": np.nan,
+                 "status": NO_DESIGN} if p is None else
+                {"variant": p["variant"], "design": p["base"], "delta": p["delta"], "status": p["status"]})
+        rows.append({"algo": r["algo"], "fold": fold, "variant_of": r["fold"], "arm": r["arm"], "seed": r.get("seed"),
+                     "model_seed": r.get("model_seed"), **read})
+    return pd.DataFrame(rows, columns=SAME_ID_PAIR_COLS)
+
+
+def prediction_windows(out_dir: Path, folds, arms) -> pd.DataFrame:
+    """``VARIANT_KEY``, the window and ``PREDICTION_FIELDS`` of every window row of ``out_dir`` on the streams
+    ``folds`` under ``arms``, read line by line (the file is large); a field a row lacks is None."""
+    cols = [*VARIANT_KEY, "window", *PREDICTION_FIELDS]
+    folds, arms = set(folds), set(arms)
+    rows = [{c: r.get(c) for c in cols} for r in C.read_jsonl(Path(out_dir) / "windows.jsonl")
+            if r.get("kind") == "window" and r.get("fold") in folds and r.get("arm") in arms]
+    return pd.DataFrame(rows, columns=cols)
+
+
+def same_predictions(pairs: pd.DataFrame, variant_windows: pd.DataFrame, design_windows: pd.DataFrame) -> pd.DataFrame:
+    """``pairs`` (``same_identity_pairs``) with ``PREDICTION_COLS``, read on the window rows of the two dirs
+    (``prediction_windows``; the latest row of a window counts): ``same_predictions`` True when the variant run and
+    its design run have the same windows and, on each, the same ``PREDICTION_FIELDS``, False when they do not, None
+    when there is no design run or a run's rows carry no ``pred_sha`` (none logged, or no window row); ``n_windows``,
+    the windows both runs have; ``first_differing_window``, the first window only one of them has or on which a hash
+    differs."""
+    def by_run(w: pd.DataFrame) -> dict:
+        out: dict = {}
+        for r in w.to_dict("records"):
+            out.setdefault(tuple(_setting(r.get(k)) for k in VARIANT_KEY), {})[int(r["window"])] = tuple(
+                _setting(r.get(f)) for f in PREDICTION_FIELDS)
+        return out
+
+    var, des = by_run(variant_windows), by_run(design_windows)
+    logged = lambda run: any(h[0] != "None" for h in run.values())  # noqa: E731
+    same, n, first = [], [], []
+    for r in pairs.to_dict("records"):
+        a = var.get(tuple(_setting(r[k]) for k in ("algo", "fold", "arm", "seed", "model_seed")), {})
+        b = des.get(tuple(_setting(r[k]) for k in ("algo", "variant_of", "arm", "seed", "model_seed")), {})
+        parted = sorted(w for w in {*a, *b} if a.get(w) != b.get(w))
+        known = r["status"] != NO_DESIGN and logged(a) and logged(b)
+        same.append(not parted if known else None)
+        n.append(len(set(a) & set(b)))
+        first.append(parted[0] if known and parted else None)
+    # object columns, so that True, False and a window number stay what they are beside None
+    return pairs.assign(same_predictions=pd.Series(same, index=pairs.index, dtype=object), n_windows=n,
+                        first_differing_window=pd.Series(first, index=pairs.index, dtype=object))
+
+
+def _prediction_counts(values) -> tuple[int, int, int]:
+    """How many of ``values`` (``same_predictions``) are True, how many False and how many neither."""
+    values = list(values)
+    same, other = sum(v is True for v in values), sum(v is False for v in values)
+    return same, other, len(values) - same - other
+
+
+def same_identity_tables(pairs: pd.DataFrame, n_boot: int = 2000) -> dict[str, pd.DataFrame]:
+    """``pairs`` (``same_predictions`` of ``same_identity_pairs``) and its two readings, over the ok pairs with a
+    ``delta``, whatever their ``same_predictions``, the implementation variants (``_common.IMPL_VARIANTS``) left
+    out. ``by_arm``, per variant and arm: in
+    each realisation (seed) each algorithm's pairs averaged, then the algorithms; the means of ``variant``,
+    ``design`` and ``delta`` over the realisations, the percentile interval of ``delta`` that redraws them
+    (``interval``, as ``same_identity_variants`` reads a stream) and the standard error of that mean (``se``; NaN with
+    one); the realisations, the pairs, and the pairs by ``same_predictions``. ``gains``, per variant: online minus
+    frozen-prefix on the variant (``gain_variant``) and on the design (``gain_design``) in each (algorithm,
+    realisation) cell with an ok pair under both arms, averaged over the algorithms within a realisation, then over
+    the realisations; ``delta``, the paired difference of the two gains, with its interval and standard error."""
+    ok = pairs[pairs["status"].eq("ok") & pairs["delta"].notna() & ~pairs["algo"].isin(list(C.IMPL_VARIANTS))]
+    values = ["variant", "design", "delta"]
+    by_arm = []
+    for (fold, arm), g in ok.groupby(["fold", "arm"], sort=True):
+        per = g.groupby(["seed", "algo"])[values].mean().groupby(level="seed")[values].mean()
+        lo, hi = interval(per["delta"], n_boot)
+        same, other, unknown = _prediction_counts(g["same_predictions"])
+        by_arm.append({"fold": fold, "variant_of": same_identity_design(fold), "arm": arm,
+                       **{v: float(per[v].mean()) for v in values}, "low": lo, "high": hi,
+                       "se": I.paired_se(per["delta"].tolist()), "n_realisations": int(len(per)),
+                       "n_pairs": int(len(g)), "n_same_predictions": same, "n_other_predictions": other,
+                       "n_not_logged": unknown})
+    gains, both = [], [(v, a) for v in ("variant", "design") for a in (ONLINE, FROZEN)]
+    for fold, g in ok[ok["arm"].isin([ONLINE, FROZEN])].groupby("fold", sort=True):
+        w = g.groupby(["seed", "algo", "arm"])[["variant", "design"]].mean().unstack("arm")
+        w = w[both].dropna() if all(c in w for c in both) else w.iloc[0:0]
+        if w.empty:
+            continue
+        cells = pd.DataFrame({"gain_variant": w[("variant", ONLINE)] - w[("variant", FROZEN)],
+                              "gain_design": w[("design", ONLINE)] - w[("design", FROZEN)]})
+        cells["delta"] = cells["gain_variant"] - cells["gain_design"]
+        per = cells.groupby(level="seed").mean()
+        lo, hi = interval(per["delta"], n_boot)
+        gains.append({"fold": fold, "variant_of": same_identity_design(fold),
+                      **{c: float(per[c].mean()) for c in ("gain_variant", "gain_design", "delta")}, "low": lo,
+                      "high": hi, "se": I.paired_se(per["delta"].tolist()), "n_realisations": int(len(per)),
+                      "n_cells": int(len(cells))})
+    return {"pairs": pairs, "by_arm": pd.DataFrame(by_arm, columns=SAME_ID_ARM_COLS),
+            "gains": pd.DataFrame(gains, columns=SAME_ID_GAIN_COLS)}
+
+
+def same_identity_note(pairs: pd.DataFrame, designs: Path, metric: str, unread: list[str]) -> list[str]:
+    """The paragraphs of the ``same-identity`` reading on ``pairs`` (``same_predictions``): what it reads and what a
+    mean of per-window ARIs lets it show, how the pairs are formed, what ``same_predictions`` checks and how many
+    pairs made the same predictions, how the two tables average. ``unread``: the arms of the variant runs that the
+    designs dir ``designs`` did not run."""
+    known = pairs[pairs["status"] != NO_DESIGN]
+    same, other, unknown = _prediction_counts(known["same_predictions"])
+    left = sorted(set(pairs["algo"]) & set(C.IMPL_VARIANTS))
+    return [
+        f"Each same-identity variant of this dir (`param_drift.E8_SAME_ID_SCENARIOS`) beside its design (`variant_of`) "
+        f"in `{designs}`, on `{metric}`; `delta` = the variant minus the design. A variant is its design's points, "
+        "realisation by realisation; what differs is whether a cluster keeps its label across a change (a component "
+        "that persists keeps its class id in the variant and is given a new one in the design). This is a "
+        "sensitivity reading, outside the declared families. A per-window ARI does not depend on "
+        "how the classes of a window are named, so on a mean of per-window ARIs (the protocol's "
+        f"`{METRIC}`) two runs with the same predictions can differ only on the windows that contain a change: "
+        "their `delta` is small by construction, and exactly 0 on a design whose change falls on a window boundary (as "
+        "`mixed_drift`'s does). This reading therefore cannot show that the labelling does not matter; that would "
+        "need a metric that depends on label identity across windows.",
+        "Pairs: each variant run with the design run of the same algorithm, arm, seed and model seed "
+        "(`variant_pairs`, the variant's stream mapped to its design). The two runs must agree on every field of "
+        "`VARIANT_PROTOCOL` but the stream's digest (`stream_sha256`, which covers the labels): a pair that differs in "
+        "another field, whose two digests are the same (`same setting`) or that lacks a reading is listed in `pairs` "
+        "with its status and is in no mean, as is a variant run with no ok design run beside it (`no design run`)."
+        + (f" The variant runs under {', '.join(unread)}, which `{designs}` did not run, are not read." if unread
+           else ""),
+        "`same_predictions`: whether the two runs made the same predictions window by window: the same windows and, "
+        "on each, the same hash of the incumbent's predictions (`pred_sha`) and of the lagged member's "
+        "(`lag_pred_sha`); empty when a run's window rows carry no hash. Both hashes are of the predictions made in "
+        "sequence over the window; under the snapshot rule (`score_partition: snapshot`) the lagged reading scores a "
+        "snapshot of the lagged member taken at the start of the window, whose hash (`pre_pred_sha`) only the member "
+        "logs carry, so the check is of the predictions the runs made in sequence. "
+        "The algorithms never see a label and the selection signal is label-free, so the two runs are expected to make "
+        "the same predictions. `delta` is the labelling's alone only for the pairs whose predictions agree; the means "
+        "of `by_arm` and `gains` take every ok pair of a protocol algorithm, those whose predictions differ "
+        "(`n_other_predictions`) or are not logged (`n_not_logged`) included. "
+        f"Of the {len(known)} pairs with both runs, {same} made the same predictions, {other} did not "
+        f"(`first_differing_window`: the first window where the two part) and {unknown} are not logged.",
+        "`by_arm`: per variant and arm, over the ok pairs: in each realisation (seed) each algorithm's pairs averaged, "
+        "then the algorithms; then the mean over the realisations, with the percentile interval that redraws them (as "
+        "`factors` reads its `same_identity` table) and the standard error of that mean (`se`). `gains`: per variant, "
+        f"online minus frozen-prefix (`{ONLINE}` - `{FROZEN}`) on the variant and on the design, in the (algorithm, "
+        "realisation) cells with an ok pair under both arms, averaged as above, and the paired difference of the two "
+        "gains (`delta`), with its interval and standard error. Descriptive: no test is declared on this reading."
+        + (f" The two tables leave out the implementation variants {', '.join(f'`{v}`' for v in left)} "
+           "(`_common.IMPL_VARIANTS`): `pairs` lists each beside its own design run, never beside the protocol "
+           "algorithms." if left else "")]
 
 
 def _markdown(df: pd.DataFrame) -> str:
@@ -793,6 +1222,14 @@ def main(argv=None) -> None:
     sp = sub.add_parser("budgets")
     sp.add_argument("--dirs", nargs="+", required=True, metavar="NAME=DIR", help="one out dir per budget")
     sp.add_argument("--out", type=Path, required=True, help="where the table and figures go")
+    sp.add_argument("--reference", metavar="NAME",
+                    help="the budget of --dirs the others are set against (default: the one with the protocol's "
+                         "E and C)")
+    sp.add_argument("--margin", type=float, help="the margin of against_protocol, in tail ARI, greater than 0 "
+                                                 "(without it the two margin columns are empty)")
+    sp.add_argument("--strict", action="store_true",
+                    help="exit 1, after writing, when quality_cost has no rows or, with a reference named or found, "
+                         "against_protocol has none")
     sp = sub.add_parser("freeze")
     sp.add_argument("--online", type=Path, required=True, help="the out dir whose online arm every point pairs with")
     sp.add_argument("--dirs", nargs="+", required=True, metavar="K=DIR", help="the frozen arm frozen after window K")
@@ -805,6 +1242,13 @@ def main(argv=None) -> None:
     sp.add_argument("--metric", default=METRIC, help="the run-row reading that is compared")
     sp.add_argument("--strict", action="store_true",
                     help="exit 1 when no pair is ok or a pair differs in another protocol field")
+    sp = sub.add_parser("same-identity")
+    sp.add_argument("--variants", type=Path, required=True, help="the out dir that ran the same-identity variants")
+    sp.add_argument("--designs", type=Path, required=True, help="the out dir that ran their designs")
+    sp.add_argument("--metric", default=METRIC, help="the run-row reading that is compared")
+    sp.add_argument("--strict", action="store_true",
+                    help="exit 1, after writing, when no pair of a protocol algorithm is ok, a pair differs in "
+                         "another protocol field, or a pair's predictions differ (a pair not logged is no failure)")
     a = ap.parse_args(argv)
     if a.command == "replay":
         rep = _save(a.out_dir, "replay", cmd_replay(a.out_dir), [
@@ -826,16 +1270,30 @@ def main(argv=None) -> None:
             "silhouette."])
     elif a.command == "budgets":
         dirs = dict(d.split("=", 1) for d in a.dirs)
-        table = budget_table({name: latest_runs(Path(d)) for name, d in dirs.items()},
-                             machines={name: machine_of(Path(d)) for name, d in dirs.items()})
+        if a.reference is not None and a.reference not in dirs:        # before anything is written
+            raise SystemExit(f"--reference {a.reference}: not a budget of --dirs ({', '.join(dirs)})")
+        if a.margin is not None and not a.margin > 0:
+            raise SystemExit(f"--margin {a.margin}: a margin must be greater than 0")
+        runs = {name: latest_runs(Path(d)) for name, d in dirs.items()}
+        table = budget_table(runs, machines={name: machine_of(Path(d)) for name, d in dirs.items()},
+                             reference=a.reference)
+        against = against_protocol(runs, table, reference_budget(table, a.reference), a.margin)
         rep = a.out / C.REPORT_DIR.name / "readings_v2" / "budgets"
         rep.mkdir(parents=True, exist_ok=True)
-        _save(a.out, "budgets", {"quality_cost": table}, [
+        own = "the protocol's own" if a.reference is None else f"the reference budget {a.reference}"
+        _save(a.out, "budgets", {"quality_cost": table, "against_protocol": against}, [
             "Tail ARI against elapsed hours under each ensemble budget (E members, C challengers), per arm and "
             "stream group; the figures are `quality_cost_<group>.png` beside this file and draw every budget: a "
-            "budget not comparable with the protocol's own, or not known to be, with a hollow marker and on no "
-            "line.", "", machine_note(table)])
-        budget_figure(table, rep)
+            f"budget not comparable with {own}, or not known to be, with a hollow marker and on no line.", "",
+            machine_note(table, a.reference), "", against_note(table, a.reference, a.margin)])
+        budget_figure(table, rep, a.reference)
+        # the reference is named, or found when the table holds one budget with the protocol's sizes
+        must = {"quality_cost": table, "against_protocol": against} if (
+            a.reference is not None or reference_budget(table) is not None) else {"quality_cost": table}
+        empty = [name for name, t in must.items() if t.empty]
+        if a.strict and empty:
+            C.relabel_reports([rep], *[d.split("=", 1)[1] for d in a.dirs])
+            raise SystemExit(f"{rep}: {' and '.join(f'{name} has no rows' for name in empty)} (--strict)")
     elif a.command == "freeze":
         frozen = {int(k): frozen_at(Path(d), int(k)) for k, d in (x.split("=", 1) for x in a.dirs)}
         rep = _save(a.out, "freeze", freeze_tables(arm_windows(a.online, ONLINE), frozen, a.min_tail), [
@@ -853,15 +1311,19 @@ def main(argv=None) -> None:
             if a.metric not in runs:
                 raise SystemExit(f"--metric {a.metric}: no ok run of {d} carries it")
         tables = variant_tables(base, variant, a.differs_in, a.metric, attempted=run_rows(a.variant))
+        left = sorted(set(tables["cells"]["algo"]) & set(C.IMPL_VARIANTS))
         # a reading other than the default one goes to a folder of its own: the plan's tables stay as they are
         rep = _save(a.variant, "variant" if a.metric == METRIC else f"variant_{a.metric}", tables, [
             f"The runs of this dir beside the runs of `{a.base}` with the same algorithm, stream, arm and seeds; "
             f"`delta` = this dir minus the base, on `{a.metric}`. The two dirs are meant to differ in "
             f"`{a.differs_in}` alone: a pair whose runs do not differ in it, or that differ in another protocol "
             "field, is listed in `pairs` with its status and is in no mean.",
-            "`cells`: per (algorithm, stream, arm), over the ok pairs; `groups`: a source block's cells averaged "
-            "first, then the blocks, with a Student interval over the blocks. Descriptive: no test is declared on "
-            "this reading.",
+            "`cells`: per (algorithm, stream, arm), over the ok pairs; `groups`: in a source block, each algorithm's "
+            "cells averaged first, then the algorithms, then the blocks, with a Student interval over the blocks. "
+            "Descriptive: no test is declared on this reading."
+            + (f" `groups` leaves out the implementation variants {', '.join(f'`{v}`' for v in left)} "
+               "(`_common.IMPL_VARIANTS`): each is read here against its own run in the base dir, never beside the "
+               "protocol algorithms; `pairs` and `cells` list them." if left else ""),
             "`summary` counts the pairs by status and the runs only one dir holds. `n_no_reading`: pairs of which "
             "one run has no value of the reading. `n_base_only`: ok runs of the base, on the streams this dir "
             "attempted, with no ok run of this dir beside them (a failed job, a stream lost to failures); a stream "
@@ -871,6 +1333,35 @@ def main(argv=None) -> None:
             C.relabel_reports([rep], a.base, a.variant)
             raise SystemExit(f"{rep}: {int(s['n_ok'])} ok pairs, {int(s['n_protocol_differs'])} pairs that differ in "
                              f"another protocol field, {int(s['n_no_reading'])} without a reading (see pairs.csv)")
+    elif a.command == "same-identity":
+        for d in (a.variants, a.designs):           # before anything is written: a mistyped dir makes no report
+            if not (Path(d) / "runs.jsonl").exists():
+                raise SystemExit(f"{d} has no runs.jsonl: there is nothing to pair")
+        designs, variants = ok_runs(a.designs), ok_runs(a.variants)
+        for d, runs in ((a.designs, designs), (a.variants, variants)):
+            if a.metric not in runs:
+                raise SystemExit(f"--metric {a.metric}: no ok run of {d} carries it")
+        attempted = run_rows(a.designs)
+        arms = set(attempted["arm"]) if "arm" in attempted else set()
+        pairs = same_identity_pairs(designs, variants, a.metric, arms)
+        windows = [prediction_windows(d, pairs[c], pairs["arm"]) for d, c in ((a.variants, "fold"),
+                                                                              (a.designs, "variant_of"))]
+        tables = same_identity_tables(same_predictions(pairs, *windows))
+        unread = sorted({arm for f, arm in zip(variants["fold"], variants["arm"])
+                         if same_identity_design(f) is not None} - arms)
+        rep = _save(a.variants, "same_identity" if a.metric == METRIC else f"same_identity_{a.metric}", tables,
+                    same_identity_note(tables["pairs"], a.designs, a.metric, unread))
+        status = pairs["status"].astype(str)
+        n_ok = int(((status == "ok") & ~pairs["algo"].isin(list(C.IMPL_VARIANTS))).sum())
+        n_differ = int(status.str.startswith("protocol differs").sum())
+        checked = tables["pairs"][tables["pairs"]["status"] != NO_DESIGN]
+        _, n_other, n_unlogged = _prediction_counts(checked["same_predictions"])
+        if a.strict and (n_ok == 0 or n_differ > 0 or n_other > 0):
+            C.relabel_reports([rep], a.variants, a.designs)
+            raise SystemExit(f"{rep}: {n_ok} ok pairs of protocol algorithms, {n_differ} pairs that differ in "
+                             f"another protocol field, {n_other} pairs whose predictions differ, {n_unlogged} not "
+                             f"logged, {int((status == 'no reading').sum())} without a reading, "
+                             f"{int((status == NO_DESIGN).sum())} variant runs without a design run (see pairs.csv)")
     else:
         runs = ok_runs(a.out_dir)
         # the implementation variants are left out, as every reading of the paper leaves them out (run_table)
@@ -882,14 +1373,15 @@ def main(argv=None) -> None:
             "Online minus frozen-prefix: `effects` at each level of each design factor, over the factorial streams; "
             "`stationary` on each stationary control; `same_identity` on each same-identity variant "
             "(`param_drift.E8_SAME_ID_SCENARIOS`), beside the design it is a variant of (`variant_of`). A "
-            "same-identity variant is read on its own, never beside its design, which e8_factorial does not run. "
+            "same-identity variant is read here on its own, not beside its design: `readings_v2 same-identity` reads "
+            "it beside its design's runs in another dir (in the run plan, e3_mechanism_v2's). "
             "Intervals redraw the realisations."
             + (f" The three tables leave out the implementation variants {', '.join(f'`{v}`' for v in left)} "
-               "(`_common.IMPL_VARIANTS`): each is read against the River class it re-implements, never beside the "
-               "protocol algorithms." if left else "")])
+               "(`_common.IMPL_VARIANTS`): none is read beside the protocol algorithms." if left else "")])
     read = {"replay": lambda: [a.out_dir], "factors": lambda: [a.out_dir],
             "scaling": lambda: [a.rolling, a.prefix], "criterion": lambda: [a.silhouette, a.signals],
             "budgets": lambda: [d.split("=", 1)[1] for d in a.dirs], "variant": lambda: [a.base, a.variant],
+            "same-identity": lambda: [a.variants, a.designs],
             "freeze": lambda: [a.online, *[d.split("=", 1)[1] for d in a.dirs]]}[a.command]()
     C.relabel_reports([rep], *read)
     print(rep)

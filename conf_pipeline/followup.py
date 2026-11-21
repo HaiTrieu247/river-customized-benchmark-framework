@@ -10,7 +10,9 @@ below is a flag and a placeholder.
   t >= t0 + 1 and t >= t0 + 2 (t0 = the freeze window), side by side with their differences; the
   challenger-timing audit (member logs, window rows and, where written, the lifecycle log).
 - ``prefix-identity`` (E3)  whether the frozen branches share the online arm's prefix up to the freeze:
-  ``pred_sha`` where logged, else the weaker comparison of the logged readings.
+  ``pred_sha`` where logged, else the weaker comparison of the logged readings; with ``--strict`` it exits 1
+  unless it compared a pair and every pair is certified: ``pred_sha`` and incumbent identical, and no difference
+  in the logged readings, on every window through the freeze.
 - ``survivors`` (E7)  which members a pick by labels made after window t can choose on t+1, and why the
   others drop out.
 - ``lagged-validity`` (E7)  the per-window Spearman correlation between a member's silhouette on t and
@@ -35,7 +37,8 @@ from __future__ import annotations
 import argparse
 import math
 import os
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
+from functools import partial
 from multiprocessing import Pool
 from pathlib import Path
 
@@ -195,8 +198,8 @@ MEMBER_COLUMNS: list[str] = [c for c in MEMBER_FIELDS if c not in ("error", "par
     "params_key", "has_error", "infeasible", "usable", "has_partition", "job"]
 
 
-def _read_member_file(path: str) -> pd.DataFrame:
-    """One member log as a frame: the fields above, plus
+def _read_member_file(path: str, upto: int | None = None) -> pd.DataFrame:
+    """One member log as a frame (with ``upto``, its rows through that window alone): the fields above, plus
 
     - ``usable``: ``feasible is not False and silhouette_defined is not False`` (``report._job_readings``),
     - ``has_partition``: no error and a partition (``partitioned``, else ``silhouette_defined``), the
@@ -205,6 +208,8 @@ def _read_member_file(path: str) -> pd.DataFrame:
       ``job`` (``algo|fold|seed|arm|config_id``)."""
     rows = []
     for r in C.read_jsonl(Path(path)):
+        if upto is not None and r.get("window") is not None and r["window"] > upto:
+            continue
         err = r.get("error") is not None
         part = r.get("partitioned")
         sdef = r.get("silhouette_defined")
@@ -248,10 +253,23 @@ def load_members(out_dir: Path, arms=None, workers: int | None = None) -> pd.Dat
     return df
 
 
+def member_logs(out_dir: Path) -> dict:
+    """jobkey -> its member log under ``<out_dir>/members/``, read off the file's first row (run.py writes one file per
+    job): every file of the directory is opened for that row, whichever arm it belongs to; a file with no row is left
+    out."""
+    out = {}
+    for path in report._member_files(out_dir):
+        r = next(C.read_jsonl(path), None)
+        if r is not None:
+            out[_jobkey(r.get("algo"), r.get("fold"), r.get("seed"), r.get("arm"), r.get("config_id"))] = str(path)
+    return out
+
+
 def _window_rows(out_dir: Path, cols=("incumbent_id", "lag_member_id", "pred_sha", "lag_pred_sha")) -> pd.DataFrame:
-    """``windows.jsonl`` (``report.load_windows``) reduced to the job, the window and ``cols`` it has."""
+    """``windows.jsonl`` (``report.load_windows``) reduced to the job, the window and ``cols`` it has, each row read
+    with those keys alone."""
     # the twins too: these rows are joined with the member and lifecycle logs, which hold every run of the dir
-    win = report.load_windows(out_dir, twins=True)
+    win = report.load_windows(out_dir, twins=True, keys=("algo", "fold", "seed", "arm", "config_id", "window", *cols))
     if win.empty:
         return pd.DataFrame(columns=["job", "algo", "fold", "seed", "arm", "window", *cols])
     keep = ["algo", "fold", "seed", "arm", "window"] + [c for c in cols if c in win]
@@ -659,7 +677,8 @@ UNCHECKABLE = (
 READING_FIELDS: tuple[str, ...] = ("is_test", "born_window", "score", "ari_win", "n_micro_clusters", "n_pred_labels",
                                    "infeasible", "feasible_reason", "has_error", "params_key")
 PREFIX_COLS = ["algo", "fold", "seed_key", "model_seed", "arm_a", "arm_b", "freeze", "n_windows", "sha_status",
-               "sha_identical_windows", "sha_first_divergent", "readings_identical_windows", "readings_first_divergent",
+               "sha_identical_windows", "sha_hashed_windows", "sha_first_divergent", "readings_identical_windows",
+               "readings_first_divergent",
                "readings_cause", "incumbent_identical_windows", "incumbent_first_divergent", "first_divergent", "cause",
                "identical_through_freeze"]
 #: The cause given when the readings agree and the incumbents part: members tied on the score, and the tie went
@@ -705,13 +724,25 @@ def _cause(j: pd.DataFrame, w: int) -> str:
     return "model or scoring readings"
 
 
-def prefix_table(members: pd.DataFrame, wrows: pd.DataFrame, runs: pd.DataFrame) -> pd.DataFrame:
+def _hashed_through(m: pd.DataFrame, upto: int) -> bool:
+    """Whether every member row of ``m`` through window ``upto`` that holds a prediction carries its ``pred_sha``. A
+    member that raised (``has_error``) holds no prediction and so no hash; a log written before ``pred_sha`` was
+    carries none on any row."""
+    return not (m["pred_sha"].isna() & ~m["has_error"] & (m["window"] <= upto)).any()
+
+
+def prefix_table(members, wrows: pd.DataFrame, runs: pd.DataFrame) -> pd.DataFrame:
     """Per pair of branches of one tuner run (every arm that froze, against the online arm, and the frozen arms
     against each other), over the windows up to and including the freeze window F (the windows every branch
-    ran as one tuner):
+    ran as one tuner); no member row after F enters any column:
 
-    - ``sha_*``: the windows on which every member's ``pred_sha`` is the same in both (same members), and the
-      first that is not; ``sha_status`` "not logged" when either side has no ``pred_sha``;
+    - ``sha_*``: the windows on which both hold the same members, each with the same ``pred_sha``, and the first
+      that is not. ``sha_status`` "not logged" when a member row through F of either side holds a prediction without
+      its ``pred_sha`` (``_hashed_through``: a log written before it was). Otherwise the only rows through F without
+      a hash are those of a member that raised, which has no prediction: such a row matches only the same member
+      raising on the same window in the other branch. ``sha_hashed_windows``: the windows <= F on which a member
+      row of either side holds a ``pred_sha`` (0 when every member row through F raised on both sides, so that no
+      hash was compared);
     - ``readings_*``: the same over the logged readings (``READING_FIELDS``), a weaker test: different readings
       show the branches parted, equal ones do not show equal predictions; ``readings_cause`` says what parted
       them first;
@@ -719,11 +750,20 @@ def prefix_table(members: pd.DataFrame, wrows: pd.DataFrame, runs: pd.DataFrame)
     - ``first_divergent`` / ``cause``: the first window where either the readings or the incumbent part, and why
       (``readings_cause``, or ``TIE_CAUSE`` when only the incumbent does). A runtime is not among the readings
       compared: it always differs between processes.
-    ``identical_through_freeze`` is the certification: ``pred_sha`` identical on every window <= F and the same
-    incumbent named on each (None when ``pred_sha`` is not logged)."""
+    ``identical_through_freeze``: ``pred_sha`` identical on every window <= F and the same incumbent named on each
+    (empty when ``pred_sha`` is not logged). A pair is certified to share its prefix when, besides, its
+    ``readings_first_divergent`` is empty (``prefix_verdict``, ``identical_prefix_pairs``).
+
+    ``members``: the member rows (``load_members``), or a function of a branch's jobs and the last freeze window of
+    its pairs that returns those jobs' rows through that window, job -> frame; it is called once per branch, so that a
+    dir is read one branch at a time (``cmd_prefix_identity``)."""
     keys = _branch_keys(runs)
     freeze = frozen_windows(runs)
-    by_job = {k: g for k, g in members.groupby("job")} if not members.empty else {}
+    if callable(members):
+        rows_of = members
+    else:
+        every = {k: g for k, g in members.groupby("job")} if not members.empty else {}
+        rows_of = lambda jobs, upto: every  # noqa: E731
     inc = {k: g.set_index("window") for k, g in wrows.groupby("job")} if not wrows.empty else {}
     branches: dict = {}
     for job, (bkey, arm) in keys.items():
@@ -734,6 +774,7 @@ def prefix_table(members: pd.DataFrame, wrows: pd.DataFrame, runs: pd.DataFrame)
         frozen = sorted(a for a in arms if arms[a] in freeze and a not in C.MATCHED_ARMS)
         pairs = [(ONLINE, a) for a in frozen if ONLINE in arms]
         pairs += [(a, b) for i, a in enumerate(frozen) for b in frozen[i + 1:]]
+        by_job = rows_of({arms[a] for p in pairs for a in p}, max(freeze[arms[a]] for a in frozen)) if pairs else {}
         for a, b in pairs:
             ja, jb = arms[a], arms[b]
             F = freeze.get(jb) if a == ONLINE else min(freeze[ja], freeze[jb])
@@ -744,7 +785,7 @@ def prefix_table(members: pd.DataFrame, wrows: pd.DataFrame, runs: pd.DataFrame)
                 row.update(n_windows=0, sha_status="no member log", readings_cause="no member log")
                 rows.append(row)
                 continue
-            logged = ma["pred_sha"].notna().all() and mb["pred_sha"].notna().all()
+            logged = _hashed_through(ma, F) and _hashed_through(mb, F)
             rd, jr = _compare_prefix(ma, mb, F, READING_FIELDS)
             first_r = min((w for w, v in rd.items() if not v), default=None)
             row.update(n_windows=len(rd), readings_identical_windows=int(sum(rd.values())),
@@ -753,8 +794,11 @@ def prefix_table(members: pd.DataFrame, wrows: pd.DataFrame, runs: pd.DataFrame)
             if logged:
                 sd, _ = _compare_prefix(ma, mb, F, ("pred_sha",))
                 first_s = min((w for w, v in sd.items() if not v), default=None)
+                hashed = set(ma.loc[ma["pred_sha"].notna() & (ma["window"] <= F), "window"])
+                hashed |= set(mb.loc[mb["pred_sha"].notna() & (mb["window"] <= F), "window"])
                 row.update(sha_status="logged", sha_identical_windows=int(sum(sd.values())),
-                           sha_first_divergent=first_s, identical_through_freeze=first_s is None and len(sd) > 0)
+                           sha_hashed_windows=len(hashed), sha_first_divergent=first_s,
+                           identical_through_freeze=first_s is None and len(sd) > 0)
             else:
                 row.update(sha_status=NOT_LOGGED)
             ia, ib = inc.get(ja), inc.get(jb)
@@ -811,14 +855,15 @@ def prefix_summary(table: pd.DataFrame) -> pd.DataFrame:
 
 
 def identical_prefix_pairs(table: pd.DataFrame) -> dict:
-    """arm -> {(algo, fold, seed key)} whose branch shares the online arm's prefix through the freeze: by
-    ``pred_sha`` where logged, else by the logged readings and the incumbents."""
+    """arm -> {(algo, fold, seed key)} whose branch shares the online arm's prefix through the freeze: the same logged
+    readings and the same incumbents on every window, and where ``pred_sha`` is logged, the same predictions too
+    (``identical_through_freeze``)."""
     out: dict = {}
     if table.empty:
         return out
     for row in table[table["arm_a"] == ONLINE].to_dict("records"):
         if row.get("sha_status") == "logged":
-            ok = bool(row.get("identical_through_freeze"))
+            ok = bool(row.get("identical_through_freeze")) and report._none(row.get("readings_first_divergent")) is None
         else:
             ok = report._none(row.get("first_divergent")) is None and row.get("n_windows", 0) > 0
         if ok:
@@ -1665,9 +1710,21 @@ def _post_freeze_md(con, specs, check, audit, events, sha, members, subsets, n_b
 
 def cmd_prefix_identity(out_dir: Path, workers: int | None = None) -> list[Path]:
     runs = _ok_runs(out_dir, protocol=False)
-    members = load_members(out_dir, workers=workers)
+    logs = member_logs(out_dir)
     wrows = _window_rows(out_dir)
-    table = prefix_table(members, wrows, runs) if not members.empty else pd.DataFrame(columns=PREFIX_COLS)
+    n = workers if workers is not None else min(8, os.cpu_count() or 1)
+    with Pool(n) if n > 1 else nullcontext() as pool:
+
+        def rows_of(jobs, upto):
+            """The member rows of ``jobs`` through window ``upto``, their logs read in ``n`` processes: the table
+            reads a dir one branch at a time, and nothing after the freeze."""
+            read = partial(_read_member_file, upto=upto)
+            paths = [logs[j] for j in sorted(jobs) if j in logs]
+            parts = pool.map(read, paths) if pool is not None else [read(p) for p in paths]
+            return {k: g.assign(window=g["window"].astype(int)) for p in parts if not p.empty
+                    for k, g in p.groupby("job")}
+
+        table = prefix_table(rows_of, wrows, runs)
     summ = prefix_summary(table)
     sha = lag_sha_divergence(wrows, runs)
     logged = (table["sha_status"] == "logged").any() if len(table) else False
@@ -1678,8 +1735,10 @@ def cmd_prefix_identity(out_dir: Path, workers: int | None = None) -> list[Path]
         "freeze window F, which all of them ran as one tuner. Member logs (`members/`) and window rows "
         "(`windows.jsonl`).", "",
         "- `pred_sha` (a hash of a member's predictions on the window): identical on a window when both branches "
-        "hold the same members with the same hash. A pair identical on every window <= F is certified to share "
-        "its prefix.",
+        "hold the same members with the same hash; a member that raised has no prediction and no hash, and matches "
+        "only the same member raising on the same window in the other branch. A pair identical on every window <= F, "
+        "with the same incumbent named on each and no difference in the logged readings (next bullets), is "
+        "certified to share its prefix. No member row after F enters this reading.",
         "- Logged readings (score, ARI, micro-clusters, labels, feasibility and its reason, error, test status, "
         "birth window, parameters): a weaker test. Readings that differ show the branches parted; readings that "
         "agree do not show identical predictions. `readings_cause` says what parted them first: a member in one "
@@ -1690,18 +1749,34 @@ def cmd_prefix_identity(out_dir: Path, workers: int | None = None) -> list[Path]
         "(`out/full` broke ties by measured runtime: `--tie-break runtime`); runtimes are not among the readings "
         "compared, since they always differ between processes.",
         "- `first_divergent` / `cause` (per pair, `prefix.csv`): the first window where the readings or the "
-        "incumbent part, and why. Only a pair with neither through F is read as sharing its prefix (the subset "
-        "`post-freeze` reports apart).", "",
+        "incumbent part, and why. Only a pair with neither through F, and with identical `pred_sha` where it is "
+        "logged, is read as sharing its prefix (the subset `post-freeze` reports apart).", "",
         "## Certification by `pred_sha`", "",
     ]
-    if not logged:
-        lines += [f"**{NOT_LOGGED}**: the member rows of this dir carry no `pred_sha` (runs made before it was "
-                  "logged), so no pair can be certified to share its prefix. The readings comparison below is what "
-                  "the logs allow.", ""]
+    n_nolog = int((table["sha_status"] == "no member log").sum()) if len(table) else 0
+    if table.empty:
+        lines += ["**Nothing was compared**: no branch holds a pair of arms to read (the online arm with an arm that "
+                  "froze, or two arms that froze; the budget-matched arm shares no prefix with them and is left "
+                  "out), so there is no prefix to certify.", ""]
+    elif n_nolog == len(table):
+        lines += ["**no member log**: no pair has the member logs of both its arms (`members/` is missing, or lacks "
+                  "the logs of the arms paired), so no pair can be certified to share its prefix and none was "
+                  "compared.", ""]
+    elif not logged:
+        lines += [f"**{NOT_LOGGED}**: no pair has a `pred_sha` on every member row through F that holds a prediction "
+                  "(runs made before it was logged), so no pair can be certified to share its prefix. The readings "
+                  "comparison below is what the logs allow." + (
+                      f" {n_nolog} of the {len(table)} pairs lack the member log of an arm and were not compared."
+                      if n_nolog else ""), ""]
     else:
         t = table[table["sha_status"] == "logged"]
-        lines += [f"{int(t['identical_through_freeze'].fillna(False).sum())} of {len(t)} pairs logged `pred_sha` "
-                  "identical on every window through the freeze.", ""]
+        same = t["identical_through_freeze"] == True  # noqa: E712   the column holds objects
+        parted = int((same & t["readings_first_divergent"].notna()).sum())
+        lines += [f"{int(same.sum()) - parted} of {len(t)} pairs that logged `pred_sha` are certified to share their "
+                  "prefix: `pred_sha` and the incumbent identical on every window through the freeze, and no "
+                  "difference in the logged readings." + (
+                      f" {parted} more have identical `pred_sha` and incumbents but logged readings that part, and "
+                      "are not certified." if parted else ""), ""]
     lines += ["## Readings through the freeze, per stream group and algorithm", "",
               "Pairs with the online arm (every pair, the frozen arms with each other too, in `summary.csv`):", "",
               _table(summ[summ["arm_a"] == ONLINE] if len(summ) else summ,
@@ -2198,6 +2273,38 @@ def audit_verdict(paths) -> tuple[bool, str]:
     return bad == 0, f"{n} checks made, {bad} violations"
 
 
+def prefix_verdict(paths) -> tuple[bool, str]:
+    """Whether the prefix table among ``paths`` (``prefix.csv``) certifies every pair it holds: at least one pair, and
+    each logged, identical through the freeze window with the same incumbent (``sha_status`` "logged" and
+    ``identical_through_freeze``, as ``prefix_table`` reads them: a member that raised matches the same member raising
+    in the other branch) and with no difference in the logged readings on any window through it
+    (``readings_first_divergent`` empty). The line counts apart the pairs identical by ``pred_sha`` whose readings
+    part (not certified) and those with no hash compared because every member row through the freeze raised on both
+    sides (certified: the runs are identical). A pair compared by the logged readings alone (``sha_status`` "not
+    logged") or not compared (no member log) is not certified. ``prefix-identity --strict`` exits on it: the contrasts
+    that decompose online minus frozen-prefix through the branch arms hold only where the branches ran one run up to
+    the freeze."""
+    path = next((p for p in paths if Path(p).name == "prefix.csv"), None)
+    t = pd.read_csv(path) if path is not None else pd.DataFrame(columns=PREFIX_COLS)
+    if t.empty:
+        return False, "nothing was compared: no pair of branches"
+    logged = t["sha_status"] == "logged"
+    identical = logged & (t["identical_through_freeze"] == True)  # noqa: E712   the column reads back as objects
+    parted = identical & t["readings_first_divergent"].notna()
+    unhashed = identical & (t["sha_hashed_windows"] == 0)
+    parts = [f"{int(identical.sum())} of {len(t)} pairs identical through the freeze by pred_sha"]
+    if unhashed.any():
+        parts.append(f"{int(unhashed.sum())} of them with no prediction through the freeze (no hash compared)")
+    if parted.any():
+        parts.append(f"{int(parted.sum())} of them with logged readings that part before the freeze (not certified)")
+    if (logged & ~identical).any():
+        parts.append(f"{int((logged & ~identical).sum())} logged and not identical")
+    for status, n in t.loc[~logged, "sha_status"].value_counts().sort_index().items():
+        how = "compared by the logged readings only" if status == NOT_LOGGED else "not compared"
+        parts.append(f"{n} {status} ({how})")
+    return bool((identical & ~parted).all()), "; ".join(parts)
+
+
 def main(argv=None) -> None:
     ap = argparse.ArgumentParser(prog="python -m conf_pipeline.followup", description=__doc__.splitlines()[0])
     subs = ap.add_subparsers(dest="command", required=True)
@@ -2221,7 +2328,11 @@ def main(argv=None) -> None:
     sp.add_argument("--start", type=_ints, default=None,
                     help="comma list of absolute start windows (default: each run's tail_from + 0, 1, 2)")
     boot(sp), workers(sp)
-    workers(sub("prefix-identity", "E3: do the frozen branches share the online arm's prefix?"))
+    sp = sub("prefix-identity", "E3: do the frozen branches share the online arm's prefix?")
+    sp.add_argument("--strict", action="store_true",
+                    help="exit 1, after writing the tables, when no pair was compared or a pair is not certified "
+                         "to share its prefix through the freeze (pred_sha, incumbent and logged readings identical)")
+    workers(sp)
     workers(sub("survivors", "E7: which members the label replay can pick on t+1, and why the others drop"))
     sp = sub("lagged-validity", "E7: silhouette on t against ARI on t+1")
     sp.add_argument("--min-spread", type=float, default=MIN_SPREAD)
@@ -2302,6 +2413,12 @@ def main(argv=None) -> None:
     C.relabel_reports(paths, out)
     for p in paths:
         print(p)
+    if a.command == "prefix-identity" and a.strict:
+        # read once the files are final, so that a refused dir keeps the report a passing one gets
+        ok, note = prefix_verdict(paths)
+        print(f"prefix identity: {note}")
+        if not ok:
+            raise SystemExit(1)
 
 
 if __name__ == "__main__":

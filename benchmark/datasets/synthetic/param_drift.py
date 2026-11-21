@@ -40,8 +40,9 @@ not a recommended set; change the levels freely.
   continue into segment 3, yet the label offsets (+100, +200) give a persisting
   component a new class id. ``k_drift_same_ids`` and ``mixed_drift_same_ids``
   are the same points with offset 0, so a persisting component keeps its id (in
-  ``mixed_drift`` the persisting centres are multiplied by 4). Reading a result
-  on both versions says how much of it hangs on that labelling.
+  ``mixed_drift`` the persisting centres are multiplied by 4). On a per-window
+  ARI the two versions can differ only on the windows that contain a change;
+  ``readings_v2 same-identity`` reads them pair by pair.
 * *Stationary controls.* ``stationary_k4`` and ``stationary_k10`` never change:
   the layouts of the base scenarios' 4- and 10-cluster segments (a prefix of
   ``stationary_k4`` is segment 1 of ``k_drift``, point for point), for

@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "name": "budgets_v2",
-  "description": "Review point 10: quality against cost under the ensemble sizes of variants.EC_GRID; runall overrides e_size, e_test and out_dir per budget. The protocol's own budget (ec20_10) is not run here: its jobs are e3_mechanism_v2's on these three arms, and the reading takes them from there.",
+  "description": "Review point 10: quality against cost under the ensemble sizes of variants.EC_GRID; runall overrides e_size, e_test and out_dir per budget. Every budget runs these 3 arms; at ec10_5 and ec5_2 (build_v2.KEPT_SET_BUDGETS) runall also overrides the arms, to run frozen_ensemble and portfolio_renewal beside them, the small kept sets prefix tuning leaves at a small budget. The protocol's own budget (ec20_10) is not run here: its jobs are e3_mechanism_v2's on all 5 arms, and the reading takes them from there on every arm a budget runs.",
   "out_dir": "conf_pipeline/out/budgets_v2",
   "folds": [
     "covtype",

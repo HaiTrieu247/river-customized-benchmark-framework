@@ -219,8 +219,8 @@ def config_sha256(cfg: dict) -> str:
 def check_config(cfg: dict) -> None:
     """Refuse a config that ``run`` would not run as written: an unknown arm, algorithm or stream, an
     algorithm in two groups, a group's own arms (``arms``) empty, outside the campaign's or one listed twice, an
-    arm of the campaign that no group runs, a group's own arms in a campaign with a ``reference`` block, a
-    protocol key missing, a value locked to the repo's constants that
+    arm of the campaign that no group runs, a group's own arms or a fixed ``lam`` in a campaign with a ``reference``
+    block, a protocol key missing, a value locked to the repo's constants that
     differs from them, a runtime gate (the campaign protocol runs gate-free only when it says so); and a
     closed condition (``closed_conditions``) that ``OPEN_CONDITIONS`` does not hold, is closed otherwise than
     ``CLOSED_BY`` says, or has no note."""
@@ -295,6 +295,11 @@ def check_config(cfg: dict) -> None:
         if both:
             raise SystemExit(f"reference.model_seeds and protocol.fixed_model_seeds share {both}: the reference "
                              "would be reread on a model seed that selected it (docs/SEED_RULES.md, rule 4)")
+        if proto["lam"] is not None:
+            raise SystemExit(f"protocol.lam is {proto['lam']!r}, but the campaign has a reference block: the sweep "
+                             "runs its points under the rule (sweep_argv hands it no lam, and each of its jobs "
+                             "carries lam None), so the runs and the sweep of the dir would be made under two "
+                             "schedules, and the dir's manifest refuses the second of them")
     if not isinstance(cfg["operational"].get("timeout_s"), int) or cfg["operational"]["timeout_s"] <= 0:
         raise SystemExit("operational.timeout_s must be a positive integer of seconds")
     for c, how in (cfg.get("closed_conditions") or {}).items():

@@ -382,6 +382,20 @@
       "phase": "prelock"
     },
     {
+      "name": "preflight e3 prefix identity",
+      "module": "conf_pipeline.followup",
+      "args": [
+        "prefix-identity",
+        "--out-dir",
+        "conf_pipeline/out/_preflight/e3_mechanism_v2",
+        "--strict"
+      ],
+      "reads": [
+        "conf_pipeline/out/_preflight/e3_mechanism_v2"
+      ],
+      "phase": "prelock"
+    },
+    {
       "name": "preflight full_v2_prefix runs",
       "campaign": "conf_pipeline/campaigns/full_v2_prefix.json",
       "stage": "runs",
@@ -485,7 +499,8 @@
           "fd_abrupt_location_overlap_early",
           "fd_abrupt_location_imbalance_late",
           "fd_stationary_overlap",
-          "fd_abrupt_location_noise_early"
+          "fd_abrupt_location_noise_early",
+          "k_drift_same_ids"
         ],
         "groups": [
           {
@@ -506,7 +521,8 @@
               102
             ],
             "folds": [
-              "fd_abrupt_location_noise_early"
+              "fd_abrupt_location_noise_early",
+              "k_drift_same_ids"
             ],
             "arms": [
               "default",
@@ -579,6 +595,50 @@
       "phase": "prelock"
     },
     {
+      "name": "preflight same-identity variants beside e3_mechanism_v2",
+      "module": "conf_pipeline.readings_v2",
+      "args": [
+        "same-identity",
+        "--variants",
+        "conf_pipeline/out/_preflight/e8_factorial",
+        "--designs",
+        "conf_pipeline/out/_preflight/e3_mechanism_v2",
+        "--strict"
+      ],
+      "reads": [
+        "conf_pipeline/out/_preflight/e3_mechanism_v2",
+        "conf_pipeline/out/_preflight/e8_factorial"
+      ],
+      "phase": "prelock"
+    },
+    {
+      "name": "preflight factor effects",
+      "module": "conf_pipeline.readings_v2",
+      "args": [
+        "factors",
+        "--out-dir",
+        "conf_pipeline/out/_preflight/e8_factorial"
+      ],
+      "reads": [
+        "conf_pipeline/out/_preflight/e8_factorial"
+      ],
+      "phase": "prelock"
+    },
+    {
+      "name": "preflight e8 prefix identity",
+      "module": "conf_pipeline.followup",
+      "args": [
+        "prefix-identity",
+        "--out-dir",
+        "conf_pipeline/out/_preflight/e8_factorial",
+        "--strict"
+      ],
+      "reads": [
+        "conf_pipeline/out/_preflight/e8_factorial"
+      ],
+      "phase": "prelock"
+    },
+    {
       "name": "preflight budgets_v2 runs",
       "campaign": "conf_pipeline/campaigns/budgets_v2.json",
       "stage": "runs",
@@ -588,7 +648,8 @@
         "out_dir": "conf_pipeline/out/_preflight/budgets_v2",
         "folds": [
           "covtype",
-          "scale_drift"
+          "scale_drift",
+          "k_drift"
         ],
         "groups": [
           {
@@ -612,17 +673,46 @@
         "protocol": {
           "n_samples": 3000,
           "h": 300,
-          "e_size": 4,
-          "e_test": 2,
+          "e_size": 2,
+          "e_test": 1,
           "freeze_after_window": 3
         },
         "operational": {
           "timeout_s": 3600,
           "workers": 16,
           "timeout_source": "preflight: a miniature"
-        }
+        },
+        "arms": [
+          "confstream",
+          "frozen_prefix",
+          "frozen_prefix_matched",
+          "frozen_ensemble",
+          "portfolio_renewal"
+        ]
       },
       "require_ok": true,
+      "phase": "prelock"
+    },
+    {
+      "name": "preflight quality against cost",
+      "module": "conf_pipeline.readings_v2",
+      "args": [
+        "budgets",
+        "--dirs",
+        "ec4_2=conf_pipeline/out/_preflight/e3_mechanism_v2",
+        "ec2_1=conf_pipeline/out/_preflight/budgets_v2",
+        "--out",
+        "conf_pipeline/out/_preflight/e3_mechanism_v2",
+        "--reference",
+        "ec4_2",
+        "--margin",
+        "0.05",
+        "--strict"
+      ],
+      "reads": [
+        "conf_pipeline/out/_preflight/e3_mechanism_v2",
+        "conf_pipeline/out/_preflight/budgets_v2"
+      ],
       "phase": "prelock"
     },
     {
@@ -840,6 +930,84 @@
       "reads": [
         "conf_pipeline/out/_preflight/full_v2",
         "conf_pipeline/out/_preflight/fidelity_v2_hpstream_init2000"
+      ],
+      "phase": "prelock"
+    },
+    {
+      "name": "preflight lam_v2 runs",
+      "campaign": "conf_pipeline/campaigns/lam_v2.json",
+      "stage": "runs",
+      "config_name": "preflight_lam_v2",
+      "override": {
+        "name": "preflight_lam_v2",
+        "out_dir": "conf_pipeline/out/_preflight/lam_v2",
+        "folds": [
+          "fd_abrupt_location_imbalance_late"
+        ],
+        "groups": [
+          {
+            "name": "preflight",
+            "algos": [
+              "DenStream",
+              "CluStream",
+              "HPStreamStableLabels",
+              "RepStream",
+              "DBSTREAM",
+              "STREAMKMeans",
+              "SOStream",
+              "BIRCH"
+            ],
+            "tuner_seeds": [
+              101,
+              102
+            ]
+          }
+        ],
+        "protocol": {
+          "n_samples": 3000,
+          "h": 300,
+          "e_size": 4,
+          "e_test": 2,
+          "freeze_after_window": 3
+        },
+        "operational": {
+          "timeout_s": 3600,
+          "workers": 16,
+          "timeout_source": "preflight: a miniature"
+        }
+      },
+      "require_ok": true,
+      "phase": "prelock"
+    },
+    {
+      "name": "preflight lam_v2 beside e8_factorial",
+      "module": "conf_pipeline.readings_v2",
+      "args": [
+        "variant",
+        "--base",
+        "conf_pipeline/out/_preflight/e8_factorial",
+        "--variant",
+        "conf_pipeline/out/_preflight/lam_v2",
+        "--differs-in",
+        "lam",
+        "--strict"
+      ],
+      "reads": [
+        "conf_pipeline/out/_preflight/e8_factorial",
+        "conf_pipeline/out/_preflight/lam_v2"
+      ],
+      "phase": "prelock"
+    },
+    {
+      "name": "preflight lam_v2 factor effects",
+      "module": "conf_pipeline.readings_v2",
+      "args": [
+        "factors",
+        "--out-dir",
+        "conf_pipeline/out/_preflight/lam_v2"
+      ],
+      "reads": [
+        "conf_pipeline/out/_preflight/lam_v2"
       ],
       "phase": "prelock"
     },
@@ -1265,7 +1433,8 @@
       "args": [
         "prefix-identity",
         "--out-dir",
-        "conf_pipeline/out/e3_mechanism_v2"
+        "conf_pipeline/out/e3_mechanism_v2",
+        "--strict"
       ],
       "reads": [
         "conf_pipeline/out/e3_mechanism_v2"
@@ -1316,6 +1485,21 @@
       "phase": "run"
     },
     {
+      "name": "e8 prefix identity",
+      "module": "conf_pipeline.followup",
+      "blocking": false,
+      "args": [
+        "prefix-identity",
+        "--out-dir",
+        "conf_pipeline/out/e8_factorial",
+        "--strict"
+      ],
+      "reads": [
+        "conf_pipeline/out/e8_factorial"
+      ],
+      "phase": "run"
+    },
+    {
       "name": "factor effects",
       "module": "conf_pipeline.readings_v2",
       "blocking": false,
@@ -1325,6 +1509,24 @@
         "conf_pipeline/out/e8_factorial"
       ],
       "reads": [
+        "conf_pipeline/out/e8_factorial"
+      ],
+      "phase": "run"
+    },
+    {
+      "name": "same-identity variants beside e3_mechanism_v2",
+      "module": "conf_pipeline.readings_v2",
+      "blocking": false,
+      "args": [
+        "same-identity",
+        "--variants",
+        "conf_pipeline/out/e8_factorial",
+        "--designs",
+        "conf_pipeline/out/e3_mechanism_v2",
+        "--strict"
+      ],
+      "reads": [
+        "conf_pipeline/out/e3_mechanism_v2",
         "conf_pipeline/out/e8_factorial"
       ],
       "phase": "run"
@@ -1814,6 +2016,46 @@
       "phase": "run"
     },
     {
+      "name": "lam_v2 runs",
+      "campaign": "conf_pipeline/campaigns/lam_v2.json",
+      "stage": "runs",
+      "phase": "run"
+    },
+    {
+      "name": "lam_v2 beside e8_factorial",
+      "module": "conf_pipeline.readings_v2",
+      "blocking": false,
+      "args": [
+        "variant",
+        "--base",
+        "conf_pipeline/out/e8_factorial",
+        "--variant",
+        "conf_pipeline/out/lam_v2",
+        "--differs-in",
+        "lam",
+        "--strict"
+      ],
+      "reads": [
+        "conf_pipeline/out/e8_factorial",
+        "conf_pipeline/out/lam_v2"
+      ],
+      "phase": "run"
+    },
+    {
+      "name": "lam_v2 factor effects",
+      "module": "conf_pipeline.readings_v2",
+      "blocking": false,
+      "args": [
+        "factors",
+        "--out-dir",
+        "conf_pipeline/out/lam_v2"
+      ],
+      "reads": [
+        "conf_pipeline/out/lam_v2"
+      ],
+      "phase": "run"
+    },
+    {
       "name": "budgets_v2 ec15_7",
       "campaign": "conf_pipeline/campaigns/budgets_v2.json",
       "stage": "runs",
@@ -1839,7 +2081,14 @@
         "protocol": {
           "e_size": 10,
           "e_test": 5
-        }
+        },
+        "arms": [
+          "confstream",
+          "frozen_prefix",
+          "frozen_prefix_matched",
+          "frozen_ensemble",
+          "portfolio_renewal"
+        ]
       },
       "phase": "run"
     },
@@ -1854,7 +2103,14 @@
         "protocol": {
           "e_size": 5,
           "e_test": 2
-        }
+        },
+        "arms": [
+          "confstream",
+          "frozen_prefix",
+          "frozen_prefix_matched",
+          "frozen_ensemble",
+          "portfolio_renewal"
+        ]
       },
       "phase": "run"
     },
@@ -1902,7 +2158,12 @@
         "ec20_5=conf_pipeline/out/budgets_v2_ec20_5",
         "ec20_2=conf_pipeline/out/budgets_v2_ec20_2",
         "--out",
-        "conf_pipeline/out/e3_mechanism_v2"
+        "conf_pipeline/out/e3_mechanism_v2",
+        "--reference",
+        "ec20_10",
+        "--margin",
+        "0.05",
+        "--strict"
       ],
       "reads": [
         "conf_pipeline/out/e3_mechanism_v2",
@@ -1935,6 +2196,7 @@
         "conf_pipeline/out/_preflight/fidelity_v2_birch_global5",
         "conf_pipeline/out/_preflight/fidelity_v2_birch_global20",
         "conf_pipeline/out/_preflight/fidelity_v2_hpstream_init2000",
+        "conf_pipeline/out/_preflight/lam_v2",
         "conf_pipeline/out/full_v2_repeat_a",
         "conf_pipeline/out/full_v2_repeat_b",
         "conf_pipeline/out/timeout_probe_v2",
@@ -1950,6 +2212,7 @@
         "conf_pipeline/out/fidelity_v2_birch_global5",
         "conf_pipeline/out/fidelity_v2_birch_global20",
         "conf_pipeline/out/fidelity_v2_hpstream_init2000",
+        "conf_pipeline/out/lam_v2",
         "conf_pipeline/out/budgets_v2_ec15_7",
         "conf_pipeline/out/budgets_v2_ec10_5",
         "conf_pipeline/out/budgets_v2_ec5_2",

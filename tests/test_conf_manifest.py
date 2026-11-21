@@ -461,3 +461,15 @@ def test_describe_dir_digests_the_lifecycle_logs_apart_from_the_member_logs(tmp_
     (tmp_path / "lifecycle" / "a.jsonl").write_text('{"event": "decision"}\n')
     after = {f["name"]: f for f in MM.describe_dir(tmp_path)["files"]}
     assert after["lifecycle/"]["sha256"] != before and after["members/"]["sha256"] == files["members/"]["sha256"]
+
+
+def test_a_dir_records_the_schedule_of_its_jobs_and_refuses_jobs_under_another():
+    # lam None is the rule (run sets lam per stream from its windows); a number is a fixed schedule
+    rule, fixed = _built([_job()]), _built([_job(lam=0.05)])
+    assert (rule["protocol"]["lam"], fixed["protocol"]["lam"]) == (None, 0.05)
+    assert rule["protocol_fingerprint"] != fixed["protocol_fingerprint"]
+    for other in (None, 0.1):
+        with pytest.raises(ValueError, match="'lam'"):
+            _built([_job(lam=0.05), _job(lam=other, seed=2)])
+    conflicts, _, _ = M.compare(rule, fixed)
+    assert [c for c in conflicts if c.startswith("protocol.lam:")] == ["protocol.lam: null -> 0.05"]

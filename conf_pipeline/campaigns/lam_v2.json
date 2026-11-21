@@ -1,0 +1,137 @@
+{
+  "schema": 1,
+  "name": "lam_v2",
+  "description": "Sensitivity to the value of the sampling schedule's lam, outside the declared families: the online and frozen-prefix arms under a fixed lam of 0.05 (confStream's published value, which needs no stream length) in place of the protocol's rule, which gives 0.1 on these streams of 100 windows (_common.lambda_for). Every generated stream has that length, so on these streams the rule is a constant too: the campaign measures how much a result depends on the value of lam (0.05 against 0.1) on streams of one length, and does not by itself show whether a schedule needs the stream's length, which varies only among the real streams (the rule gives from 0.1 to 0.5 there), none of which it runs. It runs the 24 streams of e8_factorial's half fraction whose change comes late (build_v2.lam_folds), on e8_factorial's realisations and tuner seeds, so that every run has its twin in e8_factorial, with every algorithm but the implementation variants (_common.IMPL_VARIANTS), which its two readings would leave out of their means. readings_v2 variant --differs-in lam reads it beside e8_factorial, and readings_v2 factors reads online minus frozen-prefix by level of each factor, to be set beside the row timing = late of e8_factorial's (its step 'factor effects'), the only row there that stands on the same streams: every other row there reads e8_factorial's early streams, with or without the late ones, and on these streams mechanism and difficulty are not crossed evenly (1 or 2 streams per pair of a mechanism of change and a difficulty, where e8_factorial's 48 factorial streams hold 3 of each pair), so a row of one level set beside e8_factorial's row of that level mixes the schedule with the streams. No step gives a paired interval for the change in gain between the two schedules. No prefix-identity check is made on lam_v2: that the frozen-prefix arm runs the online arm's run up to the freeze is certified on e3_mechanism_v2 and e8_factorial, under the protocol's rule (the steps 'e3 prefix identity' and 'e8 prefix identity').",
+  "out_dir": "conf_pipeline/out/lam_v2",
+  "folds": [
+    "fd_abrupt_location_imbalance_late",
+    "fd_abrupt_location_irrelevant_late",
+    "fd_abrupt_scale_overlap_late",
+    "fd_abrupt_scale_noise_late",
+    "fd_abrupt_density_imbalance_late",
+    "fd_abrupt_density_irrelevant_late",
+    "fd_abrupt_count_overlap_late",
+    "fd_abrupt_count_noise_late",
+    "fd_gradual_location_overlap_late",
+    "fd_gradual_location_noise_late",
+    "fd_gradual_scale_imbalance_late",
+    "fd_gradual_scale_irrelevant_late",
+    "fd_gradual_density_overlap_late",
+    "fd_gradual_density_noise_late",
+    "fd_gradual_count_imbalance_late",
+    "fd_gradual_count_irrelevant_late",
+    "fd_recurring_location_imbalance_late",
+    "fd_recurring_location_irrelevant_late",
+    "fd_recurring_scale_overlap_late",
+    "fd_recurring_scale_noise_late",
+    "fd_recurring_density_imbalance_late",
+    "fd_recurring_density_irrelevant_late",
+    "fd_recurring_count_overlap_late",
+    "fd_recurring_count_noise_late"
+  ],
+  "arms": [
+    "confstream",
+    "frozen_prefix"
+  ],
+  "groups": [
+    {
+      "name": "generated_ten_realisations",
+      "algos": [
+        "DenStream",
+        "CluStream",
+        "HPStreamStableLabels",
+        "RepStream",
+        "DBSTREAM",
+        "STREAMKMeans",
+        "SOStream",
+        "BIRCH"
+      ],
+      "folds": [
+        "fd_abrupt_location_imbalance_late",
+        "fd_abrupt_location_irrelevant_late",
+        "fd_abrupt_scale_overlap_late",
+        "fd_abrupt_scale_noise_late",
+        "fd_abrupt_density_imbalance_late",
+        "fd_abrupt_density_irrelevant_late",
+        "fd_abrupt_count_overlap_late",
+        "fd_abrupt_count_noise_late",
+        "fd_gradual_location_overlap_late",
+        "fd_gradual_location_noise_late",
+        "fd_gradual_scale_imbalance_late",
+        "fd_gradual_scale_irrelevant_late",
+        "fd_gradual_density_overlap_late",
+        "fd_gradual_density_noise_late",
+        "fd_gradual_count_imbalance_late",
+        "fd_gradual_count_irrelevant_late",
+        "fd_recurring_location_imbalance_late",
+        "fd_recurring_location_irrelevant_late",
+        "fd_recurring_scale_overlap_late",
+        "fd_recurring_scale_noise_late",
+        "fd_recurring_density_imbalance_late",
+        "fd_recurring_density_irrelevant_late",
+        "fd_recurring_count_overlap_late",
+        "fd_recurring_count_noise_late"
+      ],
+      "tuner_seeds": [
+        101,
+        102,
+        103,
+        104,
+        105,
+        106,
+        107,
+        108,
+        109,
+        110
+      ]
+    }
+  ],
+  "protocol": {
+    "seed_policy": "split",
+    "model_seed": 201,
+    "fixed_model_seeds": [
+      201
+    ],
+    "data_seed": "per_run",
+    "h": 1000,
+    "e_size": 20,
+    "e_test": 10,
+    "freeze_after_window": 20,
+    "n_samples": 100000,
+    "p_reset": 0.01,
+    "half_life_frac": 0.1,
+    "lam": 0.05,
+    "runtime_gate": false,
+    "max_memory_mb": 2048.0,
+    "max_micro_clusters": 10000,
+    "tie_break": "micro_clusters",
+    "log_members": true,
+    "signals": [],
+    "signal_noise": "label",
+    "cmm": true,
+    "score_partition": "snapshot",
+    "stream_scaling": "protocol",
+    "scaling_window": null,
+    "equivalence_margin": 0.05
+  },
+  "locked_to_repo_constants": [],
+  "operational": {
+    "timeout_s": 172800,
+    "workers": 16,
+    "timeout_source": "48 h, twice e3_mechanism.json's projection for its longest job; to be replaced by the measurement of the timeout probe (campaign timeout_probe_v2, phase probe)"
+  },
+  "declared_analysis": {
+    "file": "conf_pipeline/campaigns/declared_v2.json",
+    "sha256": "482c310b7f71050408011710abf1cc3b614bed98e929b3693b21cf601d2cc105"
+  },
+  "closed_conditions": {
+    "two_machines": {
+      "by": "decision",
+      "note": "repeatability is claimed on one machine only (the plan's blocking repeat check compares two runs of the same jobs there); repeatability across machines is not checked and not claimed, and the paper states that as a limitation."
+    },
+    "real_stream_smoke": {
+      "by": "evidence",
+      "note": "the plan's steps 'repeat sample a' and 'repeat sample b' each run 12 jobs: the algorithms CluStream, DBSTREAM and STREAMKMeans on the streams covtype and scale_drift (covtype is real) under the arms default and confstream, with full_v2's protocol in every key but the cap: h 1000, E 20, C 10, 30 000 observations. The plan's blocking step 'repeat check' requires every job ok and identical in the two runs (windows, member logs, shadow logs, lifecycle). This smoke does not cover the campaigns' other algorithms, arms and streams, nor the larger ensemble frozen_prefix_matched builds before the freeze (_common.matched_sizes), which before the lock runs at full length only in the timeout probe (campaign timeout_probe_v2, phase probe)."
+    }
+  }
+}

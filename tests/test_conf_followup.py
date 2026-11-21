@@ -233,7 +233,8 @@ def test_prefix_identity_without_pred_sha_reports_not_logged(tmp_path):
     out = _branch_dir(tmp_path, sha=False)
     F.cmd_prefix_identity(out, workers=1)
     md = (out / "report" / "followup" / "prefix-identity" / "prefix-identity.md").read_text()
-    assert "**not logged**" in md
+    assert "**not logged**: no pair has a `pred_sha` on every member row through F that holds a prediction" in md
+    assert "no member log" not in md and "Nothing was compared" not in md
     t = pd.read_csv(out / "report" / "followup" / "prefix-identity" / "prefix.csv")
     assert set(t["sha_status"]) == {"not logged"}
     assert F.lag_sha_divergence(pd.DataFrame({"job": [], "window": []}), F._ok_runs(out)).empty
@@ -794,3 +795,278 @@ def test_the_figure_names_the_eight_in_the_protocols_order_when_one_runs_under_i
     md = (out / "report" / "followup" / "figure" / "figure.md").read_text(encoding="utf-8")
     assert f"then per window the mean over the eight protocol algorithms ({', '.join(eight)}) of each arm" in md
     assert "of the eight protocol algorithms that this dir holds" not in md
+
+
+def _arms_dir(root: Path, layout=None, part=None, unlogged=None, missing=None, errored=(), reread=None) -> Path:
+    """DenStream on each stream of ``layout`` (default: k_drift under three arms, scale_drift under six, as
+    e8_factorial's two groups run them) with two tuner seeds; every arm but default and confstream frozen after window
+    3, every member log the same two members with the same predictions through window 3 (other ones after it in a
+    frozen arm). ``part``, ``unlogged``, ``missing``: the (fold, seed, arm) of a run whose member 1 predicts otherwise
+    on window 2, whose member log carries no ``pred_sha``, or which has no member log; ``errored``: (fold, seed, arm,
+    window) on which member 1 of that run raised (no prediction, so no ``pred_sha``), as run.py logs it; ``reread``:
+    the (fold, seed, arm) of a run whose member 1 holds other parameters on window 2 with the same ``pred_sha``."""
+    three = ("default", "confstream", "frozen_prefix")
+    layout = layout or {"k_drift": three, "scale_drift": (*three, "frozen_ensemble", "portfolio_renewal",
+                                                          "random_after_prefix")}
+    runs, wins = [], []
+    for fold, arms in layout.items():
+        for seed in (1, 2):
+            for arm in arms:
+                frozen, run = arm not in ("default", "confstream"), (fold, seed, arm)
+                runs.append(_run("DenStream", fold, arm, seed, freeze_after_window=3 if frozen else None,
+                                 frozen_at_window=3 if frozen else None, tail_from=5))
+                wins += [_win("DenStream", fold, arm, seed, w, 0.5) for w in range(1, 7)]
+                if arm == "default" or run == missing:
+                    continue
+                other = lambda w, mid: (run == part and (w, mid) == (2, 1)) or (frozen and w > 3)  # noqa: E731
+                raised = lambda w, mid: mid == 1 and (*run, w) in errored  # noqa: E731
+                sha = lambda w, mid: (None if run == unlogged or raised(w, mid)  # noqa: E731
+                                      else f"s{w}{mid}{'x' if other(w, mid) else ''}")
+                error = {"error": "ValueError: boom", "feasible": False, "feasible_reason": "error", "score": -1.0}
+                _write(root / "members" / f"DenStream__{fold}__seed{seed}__{arm}.jsonl",
+                       [_mem("DenStream", fold, arm, seed, w, mid, pred_sha=sha(w, mid),
+                             **{**(error if raised(w, mid) else {}),
+                                **({"params": {"x": 2.0}} if run == reread and (w, mid) == (2, 1) else {})})
+                        for w in range(1, 7) for mid in (0, 1)])
+    _write(root / "runs.jsonl", runs)
+    _write(root / "windows.jsonl", wins)
+    return root
+
+
+def _strict(out: Path, capsys, strict: bool = True):
+    """``prefix-identity`` through its command line: the exit code (0 when it returns) and the last line printed."""
+    capsys.readouterr()
+    try:
+        F.main(["prefix-identity", "--out-dir", str(out), "--workers", "1", *(["--strict"] if strict else [])])
+        code = 0
+    except SystemExit as e:
+        code = e.code
+    lines = capsys.readouterr().out.splitlines()
+    return code, lines[-1] if lines else ""
+
+
+def test_prefix_identity_pairs_each_branch_from_the_arms_it_ran_and_strict_passes_when_every_pair_is_certified(
+        tmp_path, capsys):
+    from itertools import combinations
+
+    out = _arms_dir(tmp_path)
+    assert _strict(out, capsys) == (0, "prefix identity: 22 of 22 pairs identical through the freeze by pred_sha")
+    t = pd.read_csv(out / "report" / "followup" / "prefix-identity" / "prefix.csv")
+    pairs = lambda fold: sorted(zip(t.loc[t["fold"] == fold, "arm_a"], t.loc[t["fold"] == fold, "arm_b"]))  # noqa: E731
+    # per branch, the online arm against every arm of that branch that froze, and those with each other; the
+    # default arm in neither: one pair on the stream of three arms, 4 + 6 on the stream of six, per tuner seed
+    assert pairs("k_drift") == [("confstream", "frozen_prefix")] * 2
+    frozen = ["frozen_ensemble", "frozen_prefix", "portfolio_renewal", "random_after_prefix"]
+    assert pairs("scale_drift") == sorted([*[("confstream", a) for a in frozen], *combinations(frozen, 2)] * 2)
+    assert set(t["sha_status"]) == {"logged"} and t["identical_through_freeze"].all() and set(t["freeze"]) == {3}
+
+
+def test_prefix_identity_strict_fails_after_writing_its_tables_when_a_pair_parts_before_the_freeze(tmp_path, capsys):
+    out = _arms_dir(tmp_path, part=("scale_drift", 2, "portfolio_renewal"))
+    rep = out / "report" / "followup" / "prefix-identity"
+    assert _strict(out, capsys) == (1, "prefix identity: 18 of 22 pairs identical through the freeze by pred_sha; "
+                                       "4 logged and not identical")
+    t = pd.read_csv(rep / "prefix.csv")
+    bad = t[t["identical_through_freeze"] != True]  # noqa: E712
+    assert sorted(zip(bad["arm_a"], bad["arm_b"])) == [
+        ("confstream", "portfolio_renewal"), ("frozen_ensemble", "portfolio_renewal"),
+        ("frozen_prefix", "portfolio_renewal"), ("portfolio_renewal", "random_after_prefix")]
+    assert set(bad["seed_key"]) == {2} and set(bad["sha_first_divergent"]) == {2}
+    assert {p.name for p in rep.iterdir()} == {"prefix.csv", "summary.csv", "lag_pred_sha.csv", "prefix-identity.md"}
+    # without --strict the same dir is read as it always was: exit 0
+    assert _strict(out, capsys, strict=False)[0] == 0
+
+
+def test_prefix_identity_strict_fails_on_a_pair_compared_by_its_readings_only_or_not_compared(tmp_path, capsys):
+    out = _arms_dir(tmp_path / "a", unlogged=("k_drift", 1, "frozen_prefix"))
+    assert _strict(out, capsys) == (1, "prefix identity: 21 of 22 pairs identical through the freeze by pred_sha; "
+                                       "1 not logged (compared by the logged readings only)")
+    t = pd.read_csv(out / "report" / "followup" / "prefix-identity" / "prefix.csv")
+    assert t["readings_first_divergent"].isna().all()       # the readings agree: the weaker test alone would pass
+    out = _arms_dir(tmp_path / "b", missing=("scale_drift", 1, "confstream"))
+    assert _strict(out, capsys) == (1, "prefix identity: 18 of 22 pairs identical through the freeze by pred_sha; "
+                                       "4 no member log (not compared)")
+    assert _strict(out, capsys, strict=False)[0] == 0
+
+
+def test_prefix_identity_strict_fails_when_nothing_was_compared(tmp_path, capsys):
+    out = _arms_dir(tmp_path, layout={"k_drift": ("default", "confstream")})        # no arm that froze
+    assert _strict(out, capsys) == (1, "prefix identity: nothing was compared: no pair of branches")
+    rep = out / "report" / "followup" / "prefix-identity"
+    assert pd.read_csv(rep / "prefix.csv").empty
+    md = (rep / "prefix-identity.md").read_text()
+    assert "**Nothing was compared**: no branch holds a pair of arms to read" in md
+    assert "**not logged**" not in md and "**no member log**" not in md
+    assert _strict(out, capsys, strict=False)[0] == 0
+
+
+def test_prefix_identity_reads_arms_that_froze_without_any_member_log_as_pairs_that_were_not_compared(tmp_path, capsys):
+    out = _arms_dir(tmp_path)
+    (out / "members").rename(out / "members.aside")
+    assert _strict(out, capsys) == (1, "prefix identity: 0 of 22 pairs identical through the freeze by pred_sha; "
+                                       "22 no member log (not compared)")
+    rep = out / "report" / "followup" / "prefix-identity"
+    t = pd.read_csv(rep / "prefix.csv")
+    assert len(t) == 22 and set(t["sha_status"]) == {"no member log"}
+    md = (rep / "prefix-identity.md").read_text()
+    assert "**no member log**: no pair has the member logs of both its arms" in md
+    assert "Nothing was compared" not in md and "**not logged**" not in md
+    assert _strict(out, capsys, strict=False)[0] == 0
+
+
+def test_prefix_identity_says_in_its_report_how_many_pairs_have_no_member_log_when_the_others_are_not_logged(
+        tmp_path, capsys):
+    out = _arms_dir(tmp_path, layout={"k_drift": ("default", "confstream", "frozen_prefix")},
+                    unlogged=("k_drift", 1, "frozen_prefix"), missing=("k_drift", 2, "frozen_prefix"))
+    assert _strict(out, capsys) == (1, "prefix identity: 0 of 2 pairs identical through the freeze by pred_sha; "
+                                       "1 no member log (not compared); "
+                                       "1 not logged (compared by the logged readings only)")
+    md = (out / "report" / "followup" / "prefix-identity" / "prefix-identity.md").read_text()
+    assert "**not logged**: no pair has a `pred_sha` on every member row through F that holds a prediction" in md
+    assert "1 of the 2 pairs lack the member log of an arm and were not compared." in md
+    assert "Nothing was compared" not in md and "**no member log**" not in md
+
+
+def test_prefix_identity_strict_exits_1_through_its_command_line(tmp_path):
+    import os
+    import subprocess
+    import sys
+
+    out = _arms_dir(tmp_path, part=("k_drift", 1, "frozen_prefix"))
+    proc = subprocess.run([sys.executable, "-m", "conf_pipeline.followup", "prefix-identity", "--out-dir", str(out),
+                           "--workers", "1", "--strict"], cwd=Path(F.__file__).resolve().parent.parent,
+                          capture_output=True, text=True, env={**os.environ, "PYTHONHASHSEED": "0"})
+    assert proc.returncode == 1, proc.stderr
+    lines = proc.stdout.splitlines()
+    assert lines[-1] == ("prefix identity: 21 of 22 pairs identical through the freeze by pred_sha; "
+                         "1 logged and not identical")
+    assert str(out / "report" / "followup" / "prefix-identity" / "prefix.csv") in lines[:-1]   # written before
+
+
+def test_a_member_that_raised_matches_the_same_member_raising_in_the_other_branch_and_no_row_after_the_freeze_counts(
+        tmp_path, capsys):
+    # member 1 raised on window 2 in every tuned arm of one branch (before the freeze, on both sides of each pair),
+    # and after the freeze in one frozen arm only
+    every = ("confstream", "frozen_prefix", "frozen_ensemble", "portfolio_renewal", "random_after_prefix")
+    out = _arms_dir(tmp_path, errored=[*(("scale_drift", 1, arm, 2) for arm in every),
+                                       ("k_drift", 2, "frozen_prefix", 5)])
+    # and a member that predicted after the freeze without its hash
+    path = out / "members" / "DenStream__scale_drift__seed2__frozen_ensemble.jsonl"
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    _write(path, [{**r, "pred_sha": None} if r["window"] == 6 else r for r in rows])
+    assert _strict(out, capsys) == (0, "prefix identity: 22 of 22 pairs identical through the freeze by pred_sha")
+    t = pd.read_csv(out / "report" / "followup" / "prefix-identity" / "prefix.csv")
+    assert set(t["sha_status"]) == {"logged"} and t["identical_through_freeze"].all()
+    assert t["readings_first_divergent"].isna().all() and set(t["sha_identical_windows"]) == {3}
+    # the same table from the dir's whole member frame, the rows after the freeze in it, as post-freeze reads it
+    whole = F.prefix_table(F.load_members(out, workers=1), F._window_rows(out), F._ok_runs(out, protocol=False))
+    assert whole.to_csv(index=False) == (out / "report" / "followup" / "prefix-identity" / "prefix.csv").read_text()
+
+
+def test_a_member_that_raised_before_the_freeze_in_one_branch_only_parts_the_pair(tmp_path, capsys):
+    out = _arms_dir(tmp_path, errored=[("k_drift", 2, "frozen_prefix", 2)])
+    assert _strict(out, capsys) == (1, "prefix identity: 21 of 22 pairs identical through the freeze by pred_sha; "
+                                       "1 logged and not identical")
+    t = pd.read_csv(out / "report" / "followup" / "prefix-identity" / "prefix.csv")
+    bad = t[t["identical_through_freeze"] != True]  # noqa: E712
+    assert list(zip(bad["fold"], bad["seed_key"], bad["arm_a"], bad["arm_b"])) == [
+        ("k_drift", 2, "confstream", "frozen_prefix")]
+    assert bad["sha_status"].tolist() == ["logged"] and bad["sha_first_divergent"].tolist() == [2]
+    assert bad["readings_first_divergent"].tolist() == [2]
+
+
+def test_prefix_identity_strict_fails_on_a_pair_whose_hashes_agree_but_whose_logged_readings_part(tmp_path, capsys):
+    out = _arms_dir(tmp_path, reread=("k_drift", 1, "frozen_prefix"))      # member 1 holds other parameters on window 2
+    assert _strict(out, capsys) == (1, "prefix identity: 22 of 22 pairs identical through the freeze by pred_sha; "
+                                       "1 of them with logged readings that part before the freeze (not certified)")
+    t = pd.read_csv(out / "report" / "followup" / "prefix-identity" / "prefix.csv")
+    row = t[(t["fold"] == "k_drift") & (t["seed_key"] == 1)].iloc[0]
+    assert bool(row["identical_through_freeze"]) and pd.isna(row["sha_first_divergent"])
+    assert row["readings_first_divergent"] == 2 and row["readings_cause"] == "configuration"
+    assert t["readings_first_divergent"].isna().sum() == 21
+    md = (out / "report" / "followup" / "prefix-identity" / "prefix-identity.md").read_text()
+    assert "21 of 22 pairs that logged `pred_sha` are certified to share their prefix" in md
+    assert "1 more have identical `pred_sha` and incumbents but logged readings that part, and are not certified." in md
+    assert _strict(out, capsys, strict=False)[0] == 0
+    # the subset post-freeze reports apart is the certified pairs: that pair is not in it
+    prefix = F.prefix_table(F.load_members(out, workers=1), F._window_rows(out), F._ok_runs(out, protocol=False))
+    assert F.identical_prefix_pairs(prefix)["frozen_prefix"] == {("DenStream", "k_drift", 2),
+                                                                 ("DenStream", "scale_drift", 1),
+                                                                 ("DenStream", "scale_drift", 2)}
+
+
+def test_a_branch_whose_members_all_raised_through_the_freeze_is_counted_apart_and_still_passes_strict(
+        tmp_path, capsys):
+    out = _arms_dir(tmp_path)
+    for arm in ("confstream", "frozen_prefix"):
+        path = out / "members" / f"DenStream__k_drift__seed1__{arm}.jsonl"
+        rows = [json.loads(line) for line in path.read_text().splitlines()]
+        error = {"pred_sha": None, "error": "ValueError: boom", "feasible": False, "feasible_reason": "error",
+                 "score": -1.0}
+        _write(path, [{**r, **error} if r["window"] <= 3 else r for r in rows])
+    assert _strict(out, capsys) == (0, "prefix identity: 22 of 22 pairs identical through the freeze by pred_sha; "
+                                       "1 of them with no prediction through the freeze (no hash compared)")
+    t = pd.read_csv(out / "report" / "followup" / "prefix-identity" / "prefix.csv")
+    none = (t["fold"] == "k_drift") & (t["seed_key"] == 1)
+    assert t.loc[none, "sha_hashed_windows"].tolist() == [0] and set(t.loc[~none, "sha_hashed_windows"]) == {3}
+    assert t["identical_through_freeze"].all() and t["readings_first_divergent"].isna().all()
+
+
+def test_prefix_identity_reads_the_member_rows_through_the_freeze_of_the_arms_it_pairs_and_no_other(
+        tmp_path, capsys, monkeypatch):
+    six = ("default", "confstream", "frozen_prefix", "frozen_ensemble", "portfolio_renewal", "random_after_prefix")
+    out = _arms_dir(tmp_path, layout={"k_drift": ("default", "confstream", "frozen_prefix", "frozen_prefix_matched"),
+                                      "scale_drift": six}, part=("scale_drift", 2, "frozen_prefix"),
+                    unlogged=("k_drift", 1, "frozen_prefix"), errored=[("scale_drift", 1, "frozen_ensemble", 2)])
+    _write(out / "members" / "DenStream__k_drift__seed1__default.jsonl",
+           [_mem("DenStream", "k_drift", "default", 1, w, 0, pred_sha=f"d{w}") for w in range(1, 7)])
+    # one arm frozen a window later than the others of its branch: its pair with the online arm reads window 4
+    later = lambda r: (r["fold"], r["seed"], r["arm"]) == ("scale_drift", 1, "random_after_prefix")  # noqa: E731
+    runs = [json.loads(line) for line in (out / "runs.jsonl").read_text().splitlines()]
+    _write(out / "runs.jsonl",
+           [{**r, "freeze_after_window": 4, "frozen_at_window": 4} if later(r) else r for r in runs])
+    read, past, reader = [], [], F._read_member_file
+
+    def spy(path, upto=None):
+        frame = reader(path, upto)
+        read.append((Path(path).stem, upto))
+        past.append(int((frame["window"] > upto).sum()))        # the member rows it returned after the freeze
+        return frame
+
+    monkeypatch.setattr(F, "_read_member_file", spy)
+    F.main(["prefix-identity", "--out-dir", str(out), "--workers", "1"])
+    # the logs of the arms it pairs alone (neither default nor the budget-matched arm), once each, through the last
+    # freeze window of their branch
+    assert sorted({stem.split("__")[3] for stem, _ in read}) == sorted(six[1:]) and len(read) == len(set(read)) == 14
+    assert {upto for stem, upto in read if "__scale_drift__seed1__" in stem} == {4}
+    assert {upto for stem, upto in read if "__scale_drift__seed1__" not in stem} == {3}
+    assert len(past) == 14 and not any(past)
+    monkeypatch.setattr(F, "_read_member_file", reader)
+    # and the table is the one the dir's whole member frame gives
+    whole = F.prefix_table(F.load_members(out, workers=1), F._window_rows(out), F._ok_runs(out, protocol=False))
+    assert (out / "report" / "followup" / "prefix-identity" / "prefix.csv").read_text() == whole.to_csv(index=False)
+    assert set(whole["sha_status"]) == {"logged", "not logged"} and (whole["n_windows"] == 4).sum() == 1
+
+
+def test_the_window_rows_read_with_their_keys_alone_are_those_of_the_whole_rows(tmp_path):
+    from conf_pipeline import report
+
+    rows = [_win("DenStream", "covtype", "confstream", 1, w, 0.5, pred_sha=f"p{w}",
+                 lag_pred_sha=f"l{w}" if w > 1 else None) for w in (1, 2)]
+    rows += [_win("DenStream", "covtype_raw", "frozen_prefix", 1, 1, 0.5),                   # a twin, no hash logged
+             {**_win("DenStream", "covtype", "confstream_ari_oracle", 1, 1, 0.5), "pred_sha": "o"},  # diagnostic
+             {k: v for k, v in _win("BIRCH", "covtype", "sweep", 1, 1, 0.5, config_id=7).items()
+              if k != "incumbent_id"}]                                                  # a configuration, no incumbent
+    _write(tmp_path / "windows.jsonl", rows)
+    whole = report.load_windows(tmp_path, twins=True)
+    keys = ("algo", "fold", "seed", "arm", "config_id", "window", "incumbent_id", "pred_sha", "never_logged")
+    got = report.load_windows(tmp_path, twins=True, keys=keys)
+    # the diagnostic arm left out, the twin kept; a key no row has is no column, as in the whole rows
+    assert list(got.columns) == list(keys[:-1]) and len(got) == 4 and "never_logged" not in whole
+    pd.testing.assert_frame_equal(got, whole[list(keys[:-1])])
+    # what the follow-up readings join on: the frame of the whole rows, reduced
+    cols = ["incumbent_id", "lag_member_id", "pred_sha", "lag_pred_sha"]
+    old = whole[["algo", "fold", "seed", "arm", "window", *cols]].copy()
+    old.insert(0, "job", F._jobkeys(whole))
+    old["window"] = old["window"].astype(int)
+    pd.testing.assert_frame_equal(F._window_rows(tmp_path), old)

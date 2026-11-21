@@ -111,6 +111,22 @@ def test_a_config_that_retunes_a_locked_value_or_runs_an_unknown_arm_is_refused(
         K.check_config(bad)
 
 
+def test_a_config_with_a_reference_block_and_a_fixed_lam_is_refused_because_its_sweep_runs_under_the_rule(cfg):
+    from conf_pipeline import sweep as S
+
+    ref = {"reference": {"n_points": 2, "sobol_seed": 1, "model_seeds": [301], "incumbents": True}}
+    K.check_config({**cfg, **ref})                                       # the rule (lam None) beside a reference
+    K.check_config({**cfg, "protocol": {**cfg["protocol"], "lam": 0.05}})          # a fixed lam, no reference
+    with pytest.raises(SystemExit, match=r"protocol\.lam is 0\.05, but the campaign has a reference block: the sweep "
+                                         r"runs its points under the rule"):
+        K.check_config({**cfg, **ref, "protocol": {**cfg["protocol"], "lam": 0.05}})
+    # what the refusal rests on: the sweep is handed no lam, and a sweep job carries none whatever the protocol
+    assert "--lam" not in K.sweep_argv({**cfg, **ref, "protocol": {**cfg["protocol"], "lam": 0.05}}, Path("x"), 1)
+    job = S._sweep_job("DBSTREAM", "covtype", 101, 3000, 300, {**cfg["protocol"], "lam": 0.05, "runtime_factor": None},
+                       "c0")
+    assert job["lam"] is None
+
+
 def test_e1_configs_mark_what_scaling_changes(cfg):
     by = {r["algo"]: r for r in K.e1_configs(cfg)}
     assert by["HPStreamStableLabels"]["scaled_default"].startswith("not run")
@@ -391,3 +407,38 @@ def test_the_dry_run_prints_each_campaign_condition_open_or_closed_with_its_note
     assert lines == [f"campaign: closed by decision, {K.OPEN_CONDITIONS['two_machines']} (one machine, stated)",
                      f"campaign: closed by evidence, {K.OPEN_CONDITIONS['real_stream_smoke']} (the repeat sample)",
                      f"campaign: open, {K.OPEN_CONDITIONS['timeout_measured']}"]
+
+
+def test_a_fixed_lam_reaches_the_command_the_jobs_and_the_rows_and_without_it_the_rows_carry_the_rule(
+        cfg, tmp_path, monkeypatch):
+    # a tiny campaign of the pilot's config: one algorithm, stream, arm and tuner seed, ten windows of 300. The fixed
+    # value is neither EnsembleConfig's default (0.05) nor the rule's on ten windows (1), so each reading is told apart
+    monkeypatch.setenv("PYTHONHASHSEED", C.PYTHONHASHSEED)
+    tiny = {**cfg, "folds": ["scale_drift"], "arms": ["confstream"], "locked_to_repo_constants": [],
+            "groups": [{"name": "one", "algos": ["STREAMKMeans"], "tuner_seeds": [101]}],
+            "protocol": {**cfg["protocol"], "n_samples": 3000, "h": 300, "e_size": 2, "e_test": 1,
+                         "freeze_after_window": 3, "log_members": False, "signals": [], "cmm": False},
+            "operational": {**cfg["operational"], "timeout_s": 600, "workers": 1}}
+    rows, paths = {}, {}
+    for name, lam in (("fixed", 0.3), ("rule", None)):
+        c = {**tiny, "name": name, "out_dir": str(tmp_path / name), "protocol": {**tiny["protocol"], "lam": lam}}
+        K.check_config(c)
+        argv = K.run_argv(c, c["groups"][0], Path(c["out_dir"]), 1)
+        assert (argv[argv.index("--lam") + 1] == "0.3") if lam is not None else ("--lam" not in argv)
+        args = R.build_parser().parse_args(K.run_argv(c, c["groups"][0], Path(c["out_dir"]), 1, dry_run=True))
+        assert [j["lam"] for j in R.plan_jobs(args)[0]] == [lam]
+        paths[name] = tmp_path / f"{name}.json"
+        paths[name].write_text(json.dumps(c), encoding="utf-8")
+        K.main(["--config", str(paths[name]), "--stage", "runs", "--execute", "--workers", "1"])
+        (rows[name],) = [r for r in C.read_jsonl(tmp_path / name / "runs.jsonl") if r["kind"] == "run"]
+        # the dir's manifest records the schedule its jobs ran under
+        assert json.loads((tmp_path / name / "manifest.json").read_text())["protocol"]["lam"] == lam
+    assert rows["fixed"]["status"] == rows["rule"]["status"] == "ok"
+    # the fixed value as given; without it, the rule's from the stream's windows (1 / round(0.1 x 10))
+    assert rows["fixed"]["lam"] == 0.3 and rows["rule"]["lam"] == C.lambda_for(10) == 1.0
+    assert rows["fixed"]["n_windows"] == rows["rule"]["n_windows"] == 9
+    # one dir, one schedule: the rule's campaign is refused in the dir of the fixed one
+    with pytest.raises(SystemExit, match=r"protocol\.lam: 0\.3 -> null"):
+        K.main(["--config", str(paths["rule"]), "--out-dir", str(tmp_path / "fixed"), "--stage", "runs", "--execute",
+                "--workers", "1"])
+    assert len([r for r in C.read_jsonl(tmp_path / "fixed" / "runs.jsonl") if r["kind"] == "run"]) == 1
