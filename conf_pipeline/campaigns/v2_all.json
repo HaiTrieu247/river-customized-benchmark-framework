@@ -1012,6 +1012,71 @@
       "phase": "prelock"
     },
     {
+      "name": "preflight lam_real_v2 runs",
+      "campaign": "conf_pipeline/campaigns/lam_real_v2.json",
+      "stage": "runs",
+      "config_name": "preflight_lam_real_v2",
+      "override": {
+        "name": "preflight_lam_real_v2",
+        "out_dir": "conf_pipeline/out/_preflight/lam_real_v2",
+        "folds": [
+          "covtype"
+        ],
+        "groups": [
+          {
+            "name": "preflight",
+            "algos": [
+              "DenStream",
+              "CluStream",
+              "HPStreamStableLabels",
+              "RepStream",
+              "DBSTREAM",
+              "STREAMKMeans",
+              "SOStream",
+              "BIRCH"
+            ],
+            "tuner_seeds": [
+              101,
+              102
+            ]
+          }
+        ],
+        "protocol": {
+          "n_samples": 3000,
+          "h": 300,
+          "e_size": 4,
+          "e_test": 2,
+          "freeze_after_window": 3
+        },
+        "operational": {
+          "timeout_s": 3600,
+          "workers": 16,
+          "timeout_source": "preflight: a miniature"
+        }
+      },
+      "require_ok": true,
+      "phase": "prelock"
+    },
+    {
+      "name": "preflight lam_real_v2 beside e3_mechanism_v2",
+      "module": "conf_pipeline.readings_v2",
+      "args": [
+        "variant",
+        "--base",
+        "conf_pipeline/out/_preflight/e3_mechanism_v2",
+        "--variant",
+        "conf_pipeline/out/_preflight/lam_real_v2",
+        "--differs-in",
+        "lam",
+        "--strict"
+      ],
+      "reads": [
+        "conf_pipeline/out/_preflight/e3_mechanism_v2",
+        "conf_pipeline/out/_preflight/lam_real_v2"
+      ],
+      "phase": "prelock"
+    },
+    {
       "name": "label reach of the real streams",
       "module": "conf_pipeline.label_reach",
       "args": [
@@ -2056,6 +2121,32 @@
       "phase": "run"
     },
     {
+      "name": "lam_real_v2 runs",
+      "campaign": "conf_pipeline/campaigns/lam_real_v2.json",
+      "stage": "runs",
+      "phase": "run"
+    },
+    {
+      "name": "lam_real_v2 beside e3_mechanism_v2",
+      "module": "conf_pipeline.readings_v2",
+      "blocking": false,
+      "args": [
+        "variant",
+        "--base",
+        "conf_pipeline/out/e3_mechanism_v2",
+        "--variant",
+        "conf_pipeline/out/lam_real_v2",
+        "--differs-in",
+        "lam",
+        "--strict"
+      ],
+      "reads": [
+        "conf_pipeline/out/e3_mechanism_v2",
+        "conf_pipeline/out/lam_real_v2"
+      ],
+      "phase": "run"
+    },
+    {
       "name": "budgets_v2 ec15_7",
       "campaign": "conf_pipeline/campaigns/budgets_v2.json",
       "stage": "runs",
@@ -2197,6 +2288,7 @@
         "conf_pipeline/out/_preflight/fidelity_v2_birch_global20",
         "conf_pipeline/out/_preflight/fidelity_v2_hpstream_init2000",
         "conf_pipeline/out/_preflight/lam_v2",
+        "conf_pipeline/out/_preflight/lam_real_v2",
         "conf_pipeline/out/full_v2_repeat_a",
         "conf_pipeline/out/full_v2_repeat_b",
         "conf_pipeline/out/timeout_probe_v2",
@@ -2213,6 +2305,7 @@
         "conf_pipeline/out/fidelity_v2_birch_global20",
         "conf_pipeline/out/fidelity_v2_hpstream_init2000",
         "conf_pipeline/out/lam_v2",
+        "conf_pipeline/out/lam_real_v2",
         "conf_pipeline/out/budgets_v2_ec15_7",
         "conf_pipeline/out/budgets_v2_ec10_5",
         "conf_pipeline/out/budgets_v2_ec5_2",

@@ -365,15 +365,20 @@ def e8_mechanism_folds() -> list[str]:
     return [*drift, *(f"fd_stationary_{d}" for d in pair)]
 
 
-#: The lam lam_v2 runs under: confStream's published value, by which sigma shrinks by ``2 ** -lam`` per generation
-#: whatever the stream's length. The protocol's rule (``lam`` None) needs that length, which an online method does
-#: not know: run sets lam per stream from its windows (``_common.lambda_for``), which gives ``LAM_RULE`` on the
-#: generated streams. Every generated stream has the same length, so on lam_v2's streams the rule is a constant too:
-#: lam_v2 measures how much a result depends on the value of lam (``LAM_FIXED`` against ``LAM_RULE``) on streams of
-#: one length, and does not by itself show whether a schedule needs the stream's length, which varies only among the
-#: real streams (the rule gives from 0.1 to 0.5 there, ``STREAM_WINDOWS``), none of which lam_v2 runs.
+#: The lam lam_v2 and lam_real_v2 run under: confStream's published value, by which sigma shrinks by ``2 ** -lam``
+#: per generation whatever the stream's length. The protocol's rule (``lam`` None) needs that length: run sets lam per
+#: stream from its windows (``_common.lambda_for``), which gives ``LAM_RULE`` on the generated streams. Every generated
+#: stream has the same length, so on lam_v2's streams the rule is a constant too: lam_v2 measures how much a result
+#: depends on the value of lam (``LAM_FIXED`` against ``LAM_RULE``) on streams of one length, and does not by itself
+#: show whether a schedule needs the stream's length, which varies only among the real streams (the rule gives from 0.1
+#: to 0.5 there, ``STREAM_WINDOWS``), none of which lam_v2 runs; lam_real_v2 runs every real stream whose length moved
+#: the rule off ``LAM_RULE`` (``lam_real_folds``). lam_real_v2 runs this one value, so a difference there can come from
+#: the value of lam alone and does not by itself show that a schedule needs the length; no difference would show that,
+#: on those streams, one not told the length does as well.
 LAM_FIXED = 0.05
-#: What the protocol's rule gives on a generated stream, which is made at the cap: n_samples / h windows.
+#: What the protocol's rule gives on every stream that reaches the declared cap, as every generated stream does: the
+#: stream runs n_samples / h windows, so the rule gives this value whatever the stream's own length. On a real stream
+#: that ends before the cap the rule's value comes from the stream's own length (``lam_real_folds``).
 LAM_RULE = C.lambda_for(PROTOCOL["n_samples"] // PROTOCOL["h"], PROTOCOL["half_life_frac"])
 
 
@@ -384,6 +389,19 @@ def lam_folds() -> list[str]:
 
     late = factorial_scenarios(timings=("late",), controls=False)
     return [f for f in e8_folds() if f in late]
+
+
+def lam_real_folds() -> list[str]:
+    """The streams of lam_real_v2, in the protocol's order (``REAL``): every real stream on which the stream's length
+    moved the protocol's rule off ``LAM_RULE``, its value at the cap. A stream that reaches the declared cap runs
+    n_samples // h windows, so on it the rule gives ``LAM_RULE`` whatever the stream's own length, a value set by the
+    cap alone, as on every generated stream; on a stream that ends before the cap the rule's value comes from the
+    stream's own length. Every real stream that ends before the cap gets from it another value than ``LAM_RULE``
+    (tests/test_v2_campaign_files.py checks it), so these are the real streams on which the protocol's schedule
+    depended on the stream's length."""
+    # the rule as run computes it: n / h windows, the last one numbered n / h - 1; the tolerance keeps a value equal
+    # to LAM_RULE out
+    return [f for f in REAL if C.lambda_for(STREAM_WINDOWS[f] + 1, PROTOCOL["half_life_frac"]) > LAM_RULE + 1e-9]
 
 
 def campaigns() -> dict[str, dict]:
@@ -478,7 +496,10 @@ def campaigns() -> dict[str, dict]:
         "length, so on these streams the rule is a constant too: the campaign measures how much a result depends on "
         f"the value of lam ({LAM_FIXED} against {LAM_RULE}) on streams of one length, and does not by itself show "
         "whether a schedule needs the stream's length, which varies only among the real streams (the rule gives from "
-        f"{min(real_rule)} to {max(real_rule)} there), none of which it runs. It runs the {len(lam)} streams of "
+        f"{min(real_rule)} to {max(real_rule)} there), none of which it runs: lam_real_v2 runs the same two arms under "
+        f"the same fixed lam on every real stream whose length moved the rule off {LAM_RULE}, its value at the cap "
+        "(build_v2.lam_real_folds); read there, a difference does not by itself show that the schedule needs the "
+        f"length. lam_v2 runs the {len(lam)} streams of "
         "e8_factorial's half fraction whose change comes late (build_v2.lam_folds), on e8_factorial's realisations "
         "and tuner seeds, so that every run has its twin in e8_factorial, with every algorithm but the implementation "
         "variants (_common.IMPL_VARIANTS), which its two readings would leave out of their means. readings_v2 "
@@ -494,6 +515,51 @@ def campaigns() -> dict[str, dict]:
         "frozen-prefix arm runs the online arm's run up to the freeze is certified on e3_mechanism_v2 and "
         "e8_factorial, under the protocol's rule (the steps 'e3 prefix identity' and 'e8 prefix identity').",
         [], lam, ["confstream", "frozen_prefix"],
+        protocol={"lam": LAM_FIXED},
+        algos=[a for a in ALGOS if a not in C.IMPL_VARIANTS])
+    lam_real = lam_real_folds()
+    rule = dict(zip(REAL, real_rule))
+    # the windows of the tail, from tail_start on, whose mean (lag_ari_win_tail_mean) the variant reading compares
+    tail_from = C.tail_start(PROTOCOL["freeze_after_window"])
+    # each rule value to three significant digits (1/6 as 0.167), the ratios to the fixed value as they are
+    listed = [f"{f} {rule[f]:.3g} ({STREAM_WINDOWS[f] + 1} windows, {STREAM_WINDOWS[f] - tail_from + 1} of them read "
+              "after the freeze)" for f in lam_real]
+    blocks = list(dict.fromkeys(C.source_block(f) for f in lam_real))
+    n_insects = sum(C.source_block(f) == "insects" for f in lam_real)
+    ratios = {f: rule[f] / LAM_FIXED for f in lam_real}
+    farthest = max(ratios, key=ratios.get)
+    out["lam_real_v2"] = _campaign(
+        "lam_real_v2", "One fixed sampling schedule, not told the stream's length, beside the protocol's rule, which "
+        "is told it, on every real stream whose length moved the rule off its value at the cap, outside the declared "
+        f"families: the online and frozen-prefix arms under lam_v2's fixed lam of {LAM_FIXED} in place of the rule, "
+        f"on the {len(lam_real)} real streams that end before the protocol's cap "
+        f"({PROTOCOL['n_samples'] // PROTOCOL['h']} windows of {PROTOCOL['h']} observations), so that the rule's value "
+        f"comes from the stream's own length and differs from the {LAM_RULE} it gives at the cap "
+        "(build_v2.lam_real_folds; _common.lambda_for of the stream's windows; the windows read after the freeze are "
+        f"those from window {tail_from} on, the tail whose mean the reading compares): " + ", ".join(listed[:-1])
+        + " and " + listed[-1] + f". The other {len(REAL) - len(lam_real)} real streams reach the cap, so on them the "
+        f"rule gives {LAM_RULE}, a value set by the cap alone, as on every generated stream: lam_v2 is its "
+        "counterpart on generated streams, where every stream has that one length. A difference here can come from "
+        f"the value of lam alone (the rule gives {min(ratios.values()):g} to {max(ratios.values()):g} times the fixed "
+        f"value on these streams, the most on {farthest}, and {LAM_RULE / LAM_FIXED:g} times on lam_v2's) and does "
+        "not by itself show that a schedule needs the length; no difference would show that, on these streams, one "
+        "not told the length does as well. lam_real_v2 runs every algorithm but the implementation variants "
+        "(_common.IMPL_VARIANTS), which its reading leaves out of its means by stream group, on e3_mechanism_v2's "
+        "tuner seeds and under its protocol but lam, so that every run has its twin in e3_mechanism_v2, run there "
+        "under the rule. readings_v2 variant --differs-in lam --strict reads it beside e3_mechanism_v2, pairing each "
+        "run with its twin there: the run of the same algorithm, stream, arm, tuner seed and model seed. Its limits: "
+        f"the {len(lam_real)} streams hold {len(blocks)} source blocks (every INSECTS variant is one block, "
+        f"_common.source_block), {len(REAL_SEEDS)} tuner seeds each, and these two arms alone (no default arm and no "
+        "mechanism branch); the table by stream group (groups.csv) averages a block's streams for each algorithm "
+        f"first, so the {n_insects} INSECTS streams weigh together as one of the {len(blocks)} blocks, and "
+        f"{farthest}, where the two schedules differ most, is read on its own only in the tables that keep the "
+        "streams apart: cells.csv (per algorithm, stream and arm) and pairs.csv (per run); no step reads the "
+        "online-minus-frozen gain under the fixed lam on these streams, nor gives a paired interval for its change "
+        "between the two schedules (the reading compares each arm with its twin). No prefix-identity check is made on "
+        "lam_real_v2: that the frozen-prefix arm runs the online arm's run up to the freeze is certified on "
+        "e3_mechanism_v2 and e8_factorial, under the protocol's rule (the steps 'e3 prefix identity' and 'e8 prefix "
+        "identity').",
+        lam_real, [], ["confstream", "frozen_prefix"],
         protocol={"lam": LAM_FIXED},
         algos=[a for a in ALGOS if a not in C.IMPL_VARIANTS])
     out["full_v2_repeat"] = _campaign(
@@ -567,7 +633,8 @@ CONTRAST_CAMPAIGNS = {"e3_mechanism_v2": "e3", "e8_factorial": "e8"}
 #: The tuner seeds of a preflight miniature: one, except for the campaigns of ``CONTRAST_CAMPAIGNS``, whose
 #: contrast report splits the replicates of a cell into two halves (filter / read) under the declared
 #: ``headroom.split``: with one seed there is nothing to read, so their miniatures run two. lam_v2's miniature runs
-#: those of e8_factorial's, beside which it is read (``preflight_override``).
+#: those of e8_factorial's and lam_real_v2's those of e3_mechanism_v2's, the miniatures each is read beside
+#: (``preflight_override``).
 PREFLIGHT_SEEDS = [101]
 PREFLIGHT_SEEDS_SPLIT = [101, 102]
 PREFLIGHT_FOLDS = ("covtype", "covtype_raw", "scale_drift", "scale_drift_std")
@@ -635,6 +702,13 @@ def preflight_override(name: str, cfg: dict) -> dict:
                     and set(g.get("folds", e8_mini["folds"])) & set(cfg["folds"]))
         over["folds"] = [f for f in twin.get("folds", e8_mini["folds"]) if f in cfg["folds"]]
         over["groups"][0]["tuner_seeds"] = list(twin["tuner_seeds"])
+    if name == "lam_real_v2":
+        # the twins of its runs in e3_mechanism_v2's miniature, so that the trial beside it has pairs: that miniature
+        # runs none of this campaign's streams, so this one runs the real streams of that one, which runs every arm
+        # of e3_mechanism_v2 on them, on that one's tuner seeds
+        e3_mini = preflight_override("e3_mechanism_v2", campaigns()["e3_mechanism_v2"])
+        over["folds"] = [f for f in e3_mini["folds"] if f in REAL]
+        over["groups"][0]["tuner_seeds"] = list(e3_mini["groups"][0]["tuner_seeds"])
     if name == "budgets_v2":
         # every arm a budget runs, the kept sets included, at a budget below the preflight protocol's
         over["arms"] = [*cfg["arms"], *KEPT_SET_ARMS]
@@ -660,12 +734,14 @@ def contrast_args(name: str, folds) -> list[str]:
 #: The campaigns that rerun part of another one with one setting changed, read beside it by ``readings_v2 variant``:
 #: variant -> (base, the setting the two differ in, ``--differs-in``). Three rerun part of full_v2 with one
 #: constructor value pinned (review point 9); lam_v2 reruns two arms of e8_factorial on its late streams under a
-#: fixed lam. The reader of a variant dir is run on the miniature of each, beside its base's, before the lock: two
-#: of them hold only a fixed arm of a deterministic algorithm (a run without a seed), the other two online arms, and
-#: the pairing keys of the two kinds differ.
+#: fixed lam, and lam_real_v2 the same two arms of e3_mechanism_v2 under the same lam on every real stream whose
+#: length moved the rule off its value at the cap (``lam_real_folds``). The run phase runs and reads them in this
+#: order. The reader of a variant dir is run on the miniature of each, beside its base's, before the lock: two of them
+#: hold only a fixed arm of a deterministic algorithm (a run without a seed), the other three online arms, and the
+#: pairing keys of the two kinds differ.
 VARIANT_CAMPAIGNS = {**dict.fromkeys(("fidelity_v2_birch_global5", "fidelity_v2_birch_global20",
                                       "fidelity_v2_hpstream_init2000"), ("full_v2", "pins")),
-                     "lam_v2": ("e8_factorial", "lam")}
+                     "lam_v2": ("e8_factorial", "lam"), "lam_real_v2": ("e3_mechanism_v2", "lam")}
 
 
 def variant_args(variant: str, root: str = OUT) -> list[str]:
@@ -912,10 +988,10 @@ def plan() -> dict:
     # phase run: each campaign's stages, then the readings they complete. A command step stands right after the
     # last campaign stage it reads (``reads``), so that a run cut short still leaves the tables of every campaign
     # that finished; the campaigns the paper rests on most run first (full_v2, the mechanism campaign, the
-    # factorial, the freeze points), then the campaigns read beside full_v2 or e8_factorial (the scalings, the
-    # criteria, the fidelity variants, the fixed lam), and the budgets last. The readings of a campaign close with
-    # those the declared analysis names on it (``declared_readings``). No reading but the timing audit blocks; each
-    # can be rerun
+    # factorial, the freeze points), then the campaigns read beside full_v2, e8_factorial or e3_mechanism_v2 (the
+    # scalings, the criteria, the fidelity variants, the fixed lam on generated and on real streams), and the budgets
+    # last. The readings of a campaign close with those the declared analysis names on it (``declared_readings``). No
+    # reading but the timing audit blocks; each can be rerun
     full, e3 = f"{OUT}/full_v2", f"{OUT}/e3_mechanism_v2"
 
     def declared_readings(name: str) -> list[dict]:
