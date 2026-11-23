@@ -442,3 +442,17 @@ def test_a_fixed_lam_reaches_the_command_the_jobs_and_the_rows_and_without_it_th
         K.main(["--config", str(paths["rule"]), "--out-dir", str(tmp_path / "fixed"), "--stage", "runs", "--execute",
                 "--workers", "1"])
     assert len([r for r in C.read_jsonl(tmp_path / "fixed" / "runs.jsonl") if r["kind"] == "run"]) == 1
+
+
+def test_a_campaigns_child_init_is_optional_checked_and_passed_to_the_driver(tmp_path):
+    from conf_pipeline import campaign as K
+    from conf_pipeline.campaigns import build_v2 as B
+
+    cfg = B.campaigns()["e3_mechanism_v2"]
+    group = cfg["groups"][0]
+    assert "--child-init" not in K.run_argv(cfg, group, tmp_path, 1)
+    inherit = {**cfg, "protocol": {**cfg["protocol"], "child_init": "inherit"}}
+    argv = K.run_argv(inherit, group, tmp_path, 1)
+    assert argv[argv.index("--child-init") + 1] == "inherit"
+    with pytest.raises(SystemExit, match="child_init"):
+        K.check_config({**cfg, "protocol": {**cfg["protocol"], "child_init": "copy"}})

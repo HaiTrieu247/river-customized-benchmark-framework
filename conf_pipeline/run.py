@@ -23,6 +23,7 @@ import numpy as np
 
 from benchmark.algorithms.registry import accepts_seed, get_algorithm
 from benchmark.datasets.scaling import STREAM_SCALINGS, scale_stream
+from benchmark.tuning import inherit as IH
 from benchmark.tuning.cluster_identity import snapshot_labels
 from benchmark.tuning.confstream import (
     LIFECYCLE_SCHEMA, SCORE_PARTITIONS, TIE_BREAKS, TIE_LEVELS, ConfStreamEnsemble, EnsembleConfig, WindowOutcome,
@@ -268,6 +269,8 @@ def job_config(job: dict) -> EnsembleConfig:
         shadow_size=int(job.get("shadow_size") or 0),
         # absent: a job planned before 2026-11-08, which scored the sequential labels
         score_partition=job.get("score_partition") or "sequential",
+        # absent: a job planned before 2026-11-23, every child of which was built anew
+        child_init=job.get("child_init") or "fresh",
     )
 
 
@@ -448,6 +451,11 @@ def run_ensemble(
     #: The start as River's defaults give it, before ``scaled_default`` rescales it.
     baseline_start = dict(start[0]) if start else None
     births: dict[str, int] = {}
+    #: Under child_init inherit: the evolutionary children by path, why a child fell back to a fresh model, and the
+    #: parameters a child changed without effect on the copied state (``inherit.Inheritance``).
+    births_init: dict[str, int] = {}
+    inherit_reasons: dict[str, int] = {}
+    inert_params: dict[str, int] = {}
     n_births = n_births_ok = 0
     member_status: dict[str, int] = {}
     #: Every member-window's sequential partition (``silhouette_reason``; ``none`` for a member that
@@ -469,6 +477,12 @@ def run_ensemble(
                 n_births += 1
                 n_births_ok += event["error"] is None
                 births[event["origin"]] = births.get(event["origin"], 0) + 1
+                if "init" in event:
+                    births_init[event["init"]] = births_init.get(event["init"], 0) + 1
+                    if event["init_reason"] is not None:
+                        inherit_reasons[event["init_reason"]] = inherit_reasons.get(event["init_reason"], 0) + 1
+                    for p in event["inert"]:
+                        inert_params[p] = inert_params.get(p, 0) + 1
             if lifecycle_log is not None:
                 C.append_jsonl(lifecycle_log, {"kind": "lifecycle", "schema": LIFECYCLE_SCHEMA, **base, **event})
 
@@ -825,6 +839,9 @@ def run_ensemble(
         #: The incumbent's key, level by level (``confstream.TIE_LEVELS``); runtime never enters it
         #: under ``micro_clusters``. A member whose micro-cluster count is unknown counts 0.
         "tie_break_rule": list(TIE_LEVELS[cfg.tie_break]),
+        "child_init": cfg.child_init,
+        **({"births_by_init": births_init, "inherit_reasons": inherit_reasons, "inert_params": inert_params}
+           if cfg.child_init == "inherit" else {}),
         "lifecycle_schema": LIFECYCLE_SCHEMA if lifecycle_log is not None else None,
         #: E10: the cost per observation, from each window's measured time divided by its size (window
         #: means, so not the tail of single predictions), for the incumbent alone and for the ensemble.
@@ -1198,6 +1215,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--p-reset", type=float, default=C.P_RESET)
     parser.add_argument("--half-life-frac", type=float, default=C.HALF_LIFE_FRAC)
     parser.add_argument("--lam", type=float, default=None, help="override the per-fold lambda")
+    parser.add_argument("--child-init", default="fresh", choices=IH.CHILD_INITS,
+                        help="how a child of the evolutionary sampler gets its model: fresh (the default, a new model "
+                             "replayed on the last window) or inherit (a copy of its parent's model with its parameters "
+                             "set in place, benchmark.tuning.inherit; refused for an algorithm without a rule)")
     parser.add_argument("--runtime-factor", type=float, default=None,
                         help=f"the cap of --runtime-gate (default {C.RUNTIME_FACTOR}); refused without it")
     parser.add_argument("--runtime-gate", action="store_true",
@@ -1373,6 +1394,11 @@ def plan_jobs(args: argparse.Namespace) -> tuple[list[dict], list[tuple[dict, di
     planned = [(algo, fold, arm, seeds_of) for algo, fold, arm in product(algos, _csv(args.folds), arms)
                for seeds_of in job_seeds(algo, arm, policy, **seed_kw,
                                          **({"per_run": True} if per_run_mode and C.is_synthetic(fold) else {}))]
+    if args.child_init != "fresh":
+        without = [a for a in algos if not IH.supports(a)]
+        if without:
+            raise SystemExit(f"--child-init {args.child_init}: no inheritance rule for {', '.join(without)} "
+                             f"(benchmark.tuning.inherit.RULES covers {', '.join(sorted(IH.RULES))})")
     for algo, fold, arm, seeds_of in planned:
         job = {
             "algo": algo, "fold": fold, **seeds_of, "arm": arm, "n_samples": n_samples,
@@ -1390,6 +1416,8 @@ def plan_jobs(args: argparse.Namespace) -> tuple[list[dict], list[tuple[dict, di
         }
         if shadow_size:
             job["shadow_size"] = shadow_size
+        if args.child_init != "fresh":
+            job["child_init"] = args.child_init
         if prefix_scaling != "none":
             job["prefix_scaling"] = prefix_scaling
         job["scaling_rule"], job["scaling_window"] = scaling_rule, window

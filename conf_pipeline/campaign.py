@@ -43,6 +43,8 @@ import sys
 import time
 from pathlib import Path
 
+from benchmark.tuning import inherit as IH
+
 from . import _common as C
 from . import manifest as M
 from . import run as R
@@ -233,6 +235,10 @@ def check_config(cfg: dict) -> None:
     gap = [k for k in PROTOCOL_KEYS if k not in proto]
     if gap:
         raise SystemExit(f"campaign protocol lacks {gap}")
+    # optional (absent from the campaigns written before plan 6): how the tuner makes a child, fresh when absent
+    if proto.get("child_init", "fresh") not in IH.CHILD_INITS:
+        raise SystemExit(f"protocol.child_init must be one of {', '.join(IH.CHILD_INITS)}, "
+                         f"got {proto['child_init']!r}")
     runnable = C.ARMS + C.OPTIONAL_ARMS + C.DIAGNOSTIC_ARMS
     bad = [a for a in cfg["arms"] if a not in runnable]
     if bad:
@@ -332,6 +338,8 @@ def run_argv(cfg: dict, group: dict, out_dir: Path, workers: int, dry_run: bool 
             "--out-dir", str(out_dir), "--workers", str(int(workers)), "--timeout", str(cfg["operational"]["timeout_s"])]
     if p.get("lam") is not None:
         argv += ["--lam", repr(float(p["lam"]))]
+    if p.get("child_init", "fresh") != "fresh":
+        argv += ["--child-init", p["child_init"]]
     if p.get("scaling_window") is not None:
         argv += ["--scaling-window", str(int(p["scaling_window"]))]
     if p["runtime_gate"]:

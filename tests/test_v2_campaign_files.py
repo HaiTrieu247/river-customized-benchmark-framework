@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from benchmark.tuning import inherit as IH
 from conf_pipeline import _common as C
 from conf_pipeline import campaign as K
 from conf_pipeline import readings_v2 as RV
@@ -158,7 +159,8 @@ def test_the_plan_opens_with_a_preflight_of_every_campaign_that_requires_every_j
         "preflight fidelity_v2_birch_global5 beside full_v2",
         "preflight fidelity_v2_birch_global20 beside full_v2",
         "preflight fidelity_v2_hpstream_init2000 beside full_v2", "preflight lam_v2 beside e8_factorial",
-        "preflight lam_v2 factor effects", "preflight lam_real_v2 beside e3_mechanism_v2"]
+        "preflight lam_v2 factor effects", "preflight lam_real_v2 beside e3_mechanism_v2",
+        "preflight inherit_v2 beside e3_mechanism_v2", "preflight inherit_v2 inheritance"]
     assert all(s.get("blocking", True) is True for s in pre if "campaign" not in s)
     pre = [s for s in pre if "campaign" in s]
     assert all(s["require_ok"] for s in pre)
@@ -284,7 +286,7 @@ def test_the_plan_reads_the_sources_before_the_lock_and_again_under_the_declared
     assert names.index("label reach of the real streams") + 1 == names.index(pre["name"]) < names.index("full_v2 runs")
     assert post["args"] == ["sources", "--out-dir", f"{B.OUT}/full_v2"] and post["blocking"] is False
     assert names.index(post["name"]) > names.index("full_v2 runs")
-    assert len(plan["steps"]) == 100
+    assert len(plan["steps"]) == 106
 
 
 def test_the_declared_rule_for_an_informative_source_is_well_formed_and_states_the_protocol():
@@ -389,16 +391,16 @@ def test_the_declared_file_states_what_the_headroom_rule_compares_and_on_which_m
 
 def test_only_the_miniatures_the_contrast_report_reads_and_the_two_lam_variants_beside_them_run_two_tuner_seeds():
     plan = runall.load_plan(DIR / "v2_all.json")
-    assert len(plan["steps"]) == 100
+    assert len(plan["steps"]) == 106
     seeds = {}
     for s in plan["steps"]:
         if s["name"].startswith("preflight ") and "campaign" in s:
             cfg = K.load_config(runall.step_config(plan, s))
             seeds[s["name"]] = {tuple(g["tuner_seeds"]) for g in cfg["groups"]}
-    # lam_v2's miniature runs the seeds of e8_factorial's and lam_real_v2's those of e3_mechanism_v2's, beside which
-    # each is read
+    # lam_v2's miniature runs the seeds of e8_factorial's, and lam_real_v2's and inherit_v2's those of
+    # e3_mechanism_v2's, beside which each is read
     two = {"preflight e3_mechanism_v2 runs", "preflight e8_factorial runs", "preflight lam_v2 runs",
-           "preflight lam_real_v2 runs"}
+           "preflight lam_real_v2 runs", "preflight inherit_v2 runs"}
     assert all(seeds[k] == {(101, 102)} for k in two), seeds
     assert all(v == {(101,)} for k, v in seeds.items() if k not in two), seeds
 
@@ -436,11 +438,14 @@ def test_the_plan_reads_each_variant_dir_beside_its_base():
     steps = {s["name"]: s for s in plan["steps"]}
     assert B.VARIANT_CAMPAIGNS == {**dict.fromkeys(("fidelity_v2_birch_global5", "fidelity_v2_birch_global20",
                                                     "fidelity_v2_hpstream_init2000"), ("full_v2", "pins")),
-                                   "lam_v2": ("e8_factorial", "lam"), "lam_real_v2": ("e3_mechanism_v2", "lam")}
+                                   "lam_v2": ("e8_factorial", "lam"), "lam_real_v2": ("e3_mechanism_v2", "lam"),
+                                   "inherit_v2": ("e3_mechanism_v2", "child_init")}
+    assert B.VARIANT_GAINS == ("inherit_v2",)
     for name, (base, setting) in B.VARIANT_CAMPAIGNS.items():
         s = steps[f"{name} beside {base}"]
+        gains = ["--gains"] if name in B.VARIANT_GAINS else []
         assert s["args"] == ["variant", "--base", f"{B.OUT}/{base}", "--variant", f"{B.OUT}/{name}",
-                             "--differs-in", setting, "--strict"] and s["blocking"] is False
+                             "--differs-in", setting, *gains, "--strict"] and s["blocking"] is False
         assert names.index(f"{name} runs") < names.index(s["name"])
     for name, (base, _) in B.VARIANT_CAMPAIGNS.items():  # the reader runs on the miniature of each, blocking
         pv = steps[f"preflight {name} beside {base}"]
@@ -515,8 +520,8 @@ def test_the_placeholders_name_the_values_still_to_decide_not_the_keys_that_hold
 
 def test_the_prelock_steps_come_first_and_no_run_stage_writes_under_a_prelock_dir():
     plan = json.loads((DIR / "v2_all.json").read_text(encoding="utf-8"))
-    assert [s["phase"] for s in plan["steps"]] == (["prelock"] * 41 + ["probe"] * 4  # counted here, not derived
-                                                   + ["run"] * 55)
+    assert [s["phase"] for s in plan["steps"]] == (["prelock"] * 44 + ["probe"] * 4  # counted here, not derived
+                                                   + ["run"] * 58)
 
     def out_dir(step):
         cfg = runall.merge(json.loads((C.REPO_ROOT / step["campaign"]).read_text(encoding="utf-8")),
@@ -525,7 +530,7 @@ def test_the_prelock_steps_come_first_and_no_run_stage_writes_under_a_prelock_di
 
     pre = {out_dir(s) for s in plan["steps"] if "campaign" in s and s["phase"] == "prelock"}
     run = {out_dir(s) for s in plan["steps"] if "campaign" in s and s["phase"] == "run"}
-    assert (len(pre), len(run)) == (14, 18)
+    assert (len(pre), len(run)) == (15, 19)
     # a stale prelock dir is renamed: nothing of the run phase may sit in it or under it
     assert not [(str(p), str(r)) for p in pre for r in run if r == p or p in r.parents]
 
@@ -990,10 +995,10 @@ def test_the_run_phase_runs_first_the_campaigns_the_paper_rests_on_most():
         "full_v2 runs", "full_v2 sweep", "full_v2 oracle", "e3_mechanism_v2 runs", "e8_factorial runs",
         "freeze_v2 k10", "freeze_v2 k40", "freeze_v2 k60", "full_v2_prefix runs", "signals_v2 runs",
         "fidelity_v2_birch_global5 runs", "fidelity_v2_birch_global20 runs", "fidelity_v2_hpstream_init2000 runs",
-        "lam_v2 runs", "lam_real_v2 runs", "budgets_v2 ec15_7", "budgets_v2 ec10_5", "budgets_v2 ec5_2",
-        "budgets_v2 ec20_5", "budgets_v2 ec20_2"]
-    assert len(plan["steps"]) == 100 and plan["steps"][-1]["name"] == "release"
-    assert Counter(s["phase"] for s in plan["steps"]) == {"prelock": 41, "probe": 4, "run": 55}
+        "lam_v2 runs", "lam_real_v2 runs", "inherit_v2 runs", "budgets_v2 ec15_7", "budgets_v2 ec10_5",
+        "budgets_v2 ec5_2", "budgets_v2 ec20_5", "budgets_v2 ec20_2"]
+    assert len(plan["steps"]) == 106 and plan["steps"][-1]["name"] == "release"
+    assert Counter(s["phase"] for s in plan["steps"]) == {"prelock": 44, "probe": 4, "run": 58}
 
 
 def test_every_reading_of_the_run_phase_stands_right_after_the_last_campaign_stage_it_reads():
@@ -1058,11 +1063,11 @@ def test_every_command_step_reads_the_campaign_dirs_its_arguments_name():
         "criterion choice": 2, "freeze points": 4, "quality against cost": 6, "three scalings": 2,
         "fidelity_v2_birch_global5 beside full_v2": 2, "repeat check": 2, "full_v2 report": 1}
     # the release copies the dirs of the three phases (release.plan_out_dirs): a miniature made again makes it
-    # run again; 34 dirs: 14 prelock (12 miniatures, the repeat sample's two), 2 probe, 18 run
+    # run again; 36 dirs: 15 prelock (13 miniatures, the repeat sample's two), 2 probe, 19 run
     release = steps["release"]["reads"]
     assert release == list(dict.fromkeys(_stage_dir(s) for s in plan["steps"] if "campaign" in s))
     assert {p: len({_stage_dir(s) for s in plan["steps"] if "campaign" in s and s["phase"] == p})
-            for p in ("prelock", "probe", "run")} == {"prelock": 14, "probe": 2, "run": 18} and len(release) == 34
+            for p in ("prelock", "probe", "run")} == {"prelock": 15, "probe": 2, "run": 19} and len(release) == 36
 
 
 def test_the_timeout_probe_reading_lists_the_jobs_past_the_campaigns_timeout_and_proposes_as_before(
@@ -1436,8 +1441,8 @@ def test_the_note_of_a_measurement_says_what_the_factor_covers_and_what_the_time
     probe_dir, other_dir = f"{B.OUT}/timeout_probe_v2", f"{B.OUT}/somewhere_else"
     monkeypatch.setitem(B.OPERATIONAL, "timeout_s", 172800)                  # 3 x 57 000 s, rounded up: 48 h
     monkeypatch.setitem(B.OPERATIONAL, "timeout_source", "3 x the longest job of the timeout probe, rounded up")
-    covers = ("the factor covers what the measurement does not hold: the streams, arms, tuner seeds, pinned settings "
-              "and fixed sampling schedules it did not run, and the load of a full machine")
+    covers = ("the factor covers what the measurement does not hold: the streams, arms, tuner seeds, pinned settings, "
+              "fixed sampling schedules and child initialisations it did not run, and the load of a full machine")
     monkeypatch.setattr(B, "TIMEOUT_MEASUREMENT", {"from": probe_dir, "longest_s": 57000, "factor": 3})
     camps = B.campaigns()
     probe = camps["timeout_probe_v2"]
@@ -1459,8 +1464,12 @@ def test_the_note_of_a_measurement_says_what_the_factor_covers_and_what_the_time
     # the campaigns that fix the sampling schedule, the probe running the protocol's rule
     fixed = [f"{c['protocol']['lam']} of {n}" for n, c in camps.items() if c["protocol"].get("lam") is not None]
     assert fixed == ["0.05 of lam_v2", "0.05 of lam_real_v2"] and probe["protocol"]["lam"] is None
-    long_covers = covers.replace("did not run,",
-                                 f"did not run (the pins {names(pinned)}; the fixed lams {names(fixed)}),")
+    # the campaigns whose children inherit their parent's model, the probe's built anew
+    inits = [f"{c['protocol']['child_init']} of {n}" for n, c in camps.items()
+             if c["protocol"].get("child_init", "fresh") != "fresh"]
+    assert inits == ["inherit of inherit_v2"] and "child_init" not in probe["protocol"]
+    long_covers = covers.replace("did not run,", f"did not run (the pins {names(pinned)}; the fixed lams "
+                                                 f"{names(fixed)}; the child initialisation {names(inits)}),")
     expected = (f"timeout_s is 3 x the longest job of {probe_dir} (57000 s), rounded up to an hour; {long_covers}, "
                 f"since the probe runs {len(inv['jobs'])} jobs: once fewer of them are left than there are workers, "
                 "those still running have idle workers beside them, where a campaign of many more jobs than workers "
@@ -1504,25 +1513,35 @@ def test_the_note_of_a_measurement_names_only_the_pins_the_probe_did_not_run(mon
     probe = camps["timeout_probe_v2"]
     note = lambda built: B.closed_conditions(built)["timeout_measured"]["note"]  # noqa: E731
     # the campaigns that pin a setting are the fidelity variants; without them the note names no pinned setting,
-    # and without lam_v2 and lam_real_v2 too no fixed sampling schedule
+    # and without lam_v2 and lam_real_v2 too no fixed sampling schedule, and without inherit_v2 no child
+    # initialisation
     unpinned = {n: c for n, c in camps.items() if not c["protocol"].get("pins")}
     assert set(camps) - set(unpinned) == {v for v, (_, setting) in B.VARIANT_CAMPAIGNS.items() if setting == "pins"}
-    assert ("the streams, arms, tuner seeds and fixed sampling schedules it did not run (the fixed lams 0.05 of "
-            "lam_v2 and 0.05 of lam_real_v2), and the load of a full machine, since") in note(unpinned)
+    assert ("the streams, arms, tuner seeds, fixed sampling schedules and child initialisations it did not run (the "
+            "fixed lams 0.05 of lam_v2 and 0.05 of lam_real_v2; the child initialisation inherit of inherit_v2), and "
+            "the load of a full machine, since") in note(unpinned)
     assert "pin" not in note(unpinned)
-    bare = {n: c for n, c in unpinned.items() if c["protocol"].get("lam") is None}
-    assert set(unpinned) - set(bare) == {"lam_v2", "lam_real_v2"}
+    bare = {n: c for n, c in unpinned.items()
+            if c["protocol"].get("lam") is None and c["protocol"].get("child_init", "fresh") == "fresh"}
+    assert set(unpinned) - set(bare) == {"lam_v2", "lam_real_v2", "inherit_v2"}
     assert "the streams, arms and tuner seeds it did not run, and the load of a full machine, since" in note(bare)
-    assert "fixed lam" not in note(bare) and "pin" not in note(bare)
+    assert "fixed lam" not in note(bare) and "pin" not in note(bare) and "child initialisation" not in note(bare)
     # a pin the probe's own protocol carries is one it ran, and so is a lam it runs under
     pinning = {**camps, "timeout_probe_v2": {**probe, "protocol": {**probe["protocol"],
                                                                    "pins": ["BIRCH.n_macro_clusters=20"]}}}
-    assert ("the streams, arms, tuner seeds, pinned settings and fixed sampling schedules it did not run (the pins "
-            "BIRCH.n_macro_clusters=5 of fidelity_v2_birch_global5 and HPStreamStableLabels.n_samples_init=2000 of "
-            "fidelity_v2_hpstream_init2000; the fixed lams 0.05 of lam_v2 and 0.05 of lam_real_v2), and the load of a "
-            "full machine, since") in note(pinning)
+    assert ("the streams, arms, tuner seeds, pinned settings, fixed sampling schedules and child initialisations it "
+            "did not run (the pins BIRCH.n_macro_clusters=5 of fidelity_v2_birch_global5 and "
+            "HPStreamStableLabels.n_samples_init=2000 of fidelity_v2_hpstream_init2000; the fixed lams 0.05 of lam_v2 "
+            "and 0.05 of lam_real_v2; the child initialisation inherit of inherit_v2), and the load of a full machine, "
+            "since") in note(pinning)
     lam_run = {**camps, "timeout_probe_v2": {**probe, "protocol": {**probe["protocol"], "lam": B.LAM_FIXED}}}
-    assert "fixed" not in note(lam_run) and "tuner seeds and pinned settings it did not run (the pins" in note(lam_run)
+    assert "fixed" not in note(lam_run)
+    assert "tuner seeds, pinned settings and child initialisations it did not run (the pins" in note(lam_run)
+    # and so is a child initialisation it runs under (on an algorithm with a rule: run refuses the others)
+    init_run = {**camps, "timeout_probe_v2": {**probe, "protocol": {**probe["protocol"], "child_init": "inherit"},
+                                              "groups": [{**probe["groups"][0], "algos": ["DBSTREAM"]}]}}
+    assert "child initialisation" not in note(init_run)
+    assert "tuner seeds, pinned settings and fixed sampling schedules it did not run (the pins" in note(init_run)
     one = {**camps, "timeout_probe_v2": {**probe, "arms": ["confstream"],
                                          "groups": [{**probe["groups"][0], "algos": ["DBSTREAM"]}]}}
     assert "since the probe runs 1 job: once fewer of them are left than there are workers" in note(one)
@@ -1557,8 +1576,9 @@ def test_the_note_of_a_measurement_reads_the_probe_group_by_group_and_the_dir_it
             "fidelity_v2_birch_global20 and HPStreamStableLabels.n_samples_init=2000 of fidelity_v2_hpstream_init2000")
     expected = lambda d: (  # noqa: E731
         f"timeout_s is 3 x the longest job of {d} (57000 s), rounded up to an hour; the factor covers what the "
-        f"measurement does not hold: the streams, arms, tuner seeds, pinned settings and fixed sampling schedules it "
-        f"did not run ({pins}; the fixed lams 0.05 of lam_v2 and 0.05 of lam_real_v2), and "
+        f"measurement does not hold: the streams, arms, tuner seeds, pinned settings, fixed sampling schedules and "
+        f"child initialisations it did not run ({pins}; the fixed lams 0.05 of lam_v2 and 0.05 of lam_real_v2; the "
+        f"child initialisation inherit of inherit_v2), and "
         f"the load of a full machine, since the probe runs {len(jobs)} jobs: once fewer of them are left than there "
         "are workers, those still running have idle workers beside them, where a campaign of many more jobs than "
         f"workers keeps every worker busy for nearly all of its run. {d} is the out dir of the campaign "
@@ -1756,8 +1776,9 @@ def test_lam_v2_is_read_beside_e8_factorial_and_by_factors_after_the_fidelity_va
     real = ["lam_v2 runs", "lam_v2 beside e8_factorial", "lam_v2 factor effects"]
     at = names.index(real[0])
     assert names[at - 1] == "fidelity_v2_hpstream_init2000 beside full_v2" and names[at:at + 3] == real
-    # then its twin on the real streams, then the budgets
-    assert names[at + 3] == "lam_real_v2 runs" and names[at + 5] == f"budgets_v2 {B.RUN_BUDGETS[0]}"
+    # then its twin on the real streams, then inherit_v2 (its runs and two readings), then the budgets
+    assert names[at + 3] == "lam_real_v2 runs" and names[at + 5] == "inherit_v2 runs"
+    assert names[at + 8] == f"budgets_v2 {B.RUN_BUDGETS[0]}"
     assert steps["lam_v2 runs"] == {"name": "lam_v2 runs", "campaign": "conf_pipeline/campaigns/lam_v2.json",
                                     "stage": "runs", "phase": "run"}
     assert steps["lam_v2 beside e8_factorial"] == {
@@ -1925,9 +1946,11 @@ def test_lam_real_v2_is_read_beside_e3_mechanism_v2_right_after_lam_v2_and_tried
     e3, lam = f"{B.OUT}/e3_mechanism_v2", f"{B.OUT}/lam_real_v2"
     real = ["lam_real_v2 runs", "lam_real_v2 beside e3_mechanism_v2"]
     at = names.index(real[0])
-    # right after lam_v2 and its readings, before the budgets; no factors reading (no design factors on real streams)
+    # right after lam_v2 and its readings, before inherit_v2 and the budgets; no factors reading (no design factors on
+    # real streams)
     assert names[at - 3:at] == ["lam_v2 runs", "lam_v2 beside e8_factorial", "lam_v2 factor effects"]
-    assert names[at:at + 2] == real and names[at + 2] == f"budgets_v2 {B.RUN_BUDGETS[0]}"
+    assert names[at:at + 2] == real and names[at + 2] == "inherit_v2 runs"
+    assert names.index(f"budgets_v2 {B.RUN_BUDGETS[0]}") == at + 5
     assert [n for n in names if "lam_real_v2" in n] == ["preflight lam_real_v2 runs",
                                                          "preflight lam_real_v2 beside e3_mechanism_v2", *real]
     assert steps[real[0]] == {"name": real[0], "campaign": "conf_pipeline/campaigns/lam_real_v2.json",
@@ -1950,9 +1973,9 @@ def test_lam_real_v2_is_read_beside_e3_mechanism_v2_right_after_lam_v2_and_tried
     assert "blocking" not in t and t["phase"] == "prelock" and t["module"] == r["module"]
     assert t["args"] == [mini.get(a, a) for a in r["args"]] == B.variant_args("lam_real_v2", f"{B.OUT}/_preflight")
     assert t["reads"] == [mini[d] for d in r["reads"]]
-    # the variant campaigns in the order the plan runs them: the twin right after lam_v2
+    # the variant campaigns in the order the plan runs them: the twin right after lam_v2, then inherit_v2
     assert B.VARIANT_CAMPAIGNS["lam_real_v2"] == ("e3_mechanism_v2", "lam")
-    assert list(B.VARIANT_CAMPAIGNS)[-2:] == ["lam_v2", "lam_real_v2"]
+    assert list(B.VARIANT_CAMPAIGNS)[-3:] == ["lam_v2", "lam_real_v2", "inherit_v2"]
     assert list(B.campaigns()).index("lam_real_v2") == list(B.campaigns()).index("lam_v2") + 1
     assert "lam_real_v2" not in (*B.NO_MINIATURE, *B.CONTRAST_CAMPAIGNS, *B.FAMILY_CAMPAIGNS)
 
@@ -1992,15 +2015,15 @@ def test_the_plans_counts_with_the_twin_as_the_runbook_states_them():
     # sample (two runs and their check)
     minis = [s for s in pre if s["name"].startswith("preflight ") and "campaign" in s]
     trials = [s for s in pre if s["name"].startswith("preflight ") and "campaign" not in s]
-    assert (len(minis), len(trials)) == (14, 20)
-    assert len(pre) == 2 + len(minis) + len(trials) + 2 + 3 == 41
+    assert (len(minis), len(trials)) == (15, 22)
+    assert len(pre) == 2 + len(minis) + len(trials) + 2 + 3 == 44
     # run: the campaign stages, the two checks on full_v2's own run, the readings and reports, the release
     stages = [s for s in run if "campaign" in s]
     checks = {"challenger timing audit", "partition identity on the run"}
     readings = [s for s in run if "module" in s and s["name"] not in checks | {"release"}]
-    assert (len(stages), len(readings)) == (20, 32)
-    assert len(run) == len(stages) + len(checks) + len(readings) + 1 == 55
-    assert len(steps) == len(pre) + len(of("probe")) + len(run) == 41 + 4 + 55 == 100
+    assert (len(stages), len(readings)) == (21, 34)
+    assert len(run) == len(stages) + len(checks) + len(readings) + 1 == 58
+    assert len(steps) == len(pre) + len(of("probe")) + len(run) == 44 + 4 + 58 == 106
 
 
 def test_the_texts_on_lam_point_from_lam_v2_to_its_twin_on_the_real_streams():
@@ -2354,3 +2377,67 @@ def test_every_reading_of_the_run_phase_is_tried_before_the_lock_or_listed_with_
     factors = next(s for s in steps if s["name"] == "factor effects")
     assert reading(factors) in tried and reading({**factors, "reads": [f"{B.OUT}/full_v2"]}) not in tried
     assert campaign_of[f"{B.OUT}/_preflight/e8_factorial"] == campaign_of[f"{B.OUT}/e8_factorial"] == "e8_factorial"
+
+
+# --- inherit_v2: the online and frozen-prefix arms with children that inherit, beside e3_mechanism_v2 (plan 6) ------
+
+def test_inherit_v2_runs_two_arms_of_e3_on_one_stream_per_real_block_and_the_parameter_drift_streams():
+    cfg, e3 = (K.load_config(DIR / f"{n}.json") for n in ("inherit_v2", "e3_mechanism_v2"))
+    assert cfg["arms"] == ["confstream", "frozen_prefix"] and set(cfg["arms"]) <= set(e3["arms"])
+    assert cfg["protocol"] == {**e3["protocol"], "child_init": "inherit"}
+    real = [f for f in cfg["folds"] if C.stream_group(f) == "real"]
+    assert real == list(C._first_of_each_block(C.REAL_FOLDS_V2))
+    assert [f for f in cfg["folds"] if f not in real] == list(C.PARAM_DRIFT_FOLDS)
+    assert {a for g in cfg["groups"] for a in g["algos"]} == set(B.INHERIT_ALGOS)
+    seeds = {g["name"]: g["tuner_seeds"] for g in cfg["groups"]}
+    assert seeds == {g["name"]: g["tuner_seeds"] for g in e3["groups"]}
+    assert all(IH.supports(a) for a in B.INHERIT_ALGOS)
+    assert B.VARIANT_CAMPAIGNS["inherit_v2"] == ("e3_mechanism_v2", "child_init")
+    assert "--gains" in B.variant_args("inherit_v2") and "--gains" not in B.variant_args("lam_v2")
+
+
+def test_every_inherit_v2_job_has_its_twin_in_e3_mechanism_v2():
+    from conf_pipeline import run as R
+
+    def jobs(name):
+        cfg = K.load_config(DIR / f"{name}.json")
+        out = set()
+        for g in cfg["groups"]:
+            args = R.build_parser().parse_args(K.run_argv(cfg, g, Path("x"), 1, dry_run=True))
+            with contextlib.redirect_stdout(io.StringIO()):
+                planned = R.plan_jobs(args)[0]
+            out |= {(j["algo"], j["fold"], j["arm"], j["seed"], j.get("online_model_seed")) for j in planned}
+        return out
+
+    mine, e3 = jobs("inherit_v2"), jobs("e3_mechanism_v2")
+    assert mine and mine <= e3
+
+
+def test_the_inherit_v2_miniature_runs_the_folds_of_e3s_miniature_that_inherit_folds_holds_with_twins_in_e3s():
+    plan = runall.load_plan(DIR / "v2_all.json")
+    steps = {s["name"]: s for s in plan["steps"]}
+    cfg, e3 = (K.load_config(runall.step_config(plan, steps[f"preflight {n} runs"]))
+               for n in ("inherit_v2", "e3_mechanism_v2"))
+    with contextlib.redirect_stdout(io.StringIO()):
+        inv, e3_inv = (K.inventory(c, Path(c["out_dir"])) for c in (cfg, e3))
+    # the streams of e3's miniature that the campaign runs, under both arms, on the tuner seeds of e3's miniature
+    assert cfg["folds"] == [f for f in e3["folds"] if f in B.inherit_folds()]
+    assert cfg["arms"] == ["confstream", "frozen_prefix"] and set(cfg["arms"]) <= set(e3["arms"])
+    assert {j["tuner_seed"] for j in inv["jobs"]} <= {j["tuner_seed"] for j in e3_inv["jobs"]} - {None}
+    # every job of the trial has its twin in e3's miniature, so that every run of the trial pairs
+    assert _inventory(cfg) <= _inventory(e3)
+    assert (inv["n_runnable"], inv["n_skipped"]) == (len(B.INHERIT_ALGOS) * 3 * 2 * 2, 0) == (36, 0)
+    # the same protocol as e3's miniature but child_init
+    assert cfg["protocol"]["child_init"] == B.INHERIT_CHILD_INIT and "child_init" not in e3["protocol"]
+    assert {k: v for k, v in cfg["protocol"].items() if k != "child_init"} == e3["protocol"]
+
+
+def test_the_plan_runs_and_reads_inherit_v2_after_lam_real_v2_with_a_trial_of_each_reading():
+    names = [s["name"] for s in B.plan()["steps"]]
+    for name in ("preflight inherit_v2 runs", "preflight inherit_v2 beside e3_mechanism_v2",
+                 "preflight inherit_v2 inheritance", "inherit_v2 runs", "inherit_v2 beside e3_mechanism_v2",
+                 "inherit_v2 inheritance"):
+        assert name in names, name
+    assert names.index("lam_real_v2 runs") < names.index("inherit_v2 runs") < names.index("budgets_v2 ec15_7")
+    step = next(s for s in B.plan()["steps"] if s["name"] == "inherit_v2 inheritance")
+    assert step["args"][:3] == ["inheritance", "--dir", f"{B.OUT}/inherit_v2"] and "--strict" in step["args"]

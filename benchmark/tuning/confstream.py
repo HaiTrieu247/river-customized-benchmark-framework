@@ -31,10 +31,14 @@ micro-cluster only inside its radius and leaves the others out), and the silhoue
 the classic one on [-1, 1] (MOA's is rescaled to [0, 1]). The rescaling cannot change which
 member ranks first; leaving points out can.
 
-Two departures from the paper, both deliberate. A child is always a fresh
-instance replayed on the last window, whatever its parameters: River models
+Two departures from the paper, both deliberate. By default
+(``child_init="fresh"``) a child is a fresh instance replayed on the last
+window, whatever its parameters: River models
 bake most parameters into their state at construction, and one warm-start rule
-for every algorithm is the only one that treats them alike. And a member that
+for every algorithm is the only one that treats them alike. ``child_init="inherit"``
+gives an evolutionary child a copy of its parent's model with its parameters set in
+place where the algorithm allows it (``benchmark.tuning.inherit``), as the paper does,
+and records each child's path. And a member that
 trips a feasibility cap (runtime relative to the fastest member that produced
 a partition, memory, micro-cluster count) is scored as if it had produced no
 partition, so the ensemble sheds unusable configurations instead of paying for
@@ -84,6 +88,7 @@ CMM_VARIANTS: dict[str, dict] = {
 from ..evaluation.runner import run_once
 from . import signals as SIG
 from .cluster_identity import snapshot_labels
+from .inherit import CHILD_INITS, Inheritance, inherit_model
 from .space import ParamSpace, SamplerState, SpaceContext
 from .window import (UNDEFINED_SCORE, WindowBuffer, external_support, silhouette_status, silhouette_support,
                      support_fingerprint, warm_start)
@@ -159,6 +164,11 @@ BIRTH_ORIGINS: tuple[str, ...] = ("start", "initial_offspring", "evolutionary", 
 #: - ``random``: tuning goes on with the same schedule, but every later child is drawn uniformly
 #:   over the space (no parent, no width shrink): random search from the same state.
 FREEZE_MODES: tuple[str, ...] = ("single", "ensemble", "portfolio", "random")
+#: The births ``EnsembleConfig.child_init="inherit"`` tries to make by inheritance: the evolutionary sampler's children,
+#: drawn around a parent that has run. The first generation (``initial_offspring``, around a start that has learned one
+#: window) and the renewals after a freeze (``reinit_copy``, ``portfolio_copy``, fresh models by definition) are built
+#: anew under either setting; a uniform child has no parent.
+INHERITING_ORIGINS: tuple[str, ...] = ("evolutionary",)
 
 
 @dataclass
@@ -216,6 +226,12 @@ class EnsembleConfig:
     #: roulette, and draw nothing from the tuner's generator. 0 (the default) keeps none. Their
     #: readings are reported apart (``WindowReport.shadow_outcomes``) and never as members'.
     shadow_size: int = 0
+    #: How a child of the evolutionary sampler gets its model (``inherit.CHILD_INITS``): ``"fresh"``, a new model of
+    #: its parameters replayed on the last window (the rule of every run so far), or ``"inherit"``, a copy of its
+    #: parent's model with the child's parameters set on it (confStream's rule), falling back to a fresh model where
+    #: the algorithm has no rule or the rule refuses (``benchmark.tuning.inherit``). Every evolutionary birth under
+    #: ``"inherit"`` records its path.
+    child_init: str = "fresh"
 
     def __post_init__(self):
         if self.sampler not in SAMPLERS:
@@ -240,6 +256,8 @@ class EnsembleConfig:
                              "to renew a whole portfolio")
         if self.shadow_size < 0:
             raise ValueError(f"shadow_size must be >= 0, got {self.shadow_size}")
+        if self.child_init not in CHILD_INITS:
+            raise ValueError(f"child_init must be one of {CHILD_INITS}, got {self.child_init!r}")
         if self.score_partition not in SCORE_PARTITIONS:
             raise ValueError(f"score_partition must be one of {SCORE_PARTITIONS}, got {self.score_partition!r}")
 
@@ -771,23 +789,37 @@ class ConfStreamEnsemble:
         return self.post_resolve(params) if self.post_resolve is not None else params
 
     def _new_member(self, u, params, state, parent_id, born_window, buffer, origin: str = "start",
-                    reset: bool | None = None) -> Member:
+                    reset: bool | None = None, parent: Member | None = None) -> Member:
         member = Member(
             id=self._next_id, u=dict(u), params=dict(params), adapter=None,  # type: ignore[arg-type]
             state=state, parent_id=parent_id, born_window=born_window,
         )
         self._next_id += 1
         n_warm = 0
+        how: Inheritance | None = None
         try:
-            member.adapter = self.make_adapter(dict(params), self.seed)
-            n_warm = warm_start(member.adapter, buffer)
+            if self.cfg.child_init == "inherit" and origin in INHERITING_ORIGINS:
+                if parent is None or parent.error is not None or parent.adapter is None:
+                    how = Inheritance("fresh", "the parent has no model")
+                else:
+                    try:
+                        member.adapter, how = inherit_model(parent.adapter, parent.params, dict(params))
+                    except Exception as exc:  # a rule that breaks is a fallback to a fresh child, recorded
+                        member.adapter = None
+                        how = Inheritance("fresh", f"inheritance failed: {type(exc).__name__}: {exc}")
+            if member.adapter is None:
+                member.adapter = self.make_adapter(dict(params), self.seed)
+                n_warm = warm_start(member.adapter, buffer)
         except Exception as exc:  # a configuration River cannot run is a fact to record
             member.error = f"{type(exc).__name__}: {exc}"
-        self.events.append({
+        event = {
             "event": "birth", "window": born_window, "member_id": member.id, "parent_id": parent_id,
             "origin": origin, "reset": reset, "params": dict(params), "warm_start_samples": n_warm,
             "error": member.error,
-        })
+        }
+        if how is not None:
+            event.update(init=how.path, init_reason=how.reason, inert=list(how.inert))
+        self.events.append(event)
         return member
 
     def find(self, member_id: int) -> Member | None:
@@ -1224,6 +1256,7 @@ class ConfStreamEnsemble:
             sampler = "uniform" if (self.frozen and mode == "random") else self.cfg.sampler
             if sampler == "uniform":
                 parent_id = None
+                parent = None
                 child_u = {p.name: float(self.rng.random()) for p in self.space.params}
                 child_state = SamplerState.initial(self.space)
             else:
@@ -1241,7 +1274,7 @@ class ConfStreamEnsemble:
             params = self._resolve(child_u)
             self.test.append(self._new_member(
                 child_u, params, child_state, parent_id, window_index, buffer,
-                origin=sampler, reset=reset,
+                origin=sampler, reset=reset, parent=parent,
             ))
 
         return WindowReport(

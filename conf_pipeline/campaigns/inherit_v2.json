@@ -1,0 +1,124 @@
+{
+  "schema": 1,
+  "name": "inherit_v2",
+  "description": "Children that inherit their parent's model, as confStream makes them, beside children built anew, outside the declared families: the online and frozen-prefix arms with child_init inherit, under which a child of the evolutionary sampler is a copy of its parent's model, taken once the parent has learned the last window, with the child's parameters set on it by its algorithm's rule (benchmark.tuning.inherit), and is built anew and replayed on the last window, as under the protocol, where the rule refuses (a DenStream child whose n_samples_init is not ahead of the points its parent has buffered); the first generation and every renewal are built anew. Each run counts its children by path, with every fallback reason (births_by_init, inherit_reasons), and readings_v2 inheritance reports the share set in place per algorithm. The stored state is copied as it is: where River decays a weight lazily from a micro-cluster's last update, the time since that update is decayed under the child's factor. inherit_v2 runs SOStream, DBSTREAM, DenStream, the algorithms the pilot found clean (docs/INHERIT_PILOT.md). CluStream has a rule but is not run: under River's CluStream a child inherits only when it keeps max_micro_clusters, which is fixed at construction, and the pilot set under 1% of CluStream's children in place (docs/INHERIT_PILOT.md). The others have no rule. It runs one real stream per source block (covtype, kdd99, insects_abrupt_balanced, electricity, shuttle, rialto, sensor) on e3_mechanism_v2's tuner seeds and the 4 parameter-drift streams on its realisations, under e3_mechanism_v2's protocol but child_init, so that every run has its twin in e3_mechanism_v2. readings_v2 variant --differs-in child_init --gains --strict reads it beside e3_mechanism_v2: each arm beside its twin, and the online minus frozen-prefix gain under inheritance beside the same gain there, paired by algorithm, stream and seed. No prefix-identity check is made on inherit_v2.",
+  "out_dir": "conf_pipeline/out/inherit_v2",
+  "folds": [
+    "covtype",
+    "kdd99",
+    "insects_abrupt_balanced",
+    "electricity",
+    "shuttle",
+    "rialto",
+    "sensor",
+    "scale_drift",
+    "density_drift",
+    "k_drift",
+    "mixed_drift"
+  ],
+  "arms": [
+    "confstream",
+    "frozen_prefix"
+  ],
+  "groups": [
+    {
+      "name": "real_five_tuner_seeds",
+      "algos": [
+        "SOStream",
+        "DBSTREAM",
+        "DenStream"
+      ],
+      "folds": [
+        "covtype",
+        "kdd99",
+        "insects_abrupt_balanced",
+        "electricity",
+        "shuttle",
+        "rialto",
+        "sensor"
+      ],
+      "tuner_seeds": [
+        101,
+        102,
+        103,
+        104,
+        105
+      ]
+    },
+    {
+      "name": "generated_ten_realisations",
+      "algos": [
+        "SOStream",
+        "DBSTREAM",
+        "DenStream"
+      ],
+      "folds": [
+        "scale_drift",
+        "density_drift",
+        "k_drift",
+        "mixed_drift"
+      ],
+      "tuner_seeds": [
+        101,
+        102,
+        103,
+        104,
+        105,
+        106,
+        107,
+        108,
+        109,
+        110
+      ]
+    }
+  ],
+  "protocol": {
+    "seed_policy": "split",
+    "model_seed": 201,
+    "fixed_model_seeds": [
+      201
+    ],
+    "data_seed": "per_run",
+    "h": 1000,
+    "e_size": 20,
+    "e_test": 10,
+    "freeze_after_window": 20,
+    "n_samples": 100000,
+    "p_reset": 0.01,
+    "half_life_frac": 0.1,
+    "lam": null,
+    "runtime_gate": false,
+    "max_memory_mb": 2048.0,
+    "max_micro_clusters": 10000,
+    "tie_break": "micro_clusters",
+    "log_members": true,
+    "signals": [],
+    "signal_noise": "label",
+    "cmm": true,
+    "score_partition": "snapshot",
+    "stream_scaling": "protocol",
+    "scaling_window": null,
+    "equivalence_margin": 0.05,
+    "child_init": "inherit"
+  },
+  "locked_to_repo_constants": [],
+  "operational": {
+    "timeout_s": 172800,
+    "workers": 16,
+    "timeout_source": "48 h, twice e3_mechanism.json's projection for its longest job; to be replaced by the measurement of the timeout probe (campaign timeout_probe_v2, phase probe)"
+  },
+  "declared_analysis": {
+    "file": "conf_pipeline/campaigns/declared_v2.json",
+    "sha256": "482c310b7f71050408011710abf1cc3b614bed98e929b3693b21cf601d2cc105"
+  },
+  "closed_conditions": {
+    "two_machines": {
+      "by": "decision",
+      "note": "repeatability is claimed on one machine only (the plan's blocking repeat check compares two runs of the same jobs there); repeatability across machines is not checked and not claimed, and the paper states that as a limitation."
+    },
+    "real_stream_smoke": {
+      "by": "evidence",
+      "note": "the plan's steps 'repeat sample a' and 'repeat sample b' each run 12 jobs: the algorithms CluStream, DBSTREAM and STREAMKMeans on the streams covtype and scale_drift (covtype is real) under the arms default and confstream, with full_v2's protocol in every key but the cap: h 1000, E 20, C 10, 30 000 observations. The plan's blocking step 'repeat check' requires every job ok and identical in the two runs (windows, member logs, shadow logs, lifecycle). This smoke does not cover the campaigns' other algorithms, arms and streams, nor the larger ensemble frozen_prefix_matched builds before the freeze (_common.matched_sizes), which before the lock runs at full length only in the timeout probe (campaign timeout_probe_v2, phase probe)."
+    }
+  }
+}

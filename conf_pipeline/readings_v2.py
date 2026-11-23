@@ -11,6 +11,7 @@
     python -m conf_pipeline.readings_v2 variant   --base .../full_v2 --variant .../fidelity_v2_birch_global5 \
         --differs-in pins
     python -m conf_pipeline.readings_v2 same-identity --variants .../e8_factorial --designs .../e3_mechanism_v2
+    python -m conf_pipeline.readings_v2 inheritance --dir .../inherit [--base .../fresh] [--strict]
 
 Each writes CSV tables and a short markdown under ``<out-dir>/report/readings_v2/<name>/`` and reads only
 ``runs.jsonl``, ``windows.jsonl`` and the member and shadow logs. The functions take data frames, so the
@@ -839,7 +840,7 @@ VARIANT_PROTOCOL = ("h", "n_samples", "n_samples_cap", "e_size", "e_test", "free
                     "half_life_frac", "lam", "runtime_factor", "max_memory_mb", "max_micro_clusters", "data_seed",
                     "stream_sha256", "pins", "calibration_seed", "scaling_rule", "prefix_scaling", "sampler",
                     "reinit_after_freeze", "freeze_mode", "log_signals", "unit_override", "params_override",
-                    "tail_freeze_window", "tail_from")
+                    "tail_freeze_window", "tail_from", "child_init")
 #: The settings of a run that the pairing neither keys on (``VARIANT_KEY``) nor compares (``VARIANT_PROTOCOL``),
 #: each with its kind and reason. ``logging``: a switch, a log's path or its schema: it writes a log or a reading
 #: beside the run's and changes no reading (shadow members, snapshot readings, member logs). ``derived``: a field
@@ -1000,6 +1001,136 @@ def variant_tables(base: pd.DataFrame, variant: pd.DataFrame, differs_in: str, m
         "n_no_reading": int((pairs["status"] == "no reading").sum()),
         "n_base_only": len(kb - kv), "n_variant_only": len(kv - kb)}], columns=VARIANT_SUMMARY_COLS)
     return {"groups": pd.DataFrame(groups, columns=VARIANT_GROUP_COLS), "cells": cells, "pairs": pairs, "summary": summary}
+
+
+VARIANT_GAIN_CELL_COLS = ["algo", "fold", "group", "block", "gain_base", "gain_variant", "delta", "n_pairs", "se"]
+VARIANT_GAIN_GROUP_COLS = ["group", "n_blocks", "n_cells", "gain_base", "gain_variant", "delta", "t_low", "t_high",
+                           "n_blocks_above_0", "n_blocks_below_0"]
+
+
+def variant_gains(pairs: pd.DataFrame, online: str = ONLINE, frozen: str = FROZEN) -> dict[str, pd.DataFrame]:
+    """The online minus frozen-prefix gain on each side of a variant reading: in every (algo, fold, seed) where both
+    arms have an ok pair (``variant_pairs``), ``gain_base`` = base online - base frozen and ``gain_variant`` the same on
+    the variant's side, ``delta`` their difference. ``gain_cells`` per (algo, fold): the means over the seeds, their
+    number and the standard error of ``delta``; ``gains`` per stream group and over ``all``, as ``variant_tables``
+    averages (``_block_means``: an algorithm's cells within a block, then the algorithms, then the blocks), with a
+    Student interval over the blocks. The implementation variants (``_common.IMPL_VARIANTS``) are left out."""
+    empty = {"gain_cells": pd.DataFrame(columns=VARIANT_GAIN_CELL_COLS),
+             "gains": pd.DataFrame(columns=VARIANT_GAIN_GROUP_COLS)}
+    ok = pairs[(pairs["status"] == "ok") & pairs["delta"].notna() & pairs["arm"].isin([online, frozen])
+               & ~pairs["algo"].isin(list(C.IMPL_VARIANTS))]
+    if ok.empty:
+        return empty
+    # string keys: a None in a groupby key drops the row (the seed of an online arm is an int, kept as text here)
+    ok = ok.assign(seed=ok["seed"].map(lambda s: str(_setting(s))))
+    w = ok.groupby(["algo", "fold", "seed", "arm"])[["base", "variant"]].mean().unstack("arm")
+    both = [(v, a) for v in ("base", "variant") for a in (online, frozen)]
+    if not all(c in w.columns for c in both):
+        return empty
+    w = w[both].dropna()
+    if w.empty:
+        return empty
+    g = pd.DataFrame({"gain_base": w[("base", online)] - w[("base", frozen)],
+                      "gain_variant": w[("variant", online)] - w[("variant", frozen)]})
+    g["delta"] = g["gain_variant"] - g["gain_base"]
+    cells = []
+    for (algo, fold), c in g.groupby(level=["algo", "fold"], sort=True):
+        cells.append({"algo": algo, "fold": fold, "group": C.stream_group(fold), "block": C.source_block(fold),
+                      "gain_base": float(c["gain_base"].mean()), "gain_variant": float(c["gain_variant"].mean()),
+                      "delta": float(c["delta"].mean()), "n_pairs": int(len(c)),
+                      "se": I.paired_se(c["delta"].tolist())})
+    cells = pd.DataFrame(cells, columns=VARIANT_GAIN_CELL_COLS)
+    groups = _block_means(cells, ["gain_base", "gain_variant", "delta"], [*C.STREAM_GROUPS, "all"])
+    return {"gain_cells": cells, "gains": pd.DataFrame(groups, columns=VARIANT_GAIN_GROUP_COLS)}
+
+
+# --- inheritance: how the children of runs under child_init inherit came about -------------------------------------
+
+INHERIT_COLS = ["algo", "group", "n_runs", "n_children", "n_in_place", "n_fresh", "share_in_place", "reasons",
+                "inert", "error_share", "n_matched", "error_share_matched", "base_error_share", "wall_s", "wall_s_matched",
+                "base_wall_s", "wall_ratio"]
+#: The run a base run is matched with, for the error share and the time.
+INHERIT_KEY = ["algo", "fold", "arm", "seed", "model_seed"]
+
+
+def _count_into(total: dict, d) -> None:
+    if not isinstance(d, dict):
+        return
+    for k, v in d.items():
+        total[k] = total.get(k, 0) + int(v)
+
+
+def _counts_text(d: dict) -> str:
+    return "; ".join(f"{k} ({v})" for k, v in sorted(d.items(), key=lambda kv: (-kv[1], kv[0])))
+
+
+def inheritance_table(runs: pd.DataFrame, base: pd.DataFrame | None = None) -> pd.DataFrame:
+    """Per algorithm, per stream group and over ``all``, of the ok runs made under ``child_init`` inherit: the children
+    of the evolutionary sampler (``n_children``), how many were set in place on a copy of the parent's model and how
+    many fell back to a fresh model, the share in place (NaN when no evolutionary child was logged: none born, or the
+    rows carry no ``births_by_init``), each fallback reason and each parameter changed without effect
+    on the copied state (``inert``) with its count, the share of member evaluations that raised (from
+    ``member_status_counts``), and the summed ``wall_s``; ``error_share`` and ``wall_s`` cover ALL runs of the cell.
+    With ``base`` (the same runs with fresh children; its rows with ``child_init`` other than fresh are ignored),
+    ``n_matched`` counts the runs of the cell that have a base run (``INHERIT_KEY``), ``error_share_matched`` and
+    ``wall_s_matched`` are the own error share and time over those runs only, ``base_error_share`` and
+    ``base_wall_s`` the base's over the same runs, and ``wall_ratio = wall_s_matched / base_wall_s``. The like-for-like
+    error comparison is ``error_share_matched`` with ``base_error_share``. Without a base, or without a matched run,
+    the matched and base columns are NaN (``n_matched`` 0). Reads no score."""
+    if runs.empty or "child_init" not in runs:
+        return pd.DataFrame(columns=INHERIT_COLS)
+    runs = runs[runs["child_init"] == "inherit"]
+    if runs.empty:
+        return pd.DataFrame(columns=INHERIT_COLS)
+    key = lambda r: tuple(_setting(r.get(k)) for k in INHERIT_KEY)  # noqa: E731
+    if base is not None and len(base) and "child_init" in base:
+        base = base[base["child_init"].fillna("fresh") == "fresh"]
+    matched = {key(r): r for r in base.to_dict("records")} if base is not None and len(base) else {}
+    status_of = lambda r: r.get("member_status_counts") if isinstance(r.get("member_status_counts"), dict) else {}  # noqa: E731
+    rows = []
+    records = runs.to_dict("records")
+    for algo in sorted({r["algo"] for r in records}):
+        mine = [r for r in records if r["algo"] == algo]
+        for group in [*C.STREAM_GROUPS, "all"]:
+            rs = mine if group == "all" else [r for r in mine if C.stream_group(r["fold"]) == group]
+            if not rs:
+                continue
+            paths, reasons, inert = {}, {}, {}
+            evals = errors = 0
+            wall = base_wall = 0.0
+            m_evals = m_errors = 0
+            base_evals = base_errors = 0
+            n_matched = 0
+            for r in rs:
+                _count_into(paths, r.get("births_by_init"))
+                _count_into(reasons, r.get("inherit_reasons"))
+                _count_into(inert, r.get("inert_params"))
+                status = status_of(r)
+                evals += sum(status.values())
+                errors += int(status.get("member_error", 0))
+                b = matched.get(key(r))
+                if b is not None:
+                    n_matched += 1
+                    wall += float(r["wall_s"])
+                    m_evals += sum(status.values())
+                    m_errors += int(status.get("member_error", 0))
+                    base_wall += float(b["wall_s"])
+                    bs = status_of(b)
+                    base_evals += sum(bs.values())
+                    base_errors += int(bs.get("member_error", 0))
+            n_in, n_fresh = paths.get("in_place", 0), paths.get("fresh", 0)
+            n = n_in + n_fresh
+            rows.append({
+                "algo": algo, "group": group, "n_runs": len(rs), "n_children": n, "n_in_place": n_in,
+                "n_fresh": n_fresh, "share_in_place": n_in / n if n else np.nan, "reasons": _counts_text(reasons),
+                "inert": _counts_text(inert), "error_share": errors / evals if evals else np.nan,
+                "n_matched": n_matched, "error_share_matched": m_errors / m_evals if m_evals else np.nan,
+                "base_error_share": base_errors / base_evals if base_evals else np.nan,
+                "wall_s": float(sum(float(r["wall_s"]) for r in rs)),
+                "wall_s_matched": wall if n_matched else np.nan,
+                "base_wall_s": base_wall if n_matched else np.nan,
+                "wall_ratio": wall / base_wall if n_matched and base_wall > 0 else np.nan})
+    return pd.DataFrame(rows, columns=INHERIT_COLS)
 
 
 # --- the same-identity variants beside their designs (sensitivity) ------------------------------------------------
@@ -1242,6 +1373,15 @@ def main(argv=None) -> None:
     sp.add_argument("--metric", default=METRIC, help="the run-row reading that is compared")
     sp.add_argument("--strict", action="store_true",
                     help="exit 1 when no pair is ok or a pair differs in another protocol field")
+    sp.add_argument("--gains", action="store_true",
+                    help="also read the online minus frozen-prefix gain on each side, paired by algorithm, stream and "
+                         "seed (gain_cells, gains); with --strict, exit 1 when no cell has both arms on both sides")
+    sp = sub.add_parser("inheritance")
+    sp.add_argument("--dir", type=Path, required=True, help="the out dir of runs made under child_init inherit")
+    sp.add_argument("--base", type=Path, default=None,
+                    help="the out dir of the same runs with fresh children (error share and time beside them)")
+    sp.add_argument("--strict", action="store_true",
+                    help="exit 1, after writing, when the dir holds no ok run under child_init inherit")
     sp = sub.add_parser("same-identity")
     sp.add_argument("--variants", type=Path, required=True, help="the out dir that ran the same-identity variants")
     sp.add_argument("--designs", type=Path, required=True, help="the out dir that ran their designs")
@@ -1312,6 +1452,12 @@ def main(argv=None) -> None:
                 raise SystemExit(f"--metric {a.metric}: no ok run of {d} carries it")
         tables = variant_tables(base, variant, a.differs_in, a.metric, attempted=run_rows(a.variant))
         left = sorted(set(tables["cells"]["algo"]) & set(C.IMPL_VARIANTS))
+        gain_note = []
+        if a.gains:
+            tables = {**tables, **variant_gains(tables["pairs"])}
+            gain_note = ["`gains`: online minus frozen-prefix on each side, `delta` = variant gain - base gain, paired "
+                         "by algorithm, stream and seed; the interval over source blocks is descriptive. `gain_cells` "
+                         "is its per-(algorithm, stream) level."]
         # a reading other than the default one goes to a folder of its own: the plan's tables stay as they are
         rep = _save(a.variant, "variant" if a.metric == METRIC else f"variant_{a.metric}", tables, [
             f"The runs of this dir beside the runs of `{a.base}` with the same algorithm, stream, arm and seeds; "
@@ -1327,12 +1473,35 @@ def main(argv=None) -> None:
             "`summary` counts the pairs by status and the runs only one dir holds. `n_no_reading`: pairs of which "
             "one run has no value of the reading. `n_base_only`: ok runs of the base, on the streams this dir "
             "attempted, with no ok run of this dir beside them (a failed job, a stream lost to failures); a stream "
-            "this dir never started is not seen."])
+            "this dir never started is not seen.", *gain_note])
         s = tables["summary"].iloc[0]
         if a.strict and (s["n_ok"] == 0 or s["n_protocol_differs"] > 0):
             C.relabel_reports([rep], a.base, a.variant)
             raise SystemExit(f"{rep}: {int(s['n_ok'])} ok pairs, {int(s['n_protocol_differs'])} pairs that differ in "
                              f"another protocol field, {int(s['n_no_reading'])} without a reading (see pairs.csv)")
+        if a.strict and a.gains and tables["gains"].empty:
+            C.relabel_reports([rep], a.base, a.variant)
+            raise SystemExit(f"{rep}: no cell with both arms on both sides (--gains --strict)")
+    elif a.command == "inheritance":
+        for d in (a.dir, a.base):                   # before anything is written: a mistyped dir makes no report
+            if d is not None and not (Path(d) / "runs.jsonl").exists():
+                raise SystemExit(f"{d} has no runs.jsonl: there is nothing to read")
+        table = inheritance_table(ok_runs(a.dir), ok_runs(a.base) if a.base is not None else None)
+        rep = _save(a.dir, "inheritance", {"inheritance": table}, [
+            "How the children of the evolutionary sampler came about under child_init inherit, per algorithm and "
+            "stream group: set in place on a copy of the parent's model (`n_in_place`) or built anew "
+            "(`n_fresh`, with each `reasons` entry and its count); `inert` names the parameters a child changed "
+            "without effect on the copied state. `share_in_place` is NaN when no evolutionary child was logged. "
+            "`error_share` (share of member evaluations that raised) and `wall_s` cover all runs of the cell; with "
+            "--base, `n_matched` counts the runs that have a base run, `error_share_matched` and `wall_s_matched` "
+            "cover those runs only, and `base_error_share`, `base_wall_s` the base's over the same runs: compare "
+            "`error_share_matched` with `base_error_share`; `wall_ratio` = `wall_s_matched` / `base_wall_s`. "
+            "No score is read."])
+        unmatched = a.base is not None and not table.empty and int(table["n_matched"].sum()) == 0
+        if a.strict and (table.empty or unmatched):
+            C.relabel_reports([rep], *[d for d in (a.dir, a.base) if d is not None])
+            raise SystemExit(f"{a.dir}: no run under child_init inherit (--strict)" if table.empty else
+                             f"{a.dir}: no run matched a run of --base {a.base} (--strict)")
     elif a.command == "same-identity":
         for d in (a.variants, a.designs):           # before anything is written: a mistyped dir makes no report
             if not (Path(d) / "runs.jsonl").exists():
@@ -1382,6 +1551,7 @@ def main(argv=None) -> None:
             "scaling": lambda: [a.rolling, a.prefix], "criterion": lambda: [a.silhouette, a.signals],
             "budgets": lambda: [d.split("=", 1)[1] for d in a.dirs], "variant": lambda: [a.base, a.variant],
             "same-identity": lambda: [a.variants, a.designs],
+            "inheritance": lambda: [d for d in (a.dir, a.base) if d is not None],
             "freeze": lambda: [a.online, *[d.split("=", 1)[1] for d in a.dirs]]}[a.command]()
     C.relabel_reports([rep], *read)
     print(rep)

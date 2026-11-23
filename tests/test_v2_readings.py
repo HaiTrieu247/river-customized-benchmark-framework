@@ -752,7 +752,7 @@ PROTOCOL_FIELDS = ("h", "n_samples", "n_samples_cap", "e_size", "e_test", "freez
                    "half_life_frac", "lam", "runtime_factor", "max_memory_mb", "max_micro_clusters", "data_seed",
                    "stream_sha256", "pins", "calibration_seed", "scaling_rule", "prefix_scaling", "sampler",
                    "reinit_after_freeze", "freeze_mode", "log_signals", "unit_override", "params_override",
-                   "tail_freeze_window", "tail_from")
+                   "tail_freeze_window", "tail_from", "child_init")
 
 
 def test_two_runs_that_differ_in_one_protocol_field_alone_do_not_pair_whatever_the_field():
@@ -1587,3 +1587,162 @@ def test_the_factors_reading_writes_every_table_when_a_control_has_no_frozen_pre
     stationary = pd.read_csv(rep / "stationary.csv")
     assert stationary.empty and list(stationary.columns) == RV.STREAM_GAIN_COLS
     assert np.allclose(pd.read_csv(rep / "effects.csv")["gain"], 0.1) and (rep / "same_identity.csv").exists()
+
+
+# --- inheritance: how the children of a run under child_init inherit came about (plan 6, task 4) --------------------
+
+def _inherit_row(algo, fold, seed, in_place, fresh, wall, errors=0, reasons=None, inert=None, child_init="inherit"):
+    row = {"kind": "run", "status": "ok", "algo": algo, "fold": fold, "arm": "confstream", "seed": seed,
+           "model_seed": 201, "config_id": None, "child_init": child_init, "wall_s": wall,
+           "births_by_origin": {"start": 1, "initial_offspring": 3, "evolutionary": in_place + fresh},
+           "member_status_counts": {"valid": 100 - errors, "member_error": errors}}
+    if child_init == "inherit":
+        row.update(births_by_init={"in_place": in_place, "fresh": fresh}, inherit_reasons=reasons or {},
+                   inert_params=inert or {})
+    return row
+
+
+def test_inheritance_table_counts_paths_reasons_errors_and_time_against_fresh_children():
+    runs = pd.DataFrame([
+        _inherit_row("CluStream", "covtype", 101, 6, 4, 30.0, errors=2,
+                     reasons={"max_micro_clusters is fixed at construction": 4}),
+        _inherit_row("CluStream", "scale_drift", 101, 9, 1, 50.0,
+                     reasons={"max_micro_clusters is fixed at construction": 1}),
+        _inherit_row("DBSTREAM", "covtype", 101, 10, 0, 10.0)])
+    base = pd.DataFrame([
+        _inherit_row("CluStream", "covtype", 101, 0, 10, 20.0, child_init="fresh"),
+        _inherit_row("CluStream", "scale_drift", 101, 0, 10, 30.0, child_init="fresh"),
+        _inherit_row("DBSTREAM", "covtype", 101, 0, 10, 20.0, child_init="fresh")])
+    t = RV.inheritance_table(runs, base)
+    assert list(t.columns) == RV.INHERIT_COLS
+    clu = t[(t["algo"] == "CluStream") & (t["group"] == "all")].iloc[0]
+    assert (clu["n_runs"], clu["n_children"], clu["n_in_place"], clu["n_fresh"]) == (2, 20, 15, 5)
+    assert clu["share_in_place"] == pytest.approx(0.75)
+    assert "max_micro_clusters is fixed at construction (5)" in clu["reasons"]
+    assert clu["error_share"] == pytest.approx(2 / 200) and clu["base_error_share"] == 0.0
+    assert clu["n_matched"] == 2 and clu["error_share_matched"] == pytest.approx(2 / 200)
+    assert clu["wall_s"] == 80.0 and clu["wall_s_matched"] == 80.0 and clu["base_wall_s"] == 50.0
+    assert clu["wall_ratio"] == pytest.approx(80.0 / 50.0)
+    db = t[(t["algo"] == "DBSTREAM") & (t["group"] == "all")].iloc[0]
+    assert db["share_in_place"] == 1.0 and db["reasons"] == ""
+
+
+def test_inheritance_table_reads_only_runs_made_under_inheritance():
+    t = RV.inheritance_table(pd.DataFrame([_inherit_row("DBSTREAM", "covtype", 101, 0, 10, 1.0, child_init="fresh")]))
+    assert t.empty and list(t.columns) == RV.INHERIT_COLS
+
+
+def test_inheritance_command_writes_its_table_and_is_strict_on_a_dir_without_inheritance(tmp_path):
+    import json
+    import subprocess
+    import sys
+
+    d = tmp_path / "inherit"
+    d.mkdir()
+    (d / "runs.jsonl").write_text(json.dumps(_inherit_row("DBSTREAM", "covtype", 101, 8, 2, 5.0)) + "\n")
+    RV.main(["inheritance", "--dir", str(d), "--strict"])
+    assert any(p.name == "inheritance.csv" for p in d.rglob("*.csv"))
+    empty = tmp_path / "fresh"
+    empty.mkdir()
+    (empty / "runs.jsonl").write_text(
+        json.dumps(_inherit_row("DBSTREAM", "covtype", 101, 0, 10, 5.0, child_init="fresh")) + "\n")
+    out = subprocess.run([sys.executable, "-m", "conf_pipeline.readings_v2", "inheritance", "--dir", str(empty),
+                          "--strict"], capture_output=True, text=True)
+    assert out.returncode == 1 and "no run under child_init inherit" in (out.stderr + out.stdout)
+
+
+def test_inheritance_table_matched_columns_cover_only_runs_with_a_base_run():
+    runs = pd.DataFrame([
+        _inherit_row("CluStream", "covtype", 101, 6, 4, 30.0, errors=6),
+        _inherit_row("CluStream", "scale_drift", 101, 9, 1, 50.0, errors=2)])
+    base = pd.DataFrame([_inherit_row("CluStream", "scale_drift", 101, 0, 10, 25.0, errors=1, child_init="fresh"),
+                         _inherit_row("CluStream", "covtype", 101, 5, 5, 1.0)])      # an inherit row: not a base
+    clu = RV.inheritance_table(runs, base).query("algo == 'CluStream' and group == 'all'").iloc[0]
+    assert clu["n_runs"] == 2 and clu["n_matched"] == 1
+    assert clu["error_share"] == pytest.approx(8 / 200) and clu["error_share_matched"] == pytest.approx(2 / 100)
+    assert clu["base_error_share"] == pytest.approx(1 / 100)
+    assert clu["wall_s"] == 80.0 and clu["wall_s_matched"] == 50.0 and clu["base_wall_s"] == 25.0
+    assert clu["wall_ratio"] == pytest.approx(2.0)
+    alone = RV.inheritance_table(runs).iloc[0]
+    assert alone["n_matched"] == 0 and np.isnan(alone["error_share_matched"]) and np.isnan(alone["wall_ratio"])
+
+
+def test_inheritance_command_with_a_base_checks_dirs_and_is_strict_on_no_match(tmp_path):
+    import json
+
+    def mk(name, *rows):
+        d = tmp_path / name
+        d.mkdir()
+        (d / "runs.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+        return d
+
+    inh = mk("inh", _inherit_row("DBSTREAM", "covtype", 101, 8, 2, 6.0))
+    fresh = mk("fresh", _inherit_row("DBSTREAM", "covtype", 101, 0, 10, 3.0, child_init="fresh"))
+    other = mk("other", _inherit_row("DBSTREAM", "scale_drift", 101, 0, 10, 3.0, child_init="fresh"))
+    RV.main(["inheritance", "--dir", str(inh), "--base", str(fresh), "--strict"])
+    t = pd.read_csv(next(inh.rglob("inheritance.csv")))
+    assert t[t["group"] == "all"].iloc[0]["wall_ratio"] == pytest.approx(2.0)
+    with pytest.raises(SystemExit, match="no run matched"):
+        RV.main(["inheritance", "--dir", str(inh), "--base", str(other), "--strict"])
+    with pytest.raises(SystemExit, match="no runs.jsonl"):
+        RV.main(["inheritance", "--dir", str(inh), "--base", str(tmp_path / "nope")])
+    assert not (tmp_path / "nope").exists()
+
+
+# --- variant --gains: the online minus frozen-prefix gain on each side of a variant reading (plan 6, task 7) --------
+
+def _gain_pairs():
+    rows = []
+    for fold in ("covtype", "scale_drift"):
+        for seed in (101, 102):
+            for arm, base, var in (("confstream", 0.5, 0.6), ("frozen_prefix", 0.4, 0.45)):
+                rows.append({"algo": "DBSTREAM", "fold": fold, "arm": arm, "seed": seed, "model_seed": 201,
+                             "base": base, "variant": var, "delta": var - base, "base_setting": "fresh",
+                             "variant_setting": "inherit", "status": "ok"})
+    rows.append({**rows[0], "status": "no reading"})
+    return pd.DataFrame(rows, columns=RV.VARIANT_PAIR_COLS)
+
+
+def test_variant_gains_pairs_the_two_gains_by_algorithm_stream_and_seed():
+    t = RV.variant_gains(_gain_pairs())
+    cells = t["gain_cells"]
+    assert list(cells.columns) == RV.VARIANT_GAIN_CELL_COLS and len(cells) == 2
+    assert cells["gain_base"].tolist() == pytest.approx([0.1, 0.1])
+    assert cells["gain_variant"].tolist() == pytest.approx([0.15, 0.15])
+    assert cells["delta"].tolist() == pytest.approx([0.05, 0.05]) and cells["n_pairs"].tolist() == [2, 2]
+    groups = t["gains"]
+    assert list(groups.columns) == RV.VARIANT_GAIN_GROUP_COLS
+    assert groups.set_index("group").loc["all", "delta"] == pytest.approx(0.05)
+
+
+def test_variant_gains_is_empty_without_both_arms():
+    pairs = _gain_pairs()
+    t = RV.variant_gains(pairs[pairs["arm"] == "confstream"])
+    assert t["gain_cells"].empty and t["gains"].empty
+
+
+def test_variant_gains_flag_writes_the_tables_and_strict_exits_1_without_both_arms(tmp_path):
+    import json
+    import subprocess
+    import sys
+
+    def write(name, rows):
+        d = tmp_path / name
+        d.mkdir()
+        (d / "runs.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+        return d
+
+    both = lambda extra, f: [_vrun("confstream", 101, 0.5 + f, model_seed=201, **extra),  # noqa: E731
+                             _vrun("frozen_prefix", 101, 0.4, model_seed=201, **extra)]
+    b = write("fresh", both({"child_init": "fresh"}, 0.0))
+    v = write("inherit", both({"child_init": "inherit"}, 0.1))
+    RV.main(["variant", "--base", str(b), "--variant", str(v), "--differs-in", "child_init", "--gains", "--strict"])
+    rep = v / "report" / "readings_v2" / "variant"
+    gains = pd.read_csv(rep / "gains.csv").set_index("group")
+    assert gains.loc["all", "delta"] == pytest.approx(0.1) and (rep / "gain_cells.csv").exists()
+    one = write("one_b", [_vrun("confstream", 101, 0.5, model_seed=201, child_init="fresh")])
+    two = write("one_v", [_vrun("confstream", 101, 0.6, model_seed=201, child_init="inherit")])
+    done = subprocess.run([sys.executable, "-m", "conf_pipeline.readings_v2", "variant", "--base", str(one),
+                           "--variant", str(two), "--differs-in", "child_init", "--gains", "--strict"],
+                          capture_output=True, text=True)
+    assert done.returncode == 1 and "no cell with both arms on both sides" in done.stderr

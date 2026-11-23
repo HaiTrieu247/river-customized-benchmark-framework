@@ -62,8 +62,9 @@ OPERATIONAL = {"timeout_s": 172800, "workers": 16,
 TIMEOUT_MEASUREMENT: dict | None = None
 #: The timeout the timeout probe's reading proposes (``conf_pipeline.cost --propose-timeout``) is this many times
 #: the longest job the probe measured, rounded up to an hour: the factor covers the arms, streams, tuner seeds,
-#: pinned settings (a campaign's ``protocol.pins``) and fixed sampling schedules (a ``protocol.lam`` other than None)
-#: the probe does not run and the load of a full machine. The author's to change.
+#: pinned settings (a campaign's ``protocol.pins``), fixed sampling schedules (a ``protocol.lam`` other than None)
+#: and child initialisations (a ``protocol.child_init`` other than fresh) the probe does not run and the load of a
+#: full machine. The author's to change.
 TIMEOUT_FACTOR = 3
 #: The timeout probe's own limit, one week. It measures the jobs ``OPERATIONAL["timeout_s"]`` is set from, so it does
 #: not run under that value: its limit only stops a job that would not finish in a week, and a job it stops is
@@ -119,7 +120,8 @@ def closed_conditions(built: dict | None = None) -> dict:
                              f"placeholder's words {TIMEOUT_PLACEHOLDER_WORDS!r}: write in "
                              "OPERATIONAL['timeout_source'] where the timeout comes from (for instance "
                              f"{m['factor']} x the longest job of {m['from']})")
-        covered = "the streams, arms, tuner seeds, pinned settings and fixed sampling schedules it did not run"
+        covered = ("the streams, arms, tuner seeds, pinned settings, fixed sampling schedules and child "
+                   "initialisations it did not run")
         tail = " as far as its jobs did not keep every worker busy"
         probe = (built or {}).get("timeout_probe_v2")
         if probe is not None and ROOT / m["from"] == ROOT / probe["out_dir"]:
@@ -144,9 +146,16 @@ def closed_conditions(built: dict | None = None) -> dict:
             # the campaigns whose protocol fixes the sampling schedule (lam) at a value the probe's does not
             lams = [f"{c['protocol']['lam']} of {n}" for n, c in built.items()
                     if c["protocol"].get("lam") is not None and c["protocol"]["lam"] != probe["protocol"].get("lam")]
+            # the campaigns whose children are made otherwise than built anew (a child_init other than fresh) and
+            # otherwise than the probe's, as for lam: a fresh campaign is not named beside a probe that inherits
+            inits = [f"{c['protocol']['child_init']} of {n}" for n, c in built.items()
+                     if c["protocol"].get("child_init", "fresh") != "fresh"
+                     and c["protocol"]["child_init"] != probe["protocol"].get("child_init", "fresh")]
             kinds = ["streams", "arms", "tuner seeds", *(["pinned settings"] if pins else []),
-                     *(["fixed sampling schedules"] if lams else [])]
-            which = [*([listed("the pin", pins)] if pins else []), *([listed("the fixed lam", lams)] if lams else [])]
+                     *(["fixed sampling schedules"] if lams else []),
+                     *(["child initialisations"] if inits else [])]
+            which = [*([listed("the pin", pins)] if pins else []), *([listed("the fixed lam", lams)] if lams else []),
+                     *([listed("the child initialisation", inits)] if inits else [])]
             covered = (f"the {', '.join(kinds[:-1])} and {kinds[-1]} it did not run"
                        + (f" ({'; '.join(which)})" if which else ""))
             # its jobs as the campaign plans them: a fixed arm on a real stream runs once per fixed model seed, or once
@@ -404,6 +413,21 @@ def lam_real_folds() -> list[str]:
     return [f for f in REAL if C.lambda_for(STREAM_WINDOWS[f] + 1, PROTOCOL["half_life_frac"]) > LAM_RULE + 1e-9]
 
 
+#: inherit_v2 (plan 6, work item M): the algorithms whose children inherit their parent's model, as the author chose
+#: them after the pilot (docs/INHERIT_PILOT.md); every one has a rule (benchmark.tuning.inherit.RULES). CluStream
+#: has a rule too but is not run: under River's CluStream a child inherits only when it keeps max_micro_clusters,
+#: which is fixed at construction, and the pilot set under 1% of CluStream's children in place.
+INHERIT_ALGOS = ["SOStream", "DBSTREAM", "DenStream"]
+INHERIT_CHILD_INIT = "inherit"
+
+
+def inherit_folds() -> list[str]:
+    """The streams of inherit_v2: one real stream per source block, the block's first in the protocol's order
+    (``_common._first_of_each_block``), so that INSECTS weighs as the one block it is; then the parameter-drift
+    streams, the group where the parameters must change."""
+    return [*C._first_of_each_block(REAL), *C.PARAM_DRIFT_FOLDS]
+
+
 def campaigns() -> dict[str, dict]:
     out = {}
     out["full_v2"] = _campaign(
@@ -562,6 +586,30 @@ def campaigns() -> dict[str, dict]:
         lam_real, [], ["confstream", "frozen_prefix"],
         protocol={"lam": LAM_FIXED},
         algos=[a for a in ALGOS if a not in C.IMPL_VARIANTS])
+    inherit = inherit_folds()
+    out["inherit_v2"] = _campaign(
+        "inherit_v2", "Children that inherit their parent's model, as confStream makes them, beside children built "
+        "anew, outside the declared families: the online and frozen-prefix arms with child_init inherit, under which "
+        "a child of the evolutionary sampler is a copy of its parent's model, taken once the parent has learned the "
+        "last window, with the child's parameters set on it by its algorithm's rule (benchmark.tuning.inherit), and "
+        "is built anew and replayed on the last window, as under the protocol, where the rule refuses (a DenStream "
+        "child whose n_samples_init is not ahead of the points its parent has buffered); the first generation and "
+        "every renewal are built anew. Each run counts its "
+        "children by path, with every fallback reason (births_by_init, inherit_reasons), and readings_v2 inheritance "
+        "reports the share set in place per algorithm. The stored state is copied as it is: where River decays a "
+        "weight lazily from a micro-cluster's last update, the time since that update is decayed under the child's "
+        f"factor. inherit_v2 runs {', '.join(INHERIT_ALGOS)}, the algorithms the pilot found clean "
+        "(docs/INHERIT_PILOT.md). CluStream has a rule but is not run: under River's CluStream a child inherits only "
+        "when it keeps max_micro_clusters, which is fixed at construction, and the pilot set under 1% of CluStream's "
+        "children in place (docs/INHERIT_PILOT.md). The others have no rule. It runs one real stream per source block "
+        f"({', '.join(f for f in inherit if f in REAL)}) on e3_mechanism_v2's tuner seeds and the "
+        f"{len(C.PARAM_DRIFT_FOLDS)} parameter-drift streams on its realisations, under e3_mechanism_v2's protocol "
+        "but child_init, so that every run has its twin in e3_mechanism_v2. readings_v2 variant --differs-in "
+        "child_init --gains --strict reads it beside e3_mechanism_v2: each arm beside its twin, and the online minus "
+        "frozen-prefix gain under inheritance beside the same gain there, paired by algorithm, stream and seed. No "
+        "prefix-identity check is made on inherit_v2.",
+        [f for f in inherit if f in REAL], [f for f in inherit if f not in REAL], ["confstream", "frozen_prefix"],
+        protocol={"child_init": INHERIT_CHILD_INIT}, algos=list(INHERIT_ALGOS))
     out["full_v2_repeat"] = _campaign(
         "full_v2_repeat", "Repeatability sample and pre-lock smoke: 12 jobs at the protocol's h, E and C on 30 000 "
         "observations, run twice by runall and compared by conf_pipeline.repeat.",
@@ -709,6 +757,12 @@ def preflight_override(name: str, cfg: dict) -> dict:
         e3_mini = preflight_override("e3_mechanism_v2", campaigns()["e3_mechanism_v2"])
         over["folds"] = [f for f in e3_mini["folds"] if f in REAL]
         over["groups"][0]["tuner_seeds"] = list(e3_mini["groups"][0]["tuner_seeds"])
+    if name == "inherit_v2":
+        # the twins of its runs in e3_mechanism_v2's miniature, so that the trial beside it has pairs: the streams of
+        # this campaign that miniature runs, on its tuner seeds (both arms run there)
+        e3_mini = preflight_override("e3_mechanism_v2", campaigns()["e3_mechanism_v2"])
+        over["folds"] = [f for f in e3_mini["folds"] if f in cfg["folds"]]
+        over["groups"][0]["tuner_seeds"] = list(e3_mini["groups"][0]["tuner_seeds"])
     if name == "budgets_v2":
         # every arm a budget runs, the kept sets included, at a budget below the preflight protocol's
         over["arms"] = [*cfg["arms"], *KEPT_SET_ARMS]
@@ -735,13 +789,18 @@ def contrast_args(name: str, folds) -> list[str]:
 #: variant -> (base, the setting the two differ in, ``--differs-in``). Three rerun part of full_v2 with one
 #: constructor value pinned (review point 9); lam_v2 reruns two arms of e8_factorial on its late streams under a
 #: fixed lam, and lam_real_v2 the same two arms of e3_mechanism_v2 under the same lam on every real stream whose
-#: length moved the rule off its value at the cap (``lam_real_folds``). The run phase runs and reads them in this
+#: length moved the rule off its value at the cap (``lam_real_folds``); inherit_v2 reruns the same two arms of
+#: e3_mechanism_v2 with children that inherit their parent's model (``protocol.child_init``) on one real stream per
+#: source block and the parameter-drift streams (``inherit_folds``). The run phase runs and reads them in this
 #: order. The reader of a variant dir is run on the miniature of each, beside its base's, before the lock: two of them
-#: hold only a fixed arm of a deterministic algorithm (a run without a seed), the other three online arms, and the
+#: hold only a fixed arm of a deterministic algorithm (a run without a seed), the other four online arms, and the
 #: pairing keys of the two kinds differ.
 VARIANT_CAMPAIGNS = {**dict.fromkeys(("fidelity_v2_birch_global5", "fidelity_v2_birch_global20",
                                       "fidelity_v2_hpstream_init2000"), ("full_v2", "pins")),
-                     "lam_v2": ("e8_factorial", "lam"), "lam_real_v2": ("e3_mechanism_v2", "lam")}
+                     "lam_v2": ("e8_factorial", "lam"), "lam_real_v2": ("e3_mechanism_v2", "lam"),
+                     "inherit_v2": ("e3_mechanism_v2", "child_init")}
+#: The variant readings that also read the online minus frozen-prefix gain on each side (readings_v2 variant --gains).
+VARIANT_GAINS: tuple[str, ...] = ("inherit_v2",)
 
 
 def variant_args(variant: str, root: str = OUT) -> list[str]:
@@ -750,7 +809,7 @@ def variant_args(variant: str, root: str = OUT) -> list[str]:
     its trial on the miniatures both take their arguments from here."""
     base, setting = VARIANT_CAMPAIGNS[variant]
     return ["variant", "--base", f"{root}/{base}", "--variant", f"{root}/{variant}", "--differs-in", setting,
-            "--strict"]
+            *(["--gains"] if variant in VARIANT_GAINS else []), "--strict"]
 
 
 def lam_factors_step(root: str = OUT) -> dict:
@@ -763,6 +822,17 @@ def lam_factors_step(root: str = OUT) -> dict:
     d, trial = f"{root}/lam_v2", root != OUT
     return {"name": f"{'preflight ' if trial else ''}lam_v2 factor effects", "module": "conf_pipeline.readings_v2",
             **({} if trial else {"blocking": False}), "args": ["factors", "--out-dir", d], "reads": [d]}
+
+
+def inheritance_step(root: str = OUT) -> dict:
+    """``readings_v2 inheritance`` on inherit_v2's dir under ``root``, beside e3_mechanism_v2's: the share of children
+    set in place per algorithm, the fallback reasons, the error share and the time against fresh children. On the
+    campaigns' dirs (``OUT``), a reading of the run phase, not blocking; on their miniatures' (``{OUT}/_preflight``),
+    the trial of that reading before the lock, blocking, with the same arguments but the dirs."""
+    d, base, trial = f"{root}/inherit_v2", f"{root}/e3_mechanism_v2", root != OUT
+    return {"name": f"{'preflight ' if trial else ''}inherit_v2 inheritance", "module": "conf_pipeline.readings_v2",
+            **({} if trial else {"blocking": False}), "args": ["inheritance", "--dir", d, "--base", base, "--strict"],
+            "reads": [base, d]}
 
 
 def same_identity_step(root: str = OUT) -> dict:
@@ -913,6 +983,9 @@ def plan() -> dict:
         if name == "lam_v2":
             # blocking: the factors reading on a miniature of late streams alone, as the run phase reads lam_v2
             steps.append(lam_factors_step(f"{OUT}/_preflight"))
+        if name == "inherit_v2":
+            # blocking: the inheritance reading on this miniature beside e3_mechanism_v2's (made above)
+            steps.append(inheritance_step(f"{OUT}/_preflight"))
         if name == "budgets_v2":
             # blocking: the quality-cost reading on this miniature beside e3_mechanism_v2's (made above), the reference
             steps.append(quality_cost_step(f"{OUT}/_preflight"))
@@ -1092,6 +1165,8 @@ def plan() -> dict:
         steps += declared_readings(name)
         if name == "lam_v2":
             steps.append(lam_factors_step())
+        if name == "inherit_v2":
+            steps.append(inheritance_step())
     for tag in RUN_BUDGETS:
         over = {"name": f"budgets_v2_{tag}", "out_dir": f"{OUT}/budgets_v2_{tag}", "protocol": dict(V.EC_GRID[tag])}
         if tag in KEPT_SET_BUDGETS:
