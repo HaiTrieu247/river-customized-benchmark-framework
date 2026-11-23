@@ -33,6 +33,7 @@ Mười ba quyết định dưới đây là đề xuất của tôi. Năm quy�
 | 11 | Ba phép kiểm bắt buộc (`GPT-feedback-2.md` mục 2.3) | Phép kiểm đoạn đầu (`followup prefix-identity --strict`) thêm hai cột cho mỗi cặp nhánh: `s_identical` (cùng `s_online`) và `scaling_identical` (cùng cách chuẩn hoá luồng, cùng cách chuẩn hoá đoạn đầu, cùng mã băm của trung bình và độ lệch đã khớp). `PrefixStandardised.summary()` ghi thêm mã băm đó (`fit_sha`). Với `--strict`, một cặp mang giá trị khác thì làm bước thất bại; một cặp thiếu giá trị (lần chạy có trước mã băm) được ghi trong báo cáo, không làm thất bại | Coi thiếu giá trị cũng là thất bại: chặt hơn, nhưng làm hỏng mọi test và thư mục cũ dựng lần chạy không có hai trường đó |
 | 12 | `LIFECYCLE_SCHEMA` | Giữ 1: lần sinh của ZPR chỉ thêm một giá trị mới (`"clone_copy"`) cho trường `origin` đã có | Nâng lên 2: mọi bộ đọc kiểm phiên bản phải nhận cả hai |
 | 13 | Tên nhóm của `e8_factorial` | Đổi `mechanism_streams_six_arms` thành `mechanism_streams_seven_arms` cho đúng số thủ tục; chưa job v2 nào chạy nên đổi tên không làm lệch manifest nào | Giữ tên cũ: tên nói sai số thủ tục |
+| 14 | Tham số quên của SOStream và CluStream (thêm 23/11 theo lời tác giả, sau `GPT-review-2.md` mục 2.3; Task 0) | Mọi bản cài có cơ chế quên được tìm đúng một tham số quên. SOStream: `fading_factor` từ `fixed` vào không gian, `log` trong [0,001; 0,1], đúng khoảng của DBSTREAM vì hai bản cài cùng hàm suy giảm `2^(−λΔt)` với Δt đếm theo mẫu (`stream_speed=1`); `fade_threshold`, `fading_interval`, `stream_speed` vẫn ghim. CluStream: `time_window` vào không gian, `log_int` trong [100; 1 000], từ một phần mười giá trị mặc định 1 000 của River (một cửa sổ) đến chính nó. Bản đầu là [100; 10 000]; tác giả chốt 1 000 ngày 23/11 sau khi đo: với 800 micro-cluster, 20 000 điểm, covtype mất 56 s ở 1 000 và 1 013 s ở 10 000, kdd99 mất 284 s ở 1 000 và quá 39 phút chưa xong ở 10 000, vì cửa sổ dài thì không micro-cluster nào đủ cũ để xoá nên gần như điểm nào cũng gộp cặp gần nhất. Phía quên nhanh, phía drift cần, vẫn được tìm đủ, và một mô hình mới sinh chạy như nhau với mọi giá trị từ 1 000 trở lên trong cửa sổ đầu; `time_gap` vẫn ghim (chu kỳ của bước k-means, không phải tham số quên). Điểm xuất phát giữ giá trị mặc định của River (0,1 và 1 000) | Giữ cố định và nói rõ trong bài: các so sánh cơ chế trên SOStream khi đó không đo được giá trị của trạng thái, vì với 0,1 mô hình xoá một micro-cluster không nhận điểm nào sau chừng 70 đến 170 mẫu |
 
 Về chi phí. Thêm 3 870 job: 1 215 (ZPR trong `e3_mechanism_v2`), 900 (ZPR trong nhóm cơ chế của `e8_factorial`), 1 755 (ba nhánh trong `full_v2_prefix`). ZPR sinh và chấm đúng số mô hình mỗi cửa sổ như tune liên tục, nên một job của nó tốn khoảng như một job tune liên tục; theo tỉ lệ đo ở kế hoạch 5 (1,04 giờ mỗi job tune liên tục, 0,30 giờ mỗi job tune đoạn đầu), 2 115 job ZPR là khoảng 2 200 giờ máy. Ba nhánh của `full_v2_prefix` cũng giữ E hoặc E + C mô hình sau cửa sổ 20, nên ước khoảng 1 700 giờ. Tổng khoảng 3 900 giờ máy, chừng một tuần trên 24 worker; CluStream chiếm phần lớn như mọi campaign. Kế hoạch chạy đi từ 106 lên 116 bước (49 `prelock`, 4 `probe`, 63 `run`).
 
@@ -72,6 +73,8 @@ Năm loại đầu vào mà hai lượt góp ý ngầm đòi nhưng dễ hỏng 
 
 | File | Việc | Task |
 |---|---|---|
+| `conf_pipeline/spaces.py` | `fading_factor` của SOStream và `time_window` của CluStream vào không gian, docstring đầu module | 0 |
+| `tests/test_conf_pipeline.py`, `tests/test_tuning_inherit.py` | Test của nguyên tắc một tham số quên; cặp tham số B khác A ở hai tham số mới | 0 |
 | `benchmark/tuning/confstream.py` | `"clone"` vào `FREEZE_MODES`, `"clone_copy"` vào `BIRTH_ORIGINS`, nhánh sinh con | 1 |
 | `tests/test_mechanism_branches.py` | Test của chế độ mới, của thủ tục mới và của `fit_sha` | 1, 2, 3 |
 | `conf_pipeline/_common.py` | `clone_after_prefix` vào `BRANCH_ARMS` và chú thích | 2 |
@@ -86,6 +89,63 @@ Năm loại đầu vào mà hai lượt góp ý ngầm đòi nhưng dễ hỏng 
 | `tests/test_v2_campaign_files.py` | Số job, tên nhóm, số và thứ tự bước | 6 |
 | `docs/FULL_RUN_V2.md`, `docs/superpowers/specs/2026-11-19-prelock-design.md` | Runbook, việc O và P, hàng 7 mới, hàng 8 | 7 |
 | `result/otb_full/ecml2027_draft/main.tex`, `supplementary.tex` (ngoài git) | Đồng bộ bài | 8 |
+
+---
+
+### Task 0: Tham số quên của SOStream và CluStream vào không gian tìm kiếm (quyết định 14)
+
+**Files:**
+- Modify: `conf_pipeline/spaces.py` (docstring đầu module; `SPACES["CluStream"]`, `SPACES["SOStream"]`)
+- Test: `tests/test_conf_pipeline.py`, `tests/test_tuning_inherit.py`
+
+**Interfaces:**
+- Produces: `SPACES["SOStream"].names` có `"fading_factor"` (cuối tuple, `log` 0,001–0,1) và `SPACES["SOStream"].fixed` không còn khoá đó; `SPACES["CluStream"].names` có `"time_window"` (cuối tuple, `log_int` 100–1 000). `start_params` cho đúng giá trị cũ (0,1 và 1 000). Quy tắc thừa kế (`benchmark/tuning/inherit.py`) không đổi: SOStream đọc `fading_factor` lúc dùng (suy giảm lười theo thời gian từ lần cập nhật cuối, dưới hệ số của con), CluStream đọc `time_window` lúc dùng.
+
+- [ ] **Step 1: Viết test trước**
+
+Trong `tests/test_conf_pipeline.py`, sau `test_hpstream_start_snaps_its_2000_sample_initialisation_into_the_space`:
+
+```python
+#: The forgetting parameter of every protocol implementation that forgets (BIRCH does not).
+FORGETTING = {"DenStream": "decaying_factor", "DBSTREAM": "fading_factor", "HPStream": "decaying_factor",
+              "RepStream": "decay_rate", "STREAMKMeans": "halflife", "SOStream": "fading_factor",
+              "CluStream": "time_window"}
+
+
+def test_every_implementation_that_forgets_searches_its_forgetting_parameter_and_starts_at_rivers_default():
+    for algo, name in FORGETTING.items():
+        assert name in spaces.SPACES[algo].names and name not in spaces.SPACES[algo].fixed, algo
+    by = lambda algo, name: next(p for p in spaces.SPACES[algo].params if p.name == name)  # noqa: E731
+    # SOStream and DBSTREAM decay a weight by 2^(-lambda * samples): one range for both
+    so, db = by("SOStream", "fading_factor"), by("DBSTREAM", "fading_factor")
+    assert (so.kind, so.lo, so.hi) == (db.kind, db.lo, db.hi) == ("log", 0.001, 0.1)
+    tw = by("CluStream", "time_window")
+    assert (tw.kind, tw.lo, tw.hi) == ("log_int", 100, 1_000)
+    assert spaces.start_params("SOStream", h=1000, d=2)["fading_factor"] == 0.1
+    assert spaces.start_params("CluStream", h=1000, d=2)["time_window"] == 1000
+    assert spaces.SPACES["CluStream"].fixed == {"time_gap": 100}
+    assert spaces.SPACES["SOStream"].fixed == {"fade_threshold": 0.1, "fading_interval": 100, "stream_speed": 1}
+```
+
+Trong `tests/test_tuning_inherit.py`, `PARAMS` cho tham số B khác A ở hai tham số mới (câu chú thích "B differs from A in every tuned parameter" giữ đúng): SOStream B thêm `"fading_factor": 0.01`; CluStream A thêm `"time_window": 1000`, B thêm `"time_window": 3000`.
+
+- [ ] **Step 2: Chạy, thấy hỏng**
+
+Run: `PYTHONHASHSEED=0 .venv/bin/python -m pytest tests/test_conf_pipeline.py -q -k forgetting`
+Expected: FAIL (`fading_factor` còn trong `fixed` của SOStream; CluStream chưa có `time_window`).
+
+- [ ] **Step 3: Sửa `spaces.py`**
+
+`SPACES["CluStream"]` thêm cuối tuple `Param("time_window", "log_int", 100, 1_000),`. `SPACES["SOStream"]` thêm cuối tuple `Param("fading_factor", "log", 0.001, 0.1),` và `fixed={"fade_threshold": 0.1, "fading_interval": 100, "stream_speed": 1}`. Docstring đầu module: câu "The ranges of DenStream, CluStream and RepStream are the ones ``hpo_pipeline/space.py`` searches" thêm vế "(CluStream's ``time_window`` excepted, searched here only)"; thêm một đoạn: "Every implementation that forgets searches one forgetting parameter: DenStream's and HPStream's ``decaying_factor``, DBSTREAM's and SOStream's ``fading_factor`` (the same decay, 2^(-lambda * samples), so the same range), RepStream's ``decay_rate``, STREAMKMeans' ``halflife`` and CluStream's ``time_window`` (a micro-cluster whose relevance stamp is older is deleted to make room), from a tenth of River's 1000 up to it, with the measured cost of a longer window (sửa ngày 23/11, xem quyết định 14). BIRCH does not forget. The other settings of a forgetting mechanism (SOStream's ``fade_threshold`` and ``fading_interval``, the ``stream_speed`` of three of them) stay pinned."
+
+- [ ] **Step 4: Chạy lại**
+
+Run: `PYTHONHASHSEED=0 .venv/bin/python -m pytest tests/test_conf_pipeline.py tests/test_tuning_inherit.py tests/test_child_init.py tests/test_tuning_space.py -q`
+Expected: PASS. Nếu một test khác khẳng định nguyên danh sách tham số của SOStream hay CluStream, sửa giá trị mong đợi theo không gian mới, không sửa gì khác.
+
+- [ ] **Step 5: Câu commit gợi ý**
+
+`feat(prelock): SOStream's fading_factor and CluStream's time_window enter the search spaces, one forgetting parameter for every implementation that forgets`
 
 ---
 
@@ -1491,6 +1551,14 @@ reading says how often continued tuning does.
 7. Đoạn "Renewal and a moving representation" (quanh dòng 1315–1340): thay hai câu "On the real streams the mechanism procedures run under the rolling scaler only; the three scalings above give continued minus prefix tuning, which contains renewal, but not the renewal contrast itself." và `\authornote` theo sau bằng: "On the real streams single-configuration renewal, the kept ensemble and portfolio renewal also run under the scaler fitted on the first window, with the main campaign's seeds, so that the renewal contrasts are read in a fixed representation on real data as well. Every branch of that campaign must share its prefix with continued tuning, and with it the distance scale $s$ and the statistics fitted on the first window; a pair that does not is reported and fails the check. Parent-clone renewal does not run under the fixed scaler, so configuration perturbation is read in a fixed representation on the designed streams only." Câu cuối của đoạn ("A gain of continued over prefix tuning on the real streams that disappears under the fixed scalings ...") giữ nguyên.
 8. Bảng campaign (`tab:campaigns`, quanh dòng 1767–1800): hàng Mechanism thêm "parent-clone renewal" vào danh sách thủ tục, số chạy 8\,505 thành 9\,720; hàng "Scaling fitted on the first window" thêm "single-configuration renewal, kept ensemble, portfolio renewal", số chạy 1\,378 thành 3\,133; hàng Factorial (tìm bằng `grep -n "17\\\\,820" supplementary.tex`) số chạy 17\,820 thành 18\,720 và thêm "parent-clone renewal" vào danh sách nhánh của mười luồng.
 9. Đoạn mô tả nhóm cơ chế của `e8_factorial` trong mục factorial (tìm "The kept ensemble, portfolio renewal and random search after the prefix also run on ten factorial streams"): thêm "parent-clone renewal" vào danh sách.
+
+- [ ] **Step 6b: Tham số quên (quyết định 14) và những chỗ còn lại cho khớp**
+
+Thêm khi thực hiện, ngày 23/11:
+1. `supplementary.tex`, bảng `tab:spaces`: CluStream thêm `\code{time\_window}`: log integer $[100,1\,000]$; SOStream thay "Fading factor 0.1." bằng `\code{fading\_factor}`: log $[0.001,0.1]$ và "Fade threshold 0.1; fading interval 100.". Câu "A parameter that controls forgetting is searched for DBSTREAM, ... fixed for CluStream and SOStream; BIRCH has none." và `\authornote{decide whether the forgetting parameters ...}` thay bằng một đoạn: mọi bản cài có cơ chế quên đều được tìm một tham số quên (liệt kê bảy tham số), các thiết lập khác của cơ chế quên giữ mặc định của River, BIRCH không quên.
+2. `main.tex`, đoạn Scope của mục giới hạn: câu "The parameters that govern forgetting are searched for some algorithms and fixed for others" viết lại theo quyết định 14.
+3. `supplementary.tex`, mục "What the study leaves out": bỏ "a search contrast with the replacement rule held fixed"; "the mechanism procedures under a fixed scaling of the real streams" thu lại thành "parent-clone renewal, random search after the prefix and budget-matched prefix tuning under a fixed scaling of the real streams"; xoá `\authornote` theo sau.
+4. Cho khớp với chuỗi bốn bước: `main.tex` câu "search in the presence of both", đoạn campaign (nhóm cơ chế của factorial thêm parent-clone renewal; campaign scaling có ba thủ tục làm mới), `\pending` của Q2 (chuỗi mới, random search để bên cạnh, độ đa dạng cấu hình), đoạn "What the contrasts do not identify"; `supplementary.tex` đoạn "The contrasts" (bốn bước đầu, thứ tự thiết kế), đoạn "One state at the end of the prefix", đoạn "Scaling fitted on the first window", câu "its seven procedures" thành "eight", và `\authornote` về ba so sánh chính (nay đã khai báo trong framework, còn tạm đến khi khoá).
 
 - [ ] **Step 7: Biên dịch và báo số trang**
 

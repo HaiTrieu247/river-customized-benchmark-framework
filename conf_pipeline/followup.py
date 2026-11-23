@@ -680,7 +680,7 @@ PREFIX_COLS = ["algo", "fold", "seed_key", "model_seed", "arm_a", "arm_b", "free
                "sha_identical_windows", "sha_hashed_windows", "sha_first_divergent", "readings_identical_windows",
                "readings_first_divergent",
                "readings_cause", "incumbent_identical_windows", "incumbent_first_divergent", "first_divergent", "cause",
-               "identical_through_freeze"]
+               "identical_through_freeze", "s_identical", "scaling_identical"]
 #: The cause given when the readings agree and the incumbents part: members tied on the score, and the tie went
 #: another way in each branch (``out/full`` broke ties by measured runtime, which differs between processes).
 TIE_CAUSE = "incumbent: a tie broken differently (readings equal)"
@@ -731,6 +731,26 @@ def _hashed_through(m: pd.DataFrame, upto: int) -> bool:
     return not (m["pred_sha"].isna() & ~m["has_error"] & (m["window"] <= upto)).any()
 
 
+def _scaling_of(runs: pd.DataFrame) -> dict:
+    """jobkey -> (s, scaling) of each run: ``s_online``, the distance unit the run's search space was set in, and
+    (stream scaling, prefix scaling, hash of the statistics the prefix scaling fitted). A field a run lacks reads
+    None; under a prefix scaling, a run without the hash (made before it was logged) has scaling None."""
+    out = {}
+    for key, r in zip(_jobkeys(runs), runs.to_dict("records")):
+        s = report._num(r.get("s_online"))
+        prefix = report._none(r.get("prefix_scaling"))
+        stats = r.get("prefix_scaling_stats")
+        fit = stats.get("fit_sha") if isinstance(stats, dict) else None
+        stream = report._none(r.get("stream_scaling")) or "none"
+        out[key] = (s, None if prefix is not None and fit is None else (stream, prefix, fit))
+    return out
+
+
+def _same(a, b) -> bool | None:
+    """True or False when both sides carry a value, None when either lacks one."""
+    return None if a is None or b is None else a == b
+
+
 def prefix_table(members, wrows: pd.DataFrame, runs: pd.DataFrame) -> pd.DataFrame:
     """Per pair of branches of one tuner run (every arm that froze, against the online arm, and the frozen arms
     against each other), over the windows up to and including the freeze window F (the windows every branch
@@ -750,6 +770,10 @@ def prefix_table(members, wrows: pd.DataFrame, runs: pd.DataFrame) -> pd.DataFra
     - ``first_divergent`` / ``cause``: the first window where either the readings or the incumbent part, and why
       (``readings_cause``, or ``TIE_CAUSE`` when only the incumbent does). A runtime is not among the readings
       compared: it always differs between processes.
+    - ``s_identical`` / ``scaling_identical``: whether the two runs set their search space in the same distance unit
+      ``s`` and read the stream through the same scaling (the stream scaling, the prefix scaling and the hash of the
+      statistics it fitted); empty when either run does not record it. The branches share the stream, so these hold
+      unless a run was made under another protocol.
     ``identical_through_freeze``: ``pred_sha`` identical on every window <= F and the same incumbent named on each
     (empty when ``pred_sha`` is not logged). A pair is certified to share its prefix when, besides, its
     ``readings_first_divergent`` is empty (``prefix_verdict``, ``identical_prefix_pairs``).
@@ -759,6 +783,7 @@ def prefix_table(members, wrows: pd.DataFrame, runs: pd.DataFrame) -> pd.DataFra
     dir is read one branch at a time (``cmd_prefix_identity``)."""
     keys = _branch_keys(runs)
     freeze = frozen_windows(runs)
+    scaling = _scaling_of(runs)
     if callable(members):
         rows_of = members
     else:
@@ -781,6 +806,8 @@ def prefix_table(members, wrows: pd.DataFrame, runs: pd.DataFrame) -> pd.DataFra
             ma, mb = by_job.get(ja), by_job.get(jb)
             row = {"algo": bkey[0], "fold": bkey[1], "seed_key": bkey[2], "model_seed": bkey[3], "arm_a": a,
                    "arm_b": b, "freeze": F}
+            (sa, ka), (sb, kb) = scaling.get(ja, (None, None)), scaling.get(jb, (None, None))
+            row.update(s_identical=_same(sa, sb), scaling_identical=_same(ka, kb))
             if ma is None or mb is None:
                 row.update(n_windows=0, sha_status="no member log", readings_cause="no member log")
                 rows.append(row)
@@ -1777,6 +1804,17 @@ def cmd_prefix_identity(out_dir: Path, workers: int | None = None) -> list[Path]
                   "difference in the logged readings." + (
                       f" {parted} more have identical `pred_sha` and incumbents but logged readings that part, and "
                       "are not certified." if parted else ""), ""]
+    if len(table) and "s_identical" in table:
+        miss = int((table["s_identical"].isna() | table["scaling_identical"].isna()).sum())
+        bad_s = int(table["s_identical"].astype(str).eq("False").sum())
+        bad_k = int(table["scaling_identical"].astype(str).eq("False").sum())
+        lines += ["## The same distance unit and scaling", "",
+                  "Each pair's two runs must set their search space in the same `s` (`s_online`) and read the "
+                  "stream through the same scaling: the stream scaling, the prefix scaling and the hash of the "
+                  "statistics it fitted on the first window (`prefix_scaling_stats.fit_sha`). "
+                  f"{bad_s} pairs record another `s` and {bad_k} another scaling; both fail `--strict`. "
+                  + (f"{miss} pairs could not be checked for one scaling or one `s` (a run that does not record it, "
+                     "made before it was logged); they are not held against." if miss else ""), ""]
     lines += ["## Readings through the freeze, per stream group and algorithm", "",
               "Pairs with the online arm (every pair, the frozen arms with each other too, in `summary.csv`):", "",
               _table(summ[summ["arm_a"] == ONLINE] if len(summ) else summ,
@@ -2283,7 +2321,8 @@ def prefix_verdict(paths) -> tuple[bool, str]:
     sides (certified: the runs are identical). A pair compared by the logged readings alone (``sha_status`` "not
     logged") or not compared (no member log) is not certified. ``prefix-identity --strict`` exits on it: the contrasts
     that decompose online minus frozen-prefix through the branch arms hold only where the branches ran one run up to
-    the freeze."""
+    the freeze. A pair whose two runs record another ``s`` or another scaling (``s_identical`` or
+    ``scaling_identical`` False) is not certified; one that does not record them is not held against."""
     path = next((p for p in paths if Path(p).name == "prefix.csv"), None)
     t = pd.read_csv(path) if path is not None else pd.DataFrame(columns=PREFIX_COLS)
     if t.empty:
@@ -2292,6 +2331,8 @@ def prefix_verdict(paths) -> tuple[bool, str]:
     identical = logged & (t["identical_through_freeze"] == True)  # noqa: E712   the column reads back as objects
     parted = identical & t["readings_first_divergent"].notna()
     unhashed = identical & (t["sha_hashed_windows"] == 0)
+    flag = lambda c: t[c].astype(str).eq("False") if c in t else pd.Series(False, index=t.index)  # noqa: E731
+    other_s, other_scaling = flag("s_identical"), flag("scaling_identical")
     parts = [f"{int(identical.sum())} of {len(t)} pairs identical through the freeze by pred_sha"]
     if unhashed.any():
         parts.append(f"{int(unhashed.sum())} of them with no prediction through the freeze (no hash compared)")
@@ -2299,10 +2340,14 @@ def prefix_verdict(paths) -> tuple[bool, str]:
         parts.append(f"{int(parted.sum())} of them with logged readings that part before the freeze (not certified)")
     if (logged & ~identical).any():
         parts.append(f"{int((logged & ~identical).sum())} logged and not identical")
+    if other_s.any():
+        parts.append(f"{int(other_s.sum())} with another s")
+    if other_scaling.any():
+        parts.append(f"{int(other_scaling.sum())} with another scaling")
     for status, n in t.loc[~logged, "sha_status"].value_counts().sort_index().items():
         how = "compared by the logged readings only" if status == NOT_LOGGED else "not compared"
         parts.append(f"{n} {status} ({how})")
-    return bool((identical & ~parted).all()), "; ".join(parts)
+    return bool((identical & ~parted & ~other_s & ~other_scaling).all()), "; ".join(parts)
 
 
 def main(argv=None) -> None:

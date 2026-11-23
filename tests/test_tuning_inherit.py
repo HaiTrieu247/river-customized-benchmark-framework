@@ -18,7 +18,7 @@ PARAMS = {
     "SOStream": (
         {"alpha": 0.1, "min_pts": 2, "merge_threshold": 1.0, "fading_factor": 0.1, "fade_threshold": 0.1,
          "fading_interval": 100, "stream_speed": 1},
-        {"alpha": 0.3, "min_pts": 4, "merge_threshold": 0.5}),
+        {"alpha": 0.3, "min_pts": 4, "merge_threshold": 0.5, "fading_factor": 0.01}),
     "DBSTREAM": (
         {"clustering_threshold": 1.0, "fading_factor": 0.01, "cleanup_interval": 2, "intersection_factor": 0.3,
          "minimum_weight": 1.0},
@@ -31,8 +31,10 @@ PARAMS = {
         {"epsilon": 0.5, "mu": 2.5, "decaying_factor": 0.25, "n_samples_init": 200, "beta": 0.75, "stream_speed": 100},
         {"epsilon": 1.0, "mu": 4.0, "decaying_factor": 0.1, "n_samples_init": 500}),
     "CluStream": (
-        {"n_macro_clusters": 3, "max_micro_clusters": 50, "micro_cluster_r_factor": 2, "sigma": 1.0, "time_gap": 100},
-        {"n_macro_clusters": 5, "max_micro_clusters": 50, "micro_cluster_r_factor": 4, "sigma": 0.5}),
+        {"n_macro_clusters": 3, "max_micro_clusters": 50, "micro_cluster_r_factor": 2, "sigma": 1.0, "time_gap": 100,
+         "time_window": 1000},
+        {"n_macro_clusters": 5, "max_micro_clusters": 50, "micro_cluster_r_factor": 4, "sigma": 0.5,
+         "time_window": 300}),
 }
 ALGOS = tuple(PARAMS)
 

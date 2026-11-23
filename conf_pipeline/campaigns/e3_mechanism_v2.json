@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "name": "e3_mechanism_v2",
-  "description": "Review point 3: parameter change, renewal and continued selection, branched from one prefix, under the v2 protocol and seeds.",
+  "description": "Review point 3: parameter change, renewal and continued selection, branched from one prefix, under the v2 protocol and seeds; parent-clone renewal (clone_after_prefix) holds the tuner's renewal and replacement rule and copies its parents' configurations, so that continued tuning minus it reads configuration perturbation alone.",
   "out_dir": "conf_pipeline/out/e3_mechanism_v2",
   "folds": [
     "covtype",
@@ -30,6 +30,7 @@
     "frozen_reinit",
     "frozen_ensemble",
     "portfolio_renewal",
+    "clone_after_prefix",
     "random_after_prefix",
     "confstream",
     "frozen_prefix_matched"
@@ -143,7 +144,7 @@
   },
   "declared_analysis": {
     "file": "conf_pipeline/campaigns/declared_v2.json",
-    "sha256": "482c310b7f71050408011710abf1cc3b614bed98e929b3693b21cf601d2cc105"
+    "sha256": "1ea2460333a08505b35f8611684a9cf1c77e458ddd4d05a14d66555badb1a4e5"
   },
   "closed_conditions": {
     "two_machines": {

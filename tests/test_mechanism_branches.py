@@ -11,8 +11,9 @@ import numpy as np
 import pytest
 
 from benchmark.algorithms.registry import get_algorithm
-from benchmark.tuning.confstream import FREEZE_MODES, ConfStreamEnsemble, EnsembleConfig
-from benchmark.tuning.space import Param, ParamSpace, SpaceContext
+from benchmark.tuning.confstream import (BIRTH_ORIGINS, FREEZE_MODES, INHERITING_ORIGINS, ConfStreamEnsemble,
+                                         EnsembleConfig)
+from benchmark.tuning.space import Param, ParamSpace, SamplerState, SpaceContext
 from benchmark.tuning.window import WindowBuffer
 from conf_pipeline import _common as C
 from conf_pipeline import manifest as M
@@ -53,6 +54,35 @@ def _run(ens, n_windows=6, h=60):
 
 def _trace(reports):
     return [(r.window_index, r.incumbent.member_id, [o.pred_sha for o in r.outcomes]) for r in reports]
+
+
+#: KMeans with a categorical parameter (Minkowski p): the sampler redraws it whatever its width.
+SPACE_CHOICE = ParamSpace(
+    "KMeans",
+    (Param("n_clusters", "log_int", 2, 8), Param("halflife", "log", 0.01, 0.9), Param("p", "choice", values=(1, 2))),
+)
+
+
+def _ensemble_on(space, seed=0, **kw):
+    cfg = EnsembleConfig(**{"e_size": 4, "e_test": 2, "lam": 0.05, "p_reset": 0.0, "runtime_factor": None, **kw})
+    names = {p.name for p in space.params}
+    start = {k: v for k, v in {**START, "p": 2}.items() if k in names}
+    return ConfStreamEnsemble(space=space, ctx=CTX, make_adapter=_make_adapter, start_params=[start],
+                              config=cfg, rng=np.random.default_rng(seed), seed=seed)
+
+
+def _run_recording(ens, n_windows=8, h=60):
+    """``_run``, recording after each window every live member's ``(u, params)`` by id: a parent is live when its
+    child is born, so both are recorded."""
+    seen = {}
+    record = lambda: seen.update({m.id: (dict(m.u), dict(m.params)) for m in ens.active + ens.test})  # noqa: E731
+    ens.initialise(_blob_window(h, 100), window_index=0)
+    record()
+    reports = []
+    for t in range(1, n_windows + 1):
+        reports.append(ens.process_window(_blob_window(h, 100 + t), t))
+        record()
+    return reports, seen
 
 
 def test_every_freeze_mode_is_identical_to_the_tuner_up_to_the_boundary():
@@ -116,6 +146,64 @@ def test_random_after_prefix_keeps_tuning_with_uniform_children():
     assert len(ens.active) == 4
 
 
+def test_the_clone_mode_and_its_origin_are_declared_and_a_clone_never_inherits_a_model():
+    assert FREEZE_MODES[-1] == "clone" and BIRTH_ORIGINS[-1] == "clone_copy"
+    assert "clone_copy" not in INHERITING_ORIGINS
+
+
+def test_parent_clone_children_copy_their_parents_u_and_params_exactly_the_categorical_one_too():
+    # a wide width and a reset on every draw would move every child of the tuner; a clone moves nowhere
+    ens = _ensemble_on(SPACE_CHOICE, freeze_after_window=2, freeze_mode="clone", lam=0.5, p_reset=1.0)
+    reports, seen = _run_recording(ens)
+    births = [e for e in ens.drain_events() if e["event"] == "birth" and e["window"] >= 2]
+    assert births and all(e["origin"] == "clone_copy" for e in births)
+    for e in births:
+        assert e["parent_id"] is not None and e["reset"] is None
+        assert seen[e["member_id"]] == seen[e["parent_id"]]
+    assert all(r.n_reset == 0 for r in reports if r.window_index >= 2)
+
+
+def test_parent_clone_draws_nothing_from_the_sampler_after_the_freeze(monkeypatch):
+    ens = _ensemble_on(SPACE_CHOICE, freeze_after_window=2, freeze_mode="clone")
+    ens.initialise(_blob_window(60, 100), window_index=0)
+    ens.process_window(_blob_window(60, 101), 1)
+
+    def no_draw(*a, **k):
+        raise AssertionError("a parent-clone child drew from the sampler")
+
+    # the freeze happens on window 2, before that window's children are spawned: every later child is a clone
+    monkeypatch.setattr(SamplerState, "offspring", no_draw)
+    monkeypatch.setattr(SamplerState, "reset", no_draw)
+    for t in range(2, 7):
+        ens.process_window(_blob_window(60, 100 + t), t)
+
+
+@pytest.mark.parametrize("child_init", ["fresh", "inherit"])
+def test_a_parent_clone_child_is_a_new_model_warm_started_on_the_window_under_either_child_init(child_init):
+    ens = _ensemble_on(SPACE_CHOICE, freeze_after_window=2, freeze_mode="clone", child_init=child_init)
+    _run(ens, n_windows=5)
+    clones = [e for e in ens.drain_events() if e["event"] == "birth" and e["origin"] == "clone_copy"]
+    assert clones and all(e["warm_start_samples"] == 60 and "init" not in e for e in clones)
+    live = {m.id: m for m in ens.active + ens.test}
+    pairs = [(live[e["member_id"]], live[e["parent_id"]]) for e in clones
+             if e["member_id"] in live and e["parent_id"] in live]
+    assert pairs
+    for child, parent in pairs:
+        assert child.adapter is not parent.adapter and child.adapter.model is not parent.adapter.model
+
+
+def test_parent_clone_keeps_the_tuners_replacement_rule_and_no_configuration_outside_the_kept_ensemble():
+    ens = _ensemble_on(SPACE_CHOICE, freeze_after_window=2, freeze_mode="clone", lam=0.5)
+    _, seen = _run_recording(ens)
+    events = ens.drain_events()
+    freeze = next(e for e in events if e["event"] == "freeze")
+    kept = {str(sorted(seen[i][1].items())) for i in freeze["kept_member_ids"]}
+    assert all(str(sorted(m.params.items())) in kept for m in ens.active + ens.test)
+    after = [e for e in events if e["event"] == "challenge" and e["window"] > 2]
+    assert after and all("slot" not in e for e in after)        # not portfolio renewal's own-slot rule
+    assert len(ens.active) == 4
+
+
 def test_freeze_modes_are_validated():
     with pytest.raises(ValueError):
         EnsembleConfig(freeze_mode="nope", freeze_after_window=2)
@@ -123,6 +211,10 @@ def test_freeze_modes_are_validated():
         EnsembleConfig(freeze_mode="portfolio")
     with pytest.raises(ValueError):
         EnsembleConfig(freeze_mode="portfolio", freeze_after_window=2, reinit_after_freeze=True)
+    with pytest.raises(ValueError):
+        EnsembleConfig(freeze_mode="clone")
+    with pytest.raises(ValueError):
+        EnsembleConfig(freeze_mode="clone", freeze_after_window=2, reinit_after_freeze=True)
     with pytest.raises(ValueError):
         EnsembleConfig(shadow_size=-1)
 
@@ -168,6 +260,34 @@ def test_branch_arms_are_runnable_and_map_to_their_mode():
         assert cfg.freeze_mode == mode and cfg.freeze_after_window == 20
 
 
+def test_the_parent_clone_arm_is_a_branch_arm_read_against_renewal_prefix_and_the_tuner():
+    from conf_pipeline import report
+
+    assert list(C.BRANCH_ARMS.items()) == [("frozen_ensemble", "ensemble"), ("portfolio_renewal", "portfolio"),
+                                           ("clone_after_prefix", "clone"), ("random_after_prefix", "random")]
+    pairs = {(a, b) for a, b, _ in report.CONTRASTS}
+    assert {("clone_after_prefix", "portfolio_renewal"), ("confstream", "clone_after_prefix"),
+            ("clone_after_prefix", "frozen_prefix"), ("clone_after_prefix", "frozen_prefix_matched")} <= pairs
+    assert ("confstream", "portfolio_renewal") in pairs                       # kept, now descriptive
+    assert "clone_after_prefix" in report.ceiling_arms(
+        ["frozen_prefix", "frozen_ensemble", "portfolio_renewal", "clone_after_prefix", "confstream"])
+
+
+def test_a_parent_clone_job_runs_end_to_end_and_records_its_mode(tmp_path):
+    from conf_pipeline.spaces import SPACES, start_params
+
+    algo = "STREAMKMeans"
+    data = [({"a": 5.0 * (i % 2) + random.Random(i).gauss(0, 0.1), "b": random.Random(-i).gauss(0, 0.1)}, i % 2)
+            for i in range(800)]
+    member_log = tmp_path / "m.jsonl"
+    rows = R.run_ensemble(algo=algo, space=SPACES[algo], start=[start_params(algo, 100, d=2)], dataset=data,
+                          fold="static_easy", seed=1, arm="clone_after_prefix",
+                          cfg=EnsembleConfig(e_size=3, e_test=2, runtime_factor=None), h=100, n_samples=800,
+                          lam=0.05, member_log=member_log, freeze_after_window=3)
+    summary = rows[-1]
+    assert summary["status"] == "ok" and summary["freeze_mode"] == "clone"
+
+
 def test_arm_specs_of_existing_arms_do_not_name_the_new_fields():
     """A manifest written before the fields existed still matches the same arm."""
     job = {"arm": "frozen_prefix", "e_size": 20, "e_test": 10, "p_reset": 0.01, "runtime_factor": None,
@@ -190,6 +310,15 @@ def test_prefix_standardised_fits_on_the_first_window_only():
     assert [y for _, y in out] == [y for _, y in data]
     summ = s.summary()
     assert summ["n_constant_features"] == 1 and summ["fitted_on_samples"] == 4 and summ["n_passthrough_values"] == 10
+    sha = summ["fit_sha"]
+    assert isinstance(sha, str) and len(sha) == 16
+    assert R.PrefixStandardised(data, h=4).fit_sha() is None                     # nothing fitted before the stream is read
+    again = R.PrefixStandardised(data, h=4)
+    list(again)
+    assert again.fit_sha() == sha                                                # the same first window, the same hash
+    other = R.PrefixStandardised(data, h=5)
+    list(other)
+    assert other.fit_sha() != sha
 
 
 def test_prefix_scaling_is_a_protocol_field_only_when_set():
@@ -264,6 +393,7 @@ def test_run_ensemble_writes_shadow_and_prediction_logs_and_the_cost_fields(tmp_
     summary = rows[-1]
     assert summary["status"] == "ok" and summary["freeze_mode"] == "ensemble" and summary["shadow_size"] == 2
     assert summary["prefix_scaling"] == "standard" and summary["prefix_scaling_stats"]["n_features"] == 2
+    assert len(summary["prefix_scaling_stats"]["fit_sha"]) == 16
     for k in ("incumbent_ms_per_obs_p50", "incumbent_ms_per_obs_p99", "ensemble_ms_per_obs_p95"):
         assert summary[k] is not None and summary[k] >= 0
     preds = [json.loads(line) for line in pred_log.read_text().splitlines()]

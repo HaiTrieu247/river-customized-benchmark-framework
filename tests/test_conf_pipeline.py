@@ -198,6 +198,27 @@ def test_hpstream_start_snaps_its_2000_sample_initialisation_into_the_space():
     assert spaces.start_params("HPStream", h=300, d=10)["n_samples_init"] == 200
 
 
+#: The forgetting parameter of every protocol implementation that forgets (BIRCH does not).
+FORGETTING = {"DenStream": "decaying_factor", "DBSTREAM": "fading_factor", "HPStream": "decaying_factor",
+              "RepStream": "decay_rate", "STREAMKMeans": "halflife", "SOStream": "fading_factor",
+              "CluStream": "time_window"}
+
+
+def test_every_implementation_that_forgets_searches_its_forgetting_parameter_and_starts_at_rivers_default():
+    for algo, name in FORGETTING.items():
+        assert name in spaces.SPACES[algo].names and name not in spaces.SPACES[algo].fixed, algo
+    by = lambda algo, name: next(p for p in spaces.SPACES[algo].params if p.name == name)  # noqa: E731
+    # SOStream and DBSTREAM decay a weight by 2^(-lambda * samples): one range for both
+    so, db = by("SOStream", "fading_factor"), by("DBSTREAM", "fading_factor")
+    assert (so.kind, so.lo, so.hi) == (db.kind, db.lo, db.hi) == ("log", 0.001, 0.1)
+    tw = by("CluStream", "time_window")
+    assert (tw.kind, tw.lo, tw.hi) == ("log_int", 100, 1_000)
+    assert spaces.start_params("SOStream", h=1000, d=2)["fading_factor"] == 0.1
+    assert spaces.start_params("CluStream", h=1000, d=2)["time_window"] == 1000
+    assert spaces.SPACES["CluStream"].fixed == {"time_gap": 100}
+    assert spaces.SPACES["SOStream"].fixed == {"fade_threshold": 0.1, "fading_interval": 100, "stream_speed": 1}
+
+
 def test_hpstream_start_projects_on_sixty_percent_of_the_dimensions():
     # River's None means "60% of the dimensions seen"; written out for the space.
     assert spaces.start_params("HPStream", h=1000, d=10)["n_projected_dimensions"] == 6

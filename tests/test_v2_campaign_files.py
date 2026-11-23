@@ -153,9 +153,10 @@ def test_the_plan_opens_with_a_preflight_of_every_campaign_that_requires_every_j
         "preflight equivalence", "preflight held-out choice", "preflight static reference on blocks",
         "preflight static reference (declared path)", "preflight challenger timing audit",
         "preflight partition identity", "preflight primary contrasts", "preflight e3 contrasts",
-        "preflight e3 prefix identity", "preflight e8 contrasts",
+        "preflight e3 prefix identity", "preflight e3 diversity", "preflight fixed-scaler contrasts",
+        "preflight fixed-scaler prefix identity", "preflight fixed-scaler diversity", "preflight e8 contrasts",
         "preflight same-identity variants beside e3_mechanism_v2", "preflight factor effects",
-        "preflight e8 prefix identity", "preflight quality against cost",
+        "preflight e8 prefix identity", "preflight e8 diversity", "preflight quality against cost",
         "preflight fidelity_v2_birch_global5 beside full_v2",
         "preflight fidelity_v2_birch_global20 beside full_v2",
         "preflight fidelity_v2_hpstream_init2000 beside full_v2", "preflight lam_v2 beside e8_factorial",
@@ -286,7 +287,7 @@ def test_the_plan_reads_the_sources_before_the_lock_and_again_under_the_declared
     assert names.index("label reach of the real streams") + 1 == names.index(pre["name"]) < names.index("full_v2 runs")
     assert post["args"] == ["sources", "--out-dir", f"{B.OUT}/full_v2"] and post["blocking"] is False
     assert names.index(post["name"]) > names.index("full_v2 runs")
-    assert len(plan["steps"]) == 106
+    assert len(plan["steps"]) == 116
 
 
 def test_the_declared_rule_for_an_informative_source_is_well_formed_and_states_the_protocol():
@@ -364,8 +365,8 @@ def test_the_contrast_steps_are_handed_the_declared_headroom_rule_and_run_once_o
     names = [s["name"] for s in plan["steps"]]
     steps = {s["name"]: s for s in plan["steps"] if s.get("module") == "conf_pipeline.report"
              and "--contrasts" in s["args"]}
-    assert set(steps) == {"preflight e3 contrasts", "preflight e8 contrasts", "full_v2 contrasts", "e3 contrasts",
-                          "e8 contrasts"}
+    assert set(steps) == {"preflight e3 contrasts", "preflight e8 contrasts", "preflight fixed-scaler contrasts",
+                          "full_v2 contrasts", "e3 contrasts", "e8 contrasts", "fixed-scaler contrasts"}
     h = B.DECLARED["headroom"]
     for s in steps.values():
         arg = lambda flag: s["args"][s["args"].index(flag) + 1]  # noqa: E731
@@ -391,16 +392,17 @@ def test_the_declared_file_states_what_the_headroom_rule_compares_and_on_which_m
 
 def test_only_the_miniatures_the_contrast_report_reads_and_the_two_lam_variants_beside_them_run_two_tuner_seeds():
     plan = runall.load_plan(DIR / "v2_all.json")
-    assert len(plan["steps"]) == 106
+    assert len(plan["steps"]) == 116
     seeds = {}
     for s in plan["steps"]:
         if s["name"].startswith("preflight ") and "campaign" in s:
             cfg = K.load_config(runall.step_config(plan, s))
             seeds[s["name"]] = {tuple(g["tuner_seeds"]) for g in cfg["groups"]}
-    # lam_v2's miniature runs the seeds of e8_factorial's, and lam_real_v2's and inherit_v2's those of
-    # e3_mechanism_v2's, beside which each is read
-    two = {"preflight e3_mechanism_v2 runs", "preflight e8_factorial runs", "preflight lam_v2 runs",
-           "preflight lam_real_v2 runs", "preflight inherit_v2 runs"}
+    # the three campaigns of CONTRAST_CAMPAIGNS (full_v2_prefix among them), and lam_v2's miniature, which runs the
+    # seeds of e8_factorial's, and lam_real_v2's and inherit_v2's, which run those of e3_mechanism_v2's, beside which
+    # each is read
+    two = {"preflight e3_mechanism_v2 runs", "preflight e8_factorial runs", "preflight full_v2_prefix runs",
+           "preflight lam_v2 runs", "preflight lam_real_v2 runs", "preflight inherit_v2 runs"}
     assert all(seeds[k] == {(101, 102)} for k in two), seeds
     assert all(v == {(101,)} for k, v in seeds.items() if k not in two), seeds
 
@@ -520,8 +522,8 @@ def test_the_placeholders_name_the_values_still_to_decide_not_the_keys_that_hold
 
 def test_the_prelock_steps_come_first_and_no_run_stage_writes_under_a_prelock_dir():
     plan = json.loads((DIR / "v2_all.json").read_text(encoding="utf-8"))
-    assert [s["phase"] for s in plan["steps"]] == (["prelock"] * 44 + ["probe"] * 4  # counted here, not derived
-                                                   + ["run"] * 58)
+    assert [s["phase"] for s in plan["steps"]] == (["prelock"] * 49 + ["probe"] * 4  # counted here, not derived
+                                                   + ["run"] * 63)
 
     def out_dir(step):
         cfg = runall.merge(json.loads((C.REPO_ROOT / step["campaign"]).read_text(encoding="utf-8")),
@@ -653,19 +655,20 @@ def test_e8_runs_the_mechanism_branches_on_ten_streams_that_see_each_kind_of_cha
     timing = lambda diff: {d["mechanism"]: d["timing"] for d in half if d["difficulty"] == diff}  # noqa: E731
     assert timing("overlap") == timing("noise") != timing("imbalance")
     assert cfg["arms"] == [*B.E8_BASE_ARMS, *B.E8_BRANCH_ARMS] == [
-        "default", "confstream", "frozen_prefix", "frozen_ensemble", "portfolio_renewal", "random_after_prefix"]
+        "default", "confstream", "frozen_prefix", "frozen_ensemble", "portfolio_renewal", "clone_after_prefix",
+        "random_after_prefix"]
     assert B.E8_BRANCH_ARMS == list(C.BRANCH_ARMS) and set(B.E8_BRANCH_ARMS) <= set(B.E3_ARMS)
     groups = {g["name"]: g for g in cfg["groups"]}
     assert groups["other_streams_three_arms"]["arms"] == B.E8_BASE_ARMS
-    assert "arms" not in groups["mechanism_streams_six_arms"] and groups["mechanism_streams_six_arms"]["folds"] == mech
+    assert "arms" not in groups["mechanism_streams_seven_arms"] and groups["mechanism_streams_seven_arms"]["folds"] == mech
     arms = {}
     for j in inv["jobs"]:
         arms.setdefault(j["fold"], set()).add(j["arm"])
     assert len(arms) == len(B.e8_folds()) == 56
     assert {f for f, a in arms.items() if a == set(cfg["arms"])} == set(mech)
     assert {f for f, a in arms.items() if a == set(B.E8_BASE_ARMS)} == set(B.e8_folds()) - set(mech)
-    assert (inv["n_runnable"], inv["n_skipped"]) == (17820, 0)
-    assert inv["by_group"] == {"other_streams_three_arms": 46 * 3 * 90, "mechanism_streams_six_arms": 10 * 6 * 90}
+    assert (inv["n_runnable"], inv["n_skipped"]) == (18720, 0)
+    assert inv["by_group"] == {"other_streams_three_arms": 46 * 3 * 90, "mechanism_streams_seven_arms": 10 * 7 * 90}
     # nine algorithms x ten realisations on every stream and arm a group runs
     cells = Counter((j["fold"], j["arm"]) for j in inv["jobs"])
     assert set(cells.values()) == {90}
@@ -678,8 +681,9 @@ def test_e3_runs_frozen_reinit_beside_frozen_prefix_on_every_algorithm_stream_an
     with contextlib.redirect_stdout(io.StringIO()):
         inv = K.inventory(cfg, Path(cfg["out_dir"]))
     assert cfg["arms"][cfg["arms"].index("frozen_prefix") + 1] == "frozen_reinit" and cfg["arms"] == B.E3_ARMS
-    assert (inv["n_runnable"], inv["by_arm"]["frozen_reinit"]) == (8505, 1215)
+    assert (inv["n_runnable"], inv["by_arm"]["frozen_reinit"]) == (9720, 1215)
     cells = lambda arm: {(j["algo"], j["fold"], j["seed"]) for j in inv["jobs"] if j["arm"] == arm}  # noqa: E731
+    assert inv["by_arm"]["clone_after_prefix"] == 1215 and cells("clone_after_prefix") == cells("confstream")
     assert cells("frozen_reinit") == cells("frozen_prefix") == cells("confstream")
     assert len(cells("frozen_reinit")) == 9 * (13 * 5 + 7 * 10)
     # the contrast report reads it against the frozen single model and against the online arm
@@ -730,7 +734,7 @@ def test_the_e8_contrasts_read_the_mechanism_streams_and_their_trial_a_miniature
         inv = K.inventory(cfg, Path(cfg["out_dir"]))
     assert {(j["fold"], j["arm"]) for j in inv["jobs"]} == (
         {(f, a) for f in held for a in cfg["arms"]} | {(f, a) for f in cfg["folds"][3:] for a in B.E8_BASE_ARMS})
-    assert len(cfg["arms"]) == 6 and inv["n_runnable"] == 9 * 2 * (3 * 6 + 2 * 3) == 432
+    assert len(cfg["arms"]) == 7 and inv["n_runnable"] == 9 * 2 * (3 * 7 + 2 * 3) == 486
 
 
 def _copy_of_the_campaign_files(tmp_path, monkeypatch):
@@ -997,8 +1001,8 @@ def test_the_run_phase_runs_first_the_campaigns_the_paper_rests_on_most():
         "fidelity_v2_birch_global5 runs", "fidelity_v2_birch_global20 runs", "fidelity_v2_hpstream_init2000 runs",
         "lam_v2 runs", "lam_real_v2 runs", "inherit_v2 runs", "budgets_v2 ec15_7", "budgets_v2 ec10_5",
         "budgets_v2 ec5_2", "budgets_v2 ec20_5", "budgets_v2 ec20_2"]
-    assert len(plan["steps"]) == 106 and plan["steps"][-1]["name"] == "release"
-    assert Counter(s["phase"] for s in plan["steps"]) == {"prelock": 44, "probe": 4, "run": 58}
+    assert len(plan["steps"]) == 116 and plan["steps"][-1]["name"] == "release"
+    assert Counter(s["phase"] for s in plan["steps"]) == {"prelock": 49, "probe": 4, "run": 63}
 
 
 def test_every_reading_of_the_run_phase_stands_right_after_the_last_campaign_stage_it_reads():
@@ -1190,13 +1194,16 @@ def test_the_ceiling_arms_of_every_dir_the_plan_reads_with_the_headroom_rule_cha
     dirs = {"full_v2": present("full_v2") | {"oracle_static"},          # its oracle stage reruns the reference
             "e3_mechanism_v2": present("e3_mechanism_v2"),
             "e8_factorial": present("e8_factorial", B.e8_mechanism_folds()),
+            "full_v2_prefix": present("full_v2_prefix"),
             "headroom_probe_v2": present("headroom_probe_v2")}
     before = {d: sorted({x for a, b, _ in report.CONTRASTS for x in (a, b)} & arms) for d, arms in dirs.items()}
     after = {d: report.ceiling_arms(arms) for d, arms in dirs.items()}
     assert {d for d in dirs if before[d] != after[d]} == {"e8_factorial"}
     assert set(before["e8_factorial"]) - set(after["e8_factorial"]) == {"default"}     # scaled_default-default
-    assert after["e8_factorial"] == ["confstream", "frozen_ensemble", "frozen_prefix", "portfolio_renewal",
-                                     "random_after_prefix"]
+    assert after["e8_factorial"] == ["clone_after_prefix", "confstream", "frozen_ensemble", "frozen_prefix",
+                                     "portfolio_renewal", "random_after_prefix"]
+    assert after["full_v2_prefix"] == ["confstream", "default", "frozen_ensemble", "frozen_prefix", "frozen_reinit",
+                                       "portfolio_renewal", "scaled_default"]
     assert after["full_v2"] == ["confstream", "default", "frozen_prefix", "scaled_default"]
     assert after["headroom_probe_v2"] == ["confstream", "frozen_prefix"]
 
@@ -2015,15 +2022,15 @@ def test_the_plans_counts_with_the_twin_as_the_runbook_states_them():
     # sample (two runs and their check)
     minis = [s for s in pre if s["name"].startswith("preflight ") and "campaign" in s]
     trials = [s for s in pre if s["name"].startswith("preflight ") and "campaign" not in s]
-    assert (len(minis), len(trials)) == (15, 22)
-    assert len(pre) == 2 + len(minis) + len(trials) + 2 + 3 == 44
+    assert (len(minis), len(trials)) == (15, 27)
+    assert len(pre) == 2 + len(minis) + len(trials) + 2 + 3 == 49
     # run: the campaign stages, the two checks on full_v2's own run, the readings and reports, the release
     stages = [s for s in run if "campaign" in s]
     checks = {"challenger timing audit", "partition identity on the run"}
     readings = [s for s in run if "module" in s and s["name"] not in checks | {"release"}]
-    assert (len(stages), len(readings)) == (21, 34)
-    assert len(run) == len(stages) + len(checks) + len(readings) + 1 == 58
-    assert len(steps) == len(pre) + len(of("probe")) + len(run) == 44 + 4 + 58 == 106
+    assert (len(stages), len(readings)) == (21, 39)
+    assert len(run) == len(stages) + len(checks) + len(readings) + 1 == 63
+    assert len(steps) == len(pre) + len(of("probe")) + len(run) == 49 + 4 + 63 == 116
 
 
 def test_the_texts_on_lam_point_from_lam_v2_to_its_twin_on_the_real_streams():
@@ -2154,7 +2161,7 @@ def test_the_quality_cost_reading_is_tried_on_the_budgets_miniature_beside_e3s_a
     trial, real = steps["preflight quality against cost"], steps["quality against cost"]
     # blocking (no "blocking" key, as every preflight command), right after the budgets' miniature and after e3's
     assert "blocking" not in trial and trial["phase"] == "prelock" and trial["module"] == real["module"]
-    assert names.index("preflight budgets_v2 runs") + 1 == names.index(trial["name"]) == 23
+    assert names.index("preflight budgets_v2 runs") + 1 == names.index(trial["name"]) == 28
     assert names.index("preflight e3_mechanism_v2 runs") < names.index(trial["name"]) < names.index("full_v2 runs")
     e3, bud = (K.load_config(runall.step_config(plan, steps[f"preflight {n} runs"]))
                for n in ("e3_mechanism_v2", "budgets_v2"))
@@ -2267,7 +2274,7 @@ def test_the_e8_miniature_runs_a_same_identity_variant_whose_design_e3s_miniatur
               for n in ("e8_factorial", "e3_mechanism_v2"))
     with contextlib.redirect_stdout(io.StringIO()):
         inv, e3_inv = (K.inventory(c, Path(c["out_dir"])) for c in (e8, e3))
-    assert (inv["n_runnable"], inv["n_skipped"]) == (378 + 9 * 2 * 3, 0) == (432, 0)
+    assert (inv["n_runnable"], inv["n_skipped"]) == (9 * 2 * (3 * 7 + 2 * 3), 0) == (486, 0)
     held = [f for f in e8["folds"] if RV.same_identity_design(f) is not None]
     assert held == ["k_drift_same_ids"] and RV.same_identity_design(held[0]) in e3["folds"]
     # the first variant of the campaign's group with arms of its own whose design e3's miniature runs
@@ -2284,11 +2291,11 @@ def test_the_e8_miniature_runs_a_same_identity_variant_whose_design_e3s_miniatur
         K.job_key(j) for j in e3_inv["jobs"]}
 
 
-def test_prefix_identity_is_read_strictly_after_e3s_and_e8s_runs_and_tried_on_their_miniatures():
+def test_prefix_identity_is_read_strictly_after_each_contrast_campaigns_runs_and_tried_on_its_miniature():
     plan = runall.load_plan(DIR / "v2_all.json")
     names = [s["name"] for s in plan["steps"]]
     steps = {s["name"]: s for s in plan["steps"]}
-    for camp, short in (("e3_mechanism_v2", "e3"), ("e8_factorial", "e8")):
+    for camp, short in (("e3_mechanism_v2", "e3"), ("e8_factorial", "e8"), ("full_v2_prefix", "fixed-scaler")):
         d, mini = f"{B.OUT}/{camp}", f"{B.OUT}/_preflight/{camp}"
         real, trial = steps[f"{short} prefix identity"], steps[f"preflight {short} prefix identity"]
         # not blocking: a failure is recorded and holds the release back; right after the campaign's runs
@@ -2322,16 +2329,19 @@ def test_e8s_factor_effects_are_tried_on_e8s_miniature_with_the_real_steps_argum
 def test_the_trials_of_e3_and_e8_follow_their_miniatures_readings_and_the_factorials_readings_follow_its_runs():
     names = [s["name"] for s in runall.load_plan(DIR / "v2_all.json")["steps"]]
     at = names.index("preflight e3_mechanism_v2 runs")
-    assert names[at:at + 5] == ["preflight e3_mechanism_v2 runs", "preflight primary contrasts",
-                                "preflight e3 contrasts", "preflight e3 prefix identity",
-                                "preflight full_v2_prefix runs"]
+    assert names[at:at + 9] == ["preflight e3_mechanism_v2 runs", "preflight primary contrasts",
+                                "preflight e3 contrasts", "preflight e3 prefix identity", "preflight e3 diversity",
+                                "preflight full_v2_prefix runs", "preflight fixed-scaler contrasts",
+                                "preflight fixed-scaler prefix identity", "preflight fixed-scaler diversity"]
     at = names.index("preflight e8_factorial runs")
-    assert names[at:at + 6] == ["preflight e8_factorial runs", "preflight e8 contrasts",
+    assert names[at:at + 7] == ["preflight e8_factorial runs", "preflight e8 contrasts",
                                 "preflight same-identity variants beside e3_mechanism_v2",
-                                "preflight factor effects", "preflight e8 prefix identity", "preflight budgets_v2 runs"]
+                                "preflight factor effects", "preflight e8 prefix identity", "preflight e8 diversity",
+                                "preflight budgets_v2 runs"]
     at = names.index("e8_factorial runs")
-    assert names[at:at + 6] == ["e8_factorial runs", "e8 prefix identity", "factor effects",
-                                "same-identity variants beside e3_mechanism_v2", "e8 contrasts", "freeze_v2 k10"]
+    assert names[at:at + 7] == ["e8_factorial runs", "e8 prefix identity", "factor effects",
+                                "same-identity variants beside e3_mechanism_v2", "e8 contrasts", "e8 diversity",
+                                "freeze_v2 k10"]
 
 
 def test_every_reading_of_the_run_phase_is_tried_before_the_lock_or_listed_with_the_reason_it_is_not():
@@ -2441,3 +2451,48 @@ def test_the_plan_runs_and_reads_inherit_v2_after_lam_real_v2_with_a_trial_of_ea
     assert names.index("lam_real_v2 runs") < names.index("inherit_v2 runs") < names.index("budgets_v2 ec15_7")
     step = next(s for s in B.plan()["steps"] if s["name"] == "inherit_v2 inheritance")
     assert step["args"][:3] == ["inheritance", "--dir", f"{B.OUT}/inherit_v2"] and "--strict" in step["args"]
+
+
+def test_the_fixed_scaler_campaign_runs_the_three_branches_beside_the_main_arms_on_every_real_stream():
+    cfg = K.load_config(DIR / "full_v2_prefix.json")
+    with contextlib.redirect_stdout(io.StringIO()):
+        inv = K.inventory(cfg, Path(cfg["out_dir"]))
+    assert cfg["arms"] == [*B.MAIN_ARMS, *B.FIXED_SCALER_BRANCH_ARMS]
+    assert B.FIXED_SCALER_BRANCH_ARMS == ["frozen_reinit", "frozen_ensemble", "portfolio_renewal"]
+    assert "clone_after_prefix" not in cfg["arms"]                          # GPT-feedback-2, 2.2: not here
+    assert inv["n_runnable"] == 1378 + 3 * 585 == 3133
+    assert {a: inv["by_arm"][a] for a in B.FIXED_SCALER_BRANCH_ARMS} == dict.fromkeys(B.FIXED_SCALER_BRANCH_ARMS, 585)
+    assert cfg["protocol"]["prefix_scaling"] == "standard" and cfg["protocol"]["stream_scaling"] == "none"
+    cells = lambda arm: {(j["algo"], j["fold"], j["seed"]) for j in inv["jobs"] if j["arm"] == arm}  # noqa: E731
+    assert all(cells(a) == cells("confstream") for a in B.FIXED_SCALER_BRANCH_ARMS)
+
+
+def test_zpr_runs_wherever_portfolio_renewal_runs_except_under_the_fixed_scaler_and_is_a_declared_primary():
+    assert B.E3_ARMS == ["frozen_prefix", "frozen_reinit", "frozen_ensemble", "portfolio_renewal",
+                         "clone_after_prefix", "random_after_prefix", "confstream", "frozen_prefix_matched"]
+    assert B.E8_BRANCH_ARMS == list(C.BRANCH_ARMS)
+    real = next(f for f in B.DECLARED["families"] if f["name"] == "real")
+    assert real["contrasts"] == [["confstream", "frozen_prefix"], ["confstream", "clone_after_prefix"],
+                                 ["frozen_ensemble", "frozen_prefix"]]
+    assert "families" in B.DECLARED["placeholders"]                          # the author takes it off at the lock
+
+
+def test_the_fixed_scaler_miniature_reads_three_source_blocks_on_two_seeds():
+    cfg = B.campaigns()["full_v2_prefix"]
+    mini = B.preflight_override("full_v2_prefix", cfg)
+    assert mini["folds"] == list(B.PREFLIGHT_FOLDS_FIXED_SCALER) == ["covtype", "electricity", "rialto"]
+    assert len({C.source_block(f) for f in mini["folds"]}) == 3
+    assert mini["groups"][0]["tuner_seeds"] == B.PREFLIGHT_SEEDS_SPLIT
+
+
+def test_diversity_is_read_after_each_campaign_that_runs_the_branches_and_tried_on_its_miniature():
+    plan = runall.load_plan(DIR / "v2_all.json")
+    steps = {s["name"]: s for s in plan["steps"]}
+    for camp, short in B.CONTRAST_CAMPAIGNS.items():
+        d, mini = f"{B.OUT}/{camp}", f"{B.OUT}/_preflight/{camp}"
+        assert steps[f"{short} diversity"] == {**B.diversity_step(camp), "phase": "run"}
+        assert steps[f"{short} diversity"]["args"] == ["diversity", "--out-dir", d, "--strict"]
+        assert steps[f"{short} diversity"]["blocking"] is False
+        assert steps[f"preflight {short} diversity"] == {**B.diversity_step(camp, f"{B.OUT}/_preflight"),
+                                                         "phase": "prelock"}
+        assert steps[f"preflight {short} diversity"]["args"] == ["diversity", "--out-dir", mini, "--strict"]

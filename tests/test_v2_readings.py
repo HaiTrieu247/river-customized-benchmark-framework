@@ -1,4 +1,8 @@
 """The v2 readings (conf_pipeline.readings_v2): each rule on a table small enough to check by hand."""
+import json
+import sys
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -1746,3 +1750,95 @@ def test_variant_gains_flag_writes_the_tables_and_strict_exits_1_without_both_ar
                            "--variant", str(two), "--differs-in", "child_init", "--gains", "--strict"],
                           capture_output=True, text=True)
     assert done.returncode == 1 and "no cell with both arms on both sides" in done.stderr
+
+
+def _member_rows(arm, seed, plan, fold="covtype"):
+    """Member-log rows of one run: ``plan[window]`` = (active [(id, params)], test [(id, params)])."""
+    rows = []
+    for w, (active, test) in plan.items():
+        for is_test, members in ((False, active), (True, test)):
+            for mid, params in members:
+                rows.append({"algo": "SOStream", "fold": fold, "seed": seed, "arm": arm, "config_id": None,
+                             "tuner_seed": seed, "model_seed": 201, "member_id": mid, "window": w,
+                             "is_test": is_test, "params": params})
+    return rows
+
+
+A, B, NEW = {"alpha": 0.1, "min_pts": 2}, {"alpha": 0.2, "min_pts": 3}, {"alpha": 0.3000000000001, "min_pts": 2.0}
+
+
+def test_canonical_params_reads_the_constructor_arguments_not_their_serialisation():
+    assert RV.canonical_params({"min_pts": 2.0, "alpha": 0.1}) == RV.canonical_params({"alpha": 0.1, "min_pts": 2})
+    assert RV.canonical_params({"alpha": 0.30000000000001}) == RV.canonical_params({"alpha": 0.3})
+    assert RV.canonical_params({"alpha": 0.3}) != RV.canonical_params({"alpha": 0.31})
+    assert RV.canonical_params(None) == ()
+
+
+def test_run_diversity_counts_duplicates_novelty_and_the_challengers_of_the_last_window():
+    plan = {
+        22: ([(1, A), (2, B)], [(3, A), (4, NEW)]),       # 3 copies A (admitted), 4 is new (admitted)
+        23: ([(3, A), (4, NEW)], [(5, B)]),               # parents 1 and 2 were replaced on 22; 5 copies B: new now
+        24: ([(3, A), (5, B)], [(6, A)]),                 # 6 is on the last window: its fate is unknown
+    }
+    d = RV.run_diversity(_member_rows("clone_after_prefix", 101, plan), from_window=22)
+    assert d["n_windows"] == 3 and d["unique_active_last"] == 2
+    assert d["unique_active_mean"] == pytest.approx(2.0)
+    assert (d["n_challengers"], d["n_admitted"], d["n_unresolved"]) == (3, 3, 1)
+    # 3 duplicates A held on 22; 4 is new; 5 duplicates nothing held on 23 (B was gone), so it is new
+    assert (d["n_admitted_duplicate"], d["n_admitted_novel"]) == (1, 2)
+    assert d["admitted_duplicate_rate"] == pytest.approx(1 / 3) and d["admitted_novel_rate"] == pytest.approx(2 / 3)
+
+
+def test_a_parent_replaced_on_the_window_its_clone_is_scored_still_makes_the_clone_a_duplicate():
+    # the clone 3 of parent 1 is scored on 22; 1 is replaced on 22 by another challenger: the clone's configuration
+    # was held when it was challenged, so its admission brings nothing new
+    plan = {22: ([(1, A), (2, B)], [(3, A), (4, NEW)]), 23: ([(3, A), (4, NEW)], [])}
+    d = RV.run_diversity(_member_rows("clone_after_prefix", 101, plan), from_window=22)
+    assert (d["n_admitted"], d["n_admitted_duplicate"]) == (2, 1)
+
+
+def test_a_run_without_challengers_has_no_rate():
+    plan = {22: ([(1, A)], []), 23: ([(1, A)], [])}
+    d = RV.run_diversity(_member_rows("frozen_prefix", 101, plan), from_window=22)
+    assert d["n_challengers"] == 0 and d["admitted_duplicate_rate"] is None and d["unique_active_mean"] == 1.0
+
+
+def _diversity_dir(root: Path) -> Path:
+    plans = {"confstream": {22: ([(1, A), (2, B)], [(3, NEW)]), 23: ([(1, A), (3, NEW)], [])},
+             "clone_after_prefix": {22: ([(1, A), (2, B)], [(3, A)]), 23: ([(1, A), (3, A)], [])}}
+    (root / "members").mkdir(parents=True)
+    runs = []
+    for arm, plan in plans.items():
+        for seed in (101, 102):
+            rows = _member_rows(arm, seed, plan)
+            (root / "members" / f"SOStream__covtype__seed{seed}__{arm}.jsonl").write_text(
+                "".join(json.dumps(r) + "\n" for r in rows))
+            runs.append({"kind": "run", "algo": "SOStream", "fold": "covtype", "arm": arm, "seed": seed,
+                         "tuner_seed": seed, "model_seed": 201, "config_id": None, "status": "ok", "tail_from": 22})
+    (root / "runs.jsonl").write_text("".join(json.dumps(r) + "\n" for r in runs))
+    return root
+
+
+def test_the_diversity_command_writes_runs_cells_and_groups(tmp_path):
+    out = _diversity_dir(tmp_path / "e3")
+    RV.main(["diversity", "--out-dir", str(out), "--workers", "1", "--strict"])
+    rep = out / "report" / "readings_v2" / "diversity"
+    groups = pd.read_csv(rep / "groups.csv").set_index(["arm", "group"])
+    assert groups.loc[("clone_after_prefix", "real"), "admitted_novel_rate"] == 0.0
+    assert groups.loc[("confstream", "real"), "admitted_novel_rate"] == 1.0
+    assert len(pd.read_csv(rep / "runs.csv")) == 4
+
+
+def test_the_diversity_command_runs_from_the_command_line_and_strict_fails_on_an_empty_dir(tmp_path):
+    import subprocess
+
+    out = _diversity_dir(tmp_path / "e3")
+    ok = subprocess.run([sys.executable, "-m", "conf_pipeline.readings_v2", "diversity", "--out-dir", str(out),
+                         "--workers", "1"], capture_output=True, text=True)
+    assert ok.returncode == 0, ok.stderr
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    (empty / "runs.jsonl").write_text("")
+    bad = subprocess.run([sys.executable, "-m", "conf_pipeline.readings_v2", "diversity", "--out-dir", str(empty),
+                          "--strict"], capture_output=True, text=True)
+    assert bad.returncode != 0 and "no ok run with a member log" in bad.stderr

@@ -144,10 +144,11 @@ TIE_LEVELS: dict[str, tuple[str, ...]] = {
 LIFECYCLE_SCHEMA = 1
 #: Where a member came from (``birth`` events): one of the explicit starts, an offspring of a start
 #: drawn when the ensemble is filled, a child of the evolutionary or the uniform sampler, a fresh
-#: copy of the frozen configuration (``reinit_after_freeze``), or a fresh copy of one configuration
-#: of the frozen portfolio (``freeze_mode="portfolio"``).
+#: copy of the frozen configuration (``reinit_after_freeze``), a fresh copy of one configuration
+#: of the frozen portfolio (``freeze_mode="portfolio"``), or a fresh model with an exact copy of
+#: the configuration of a parent drawn as the tuner draws it (``freeze_mode="clone"``).
 BIRTH_ORIGINS: tuple[str, ...] = ("start", "initial_offspring", "evolutionary", "uniform", "reinit_copy",
-                                  "portfolio_copy")
+                                  "portfolio_copy", "clone_copy")
 #: What happens at ``freeze_after_window`` (``EnsembleConfig.freeze_mode``), the boundary every
 #: branch of the mechanism study (E3) shares. Up to and including that window every mode runs the
 #: same tuner, so with a deterministic protocol (no runtime gate, the ``micro_clusters`` tie-break)
@@ -162,12 +163,19 @@ BIRTH_ORIGINS: tuple[str, ...] = ("start", "initial_offspring", "evolutionary", 
 #:   only the model of its own configuration, on a strictly higher score, so the configurations never
 #:   change and only the models are renewed;
 #: - ``random``: tuning goes on with the same schedule, but every later child is drawn uniformly
-#:   over the space (no parent, no width shrink): random search from the same state.
-FREEZE_MODES: tuple[str, ...] = ("single", "ensemble", "portfolio", "random")
+#:   over the space (no parent, no width shrink): random search from the same state;
+#: - ``clone``: parent-clone renewal. Tuning goes on with the same schedule, the same roulette draw of a
+#:   parent and the same replacement rule (fill, then challenge a member other than the best), but every
+#:   later child is a fresh model, warm-started on the window, of an exact copy of its parent's ``u`` and
+#:   ``params``: no draw from the sampler, so the categorical parameters, which the sampler redraws
+#:   whatever its width, are copied as well, and no reset. Only the configurations held at the freeze
+#:   can ever be active again; continued tuning minus this mode is configuration perturbation under
+#:   parent-clone renewal.
+FREEZE_MODES: tuple[str, ...] = ("single", "ensemble", "portfolio", "random", "clone")
 #: The births ``EnsembleConfig.child_init="inherit"`` tries to make by inheritance: the evolutionary sampler's children,
 #: drawn around a parent that has run. The first generation (``initial_offspring``, around a start that has learned one
-#: window) and the renewals after a freeze (``reinit_copy``, ``portfolio_copy``, fresh models by definition) are built
-#: anew under either setting; a uniform child has no parent.
+#: window) and the renewals after a freeze (``reinit_copy``, ``portfolio_copy``, ``clone_copy``, fresh models by
+#: definition) are built anew under either setting; a uniform child has no parent.
 INHERITING_ORIGINS: tuple[str, ...] = ("evolutionary",)
 
 
@@ -1225,10 +1233,10 @@ class ConfStreamEnsemble:
 
         # Spawn the next test set from the (possibly refreshed, possibly
         # frozen) active set. A frozen ensemble spawns nothing, unless it renews
-        # its model(s) or goes on with random search (``freeze_mode``).
+        # its model(s) or goes on with random search or parent-clone renewal (``freeze_mode``).
         t_spawn = time.perf_counter()
         n_reset = 0
-        if not self.frozen or mode == "random":
+        if not self.frozen or mode in ("random", "clone"):
             n_spawn = self.cfg.e_test
         elif mode == "single":
             n_spawn = self.cfg.e_test if self.cfg.reinit_after_freeze else 0
@@ -1251,6 +1259,13 @@ class ConfStreamEnsemble:
                 child = self._new_member(u, params, state, origin_id, window_index, buffer, origin="portfolio_copy")
                 child.slot = slot
                 self.test.append(child)
+                continue
+            if self.frozen and mode == "clone":
+                # parent-clone renewal: the parent drawn as the tuner draws it, its configuration copied exactly
+                # (no sampler call, no reset); the child is a fresh model, never the parent's state
+                parent = self.active[int(self.rng.choice(len(self.active), p=parent_w))]
+                self.test.append(self._new_member(dict(parent.u), dict(parent.params), parent.state, parent.id,
+                                                  window_index, buffer, origin="clone_copy"))
                 continue
             reset = None
             sampler = "uniform" if (self.frozen and mode == "random") else self.cfg.sampler

@@ -235,12 +235,14 @@ SIGNAL_ARMS: tuple[str, ...] = tuple(f"confstream_{s}" for s in SELECTABLE if s 
 #: ``FREEZE_AFTER_WINDOW`` exactly as ``confstream`` and ``frozen_prefix`` do, then ``frozen_ensemble``
 #: keeps the whole portfolio and only goes on selecting among its existing models,
 #: ``portfolio_renewal`` keeps the portfolio's configurations and renews their models (each fresh model
-#: meets only the model of its own configuration), and ``random_after_prefix`` goes on tuning with
-#: children drawn uniformly. Under a deterministic protocol (``--no-runtime-gate``, the default
-#: tie-break) and one tuner and model seed, every branch and ``confstream``/``frozen_prefix``/
-#: ``frozen_reinit`` share the same ensemble up to the boundary (``followup prefix-identity`` checks it).
+#: meets only the model of its own configuration), ``clone_after_prefix`` goes on tuning with children
+#: that copy their parent's configuration exactly (fresh models, the tuner's parent draw and replacement
+#: rule: parent-clone renewal), and ``random_after_prefix`` goes on tuning with children drawn uniformly.
+#: Under a deterministic protocol (``--no-runtime-gate``, the default tie-break) and one tuner and model
+#: seed, every branch and ``confstream``/``frozen_prefix``/``frozen_reinit`` share the same ensemble up to
+#: the boundary (``followup prefix-identity`` checks it).
 BRANCH_ARMS: dict[str, str] = {"frozen_ensemble": "ensemble", "portfolio_renewal": "portfolio",
-                               "random_after_prefix": "random"}
+                               "clone_after_prefix": "clone", "random_after_prefix": "random"}
 #: ``frozen_prefix_matched`` (E3, equal budget): one configuration frozen at ``FREEZE_AFTER_WINDOW`` like
 #: ``frozen_prefix``, but tuned before the freeze with ``e_size`` and ``e_test`` scaled by ``budget_factor`` so
 #: that its models evaluated over the whole stream equal ``confstream``'s: the same budget spent before the

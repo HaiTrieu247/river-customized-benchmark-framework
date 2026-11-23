@@ -396,6 +396,20 @@
       "phase": "prelock"
     },
     {
+      "name": "preflight e3 diversity",
+      "module": "conf_pipeline.readings_v2",
+      "args": [
+        "diversity",
+        "--out-dir",
+        "conf_pipeline/out/_preflight/e3_mechanism_v2",
+        "--strict"
+      ],
+      "reads": [
+        "conf_pipeline/out/_preflight/e3_mechanism_v2"
+      ],
+      "phase": "prelock"
+    },
+    {
       "name": "preflight full_v2_prefix runs",
       "campaign": "conf_pipeline/campaigns/full_v2_prefix.json",
       "stage": "runs",
@@ -404,7 +418,9 @@
         "name": "preflight_full_v2_prefix",
         "out_dir": "conf_pipeline/out/_preflight/full_v2_prefix",
         "folds": [
-          "covtype"
+          "covtype",
+          "electricity",
+          "rialto"
         ],
         "groups": [
           {
@@ -421,7 +437,8 @@
               "DenStreamPatchedFast"
             ],
             "tuner_seeds": [
-              101
+              101,
+              102
             ]
           }
         ],
@@ -439,6 +456,56 @@
         }
       },
       "require_ok": true,
+      "phase": "prelock"
+    },
+    {
+      "name": "preflight fixed-scaler contrasts",
+      "module": "conf_pipeline.report",
+      "args": [
+        "--out-dir",
+        "conf_pipeline/out/_preflight/full_v2_prefix",
+        "--contrasts",
+        "--level",
+        "0.95",
+        "--headroom-gap",
+        "0.05",
+        "--headroom-ceiling",
+        "0.9",
+        "--headroom-split",
+        "crossfit",
+        "--require-declared"
+      ],
+      "reads": [
+        "conf_pipeline/out/_preflight/full_v2_prefix"
+      ],
+      "phase": "prelock"
+    },
+    {
+      "name": "preflight fixed-scaler prefix identity",
+      "module": "conf_pipeline.followup",
+      "args": [
+        "prefix-identity",
+        "--out-dir",
+        "conf_pipeline/out/_preflight/full_v2_prefix",
+        "--strict"
+      ],
+      "reads": [
+        "conf_pipeline/out/_preflight/full_v2_prefix"
+      ],
+      "phase": "prelock"
+    },
+    {
+      "name": "preflight fixed-scaler diversity",
+      "module": "conf_pipeline.readings_v2",
+      "args": [
+        "diversity",
+        "--out-dir",
+        "conf_pipeline/out/_preflight/full_v2_prefix",
+        "--strict"
+      ],
+      "reads": [
+        "conf_pipeline/out/_preflight/full_v2_prefix"
+      ],
       "phase": "prelock"
     },
     {
@@ -629,6 +696,20 @@
       "module": "conf_pipeline.followup",
       "args": [
         "prefix-identity",
+        "--out-dir",
+        "conf_pipeline/out/_preflight/e8_factorial",
+        "--strict"
+      ],
+      "reads": [
+        "conf_pipeline/out/_preflight/e8_factorial"
+      ],
+      "phase": "prelock"
+    },
+    {
+      "name": "preflight e8 diversity",
+      "module": "conf_pipeline.readings_v2",
+      "args": [
+        "diversity",
         "--out-dir",
         "conf_pipeline/out/_preflight/e8_factorial",
         "--strict"
@@ -1624,6 +1705,21 @@
       "phase": "run"
     },
     {
+      "name": "e3 diversity",
+      "module": "conf_pipeline.readings_v2",
+      "blocking": false,
+      "args": [
+        "diversity",
+        "--out-dir",
+        "conf_pipeline/out/e3_mechanism_v2",
+        "--strict"
+      ],
+      "reads": [
+        "conf_pipeline/out/e3_mechanism_v2"
+      ],
+      "phase": "run"
+    },
+    {
       "name": "e8_factorial runs",
       "campaign": "conf_pipeline/campaigns/e8_factorial.json",
       "stage": "runs",
@@ -1695,6 +1791,21 @@
         "--headroom-split",
         "crossfit",
         "--require-declared"
+      ],
+      "reads": [
+        "conf_pipeline/out/e8_factorial"
+      ],
+      "phase": "run"
+    },
+    {
+      "name": "e8 diversity",
+      "module": "conf_pipeline.readings_v2",
+      "blocking": false,
+      "args": [
+        "diversity",
+        "--out-dir",
+        "conf_pipeline/out/e8_factorial",
+        "--strict"
       ],
       "reads": [
         "conf_pipeline/out/e8_factorial"
@@ -2043,6 +2154,21 @@
       "phase": "run"
     },
     {
+      "name": "fixed-scaler prefix identity",
+      "module": "conf_pipeline.followup",
+      "blocking": false,
+      "args": [
+        "prefix-identity",
+        "--out-dir",
+        "conf_pipeline/out/full_v2_prefix",
+        "--strict"
+      ],
+      "reads": [
+        "conf_pipeline/out/full_v2_prefix"
+      ],
+      "phase": "run"
+    },
+    {
       "name": "three scalings",
       "module": "conf_pipeline.readings_v2",
       "blocking": false,
@@ -2055,6 +2181,44 @@
       ],
       "reads": [
         "conf_pipeline/out/full_v2",
+        "conf_pipeline/out/full_v2_prefix"
+      ],
+      "phase": "run"
+    },
+    {
+      "name": "fixed-scaler contrasts",
+      "module": "conf_pipeline.report",
+      "blocking": false,
+      "args": [
+        "--out-dir",
+        "conf_pipeline/out/full_v2_prefix",
+        "--contrasts",
+        "--level",
+        "0.95",
+        "--headroom-gap",
+        "0.05",
+        "--headroom-ceiling",
+        "0.9",
+        "--headroom-split",
+        "crossfit",
+        "--require-declared"
+      ],
+      "reads": [
+        "conf_pipeline/out/full_v2_prefix"
+      ],
+      "phase": "run"
+    },
+    {
+      "name": "fixed-scaler diversity",
+      "module": "conf_pipeline.readings_v2",
+      "blocking": false,
+      "args": [
+        "diversity",
+        "--out-dir",
+        "conf_pipeline/out/full_v2_prefix",
+        "--strict"
+      ],
+      "reads": [
         "conf_pipeline/out/full_v2_prefix"
       ],
       "phase": "run"

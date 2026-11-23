@@ -968,7 +968,7 @@ AUDIT: list[dict] = [
              "leaf CF entries, numbered afresh by enumerate at every reclustering (GAP-6).",
      "refs": [_R("birch.py", 390, "if self.n_macro_clusters is not None or self.macro_threshold is not None:"),
               _R("birch.py", 392, "self._clusters = dict(enumerate(features))"),
-              _F("conf_pipeline/spaces.py", 119, '"n_macro_clusters": None, "macro_threshold": None}')]},
+              _F("conf_pipeline/spaces.py", 138, '"n_macro_clusters": None, "macro_threshold": None}')]},
     {"algo": "BIRCH", "aspect": "forgetting/pruning/merging/noise", "basis": "code",
      "text": "No decay, no deletion. Over `max_entries` the tree is rebuilt with a larger threshold; leaf entries "
              "lighter than outlier_fraction x the mean weight are set aside as outliers and re-absorbed when they fit, "

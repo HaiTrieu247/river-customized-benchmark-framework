@@ -877,6 +877,40 @@ def test_prefix_identity_strict_fails_after_writing_its_tables_when_a_pair_parts
     assert _strict(out, capsys, strict=False)[0] == 0
 
 
+def test_prefix_identity_strict_fails_when_two_branches_read_another_s_or_another_scaling(tmp_path, capsys):
+    out = _arms_dir(tmp_path, layout={"k_drift": ("default", "confstream", "frozen_prefix")})
+    rows = list(C.read_jsonl(out / "runs.jsonl"))
+    for r in rows:
+        r.update(s_online=0.5, stream_scaling="none", prefix_scaling="standard",
+                 prefix_scaling_stats={"fitted_on_samples": 1000, "fit_sha": "aaaaaaaaaaaaaaaa"})
+    _write(out / "runs.jsonl", rows)
+    assert _strict(out, capsys) == (0, "prefix identity: 2 of 2 pairs identical through the freeze by pred_sha")
+    t = pd.read_csv(out / "report" / "followup" / "prefix-identity" / "prefix.csv")
+    assert t["s_identical"].all() and t["scaling_identical"].all()
+    frozen = next(i for i, r in enumerate(rows) if r["arm"] == "frozen_prefix" and r["seed"] == 1)
+    rows[frozen]["s_online"] = 0.6
+    _write(out / "runs.jsonl", rows)
+    code, line = _strict(out, capsys)
+    assert code == 1 and line.endswith("; 1 with another s")
+    rows[frozen].update(s_online=0.5, prefix_scaling_stats={"fitted_on_samples": 1000, "fit_sha": "bbbbbbbbbbbbbbbb"})
+    _write(out / "runs.jsonl", rows)
+    code, line = _strict(out, capsys)
+    assert code == 1 and line.endswith("; 1 with another scaling")
+
+
+def test_a_pair_whose_runs_predate_the_scaling_hash_is_reported_unchecked_not_failed(tmp_path, capsys):
+    out = _arms_dir(tmp_path, layout={"k_drift": ("default", "confstream", "frozen_prefix")})
+    rows = list(C.read_jsonl(out / "runs.jsonl"))
+    for r in rows:
+        r.update(s_online=0.5, prefix_scaling="standard", prefix_scaling_stats={"fitted_on_samples": 1000})
+    _write(out / "runs.jsonl", rows)
+    assert _strict(out, capsys)[0] == 0
+    t = pd.read_csv(out / "report" / "followup" / "prefix-identity" / "prefix.csv")
+    assert t["s_identical"].all() and t["scaling_identical"].isna().all()
+    md = (out / "report" / "followup" / "prefix-identity" / "prefix-identity.md").read_text(encoding="utf-8")
+    assert "2 pairs could not be checked for one scaling" in md
+
+
 def test_prefix_identity_strict_fails_on_a_pair_compared_by_its_readings_only_or_not_compared(tmp_path, capsys):
     out = _arms_dir(tmp_path / "a", unlogged=("k_drift", 1, "frozen_prefix"))
     assert _strict(out, capsys) == (1, "prefix identity: 21 of 22 pairs identical through the freeze by pred_sha; "

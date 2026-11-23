@@ -1217,7 +1217,7 @@ def test_contrasts_end_to_end_on_a_split_dir_with_failures_and_coverage(tmp_path
     nmi = t["groups"].query("metric == 'nmi'")
     assert len(nmi)
     paths = report.write_contrasts(out)
-    assert (out / "report" / "contrasts" / "contrasts.md").exists() and len(paths) == 10
+    assert (out / "report" / "contrasts" / "contrasts.md").exists() and len(paths) == 11  # chain.csv too
     assert (out / "report" / "contrasts" / "costs.csv").exists()
 
 

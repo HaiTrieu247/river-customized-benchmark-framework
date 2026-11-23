@@ -1,8 +1,9 @@
 """The search space of every algorithm in the protocol.
 
 The ranges of DenStream, CluStream and RepStream are the ones
-``hpo_pipeline/space.py`` searches, so the two pipelines can be read against
-each other; the other five are new here. Every parameter is explored on its own
+``hpo_pipeline/space.py`` searches (CluStream's ``time_window`` excepted,
+searched here only), so the two pipelines can be read against each other; the
+other five are new here. Every parameter is explored on its own
 scale (see ``benchmark.tuning.space``) and the only data-dependent unit is
 ``s``, the median pairwise distance of the calibration window. Six algorithms
 consume it, each through one distance parameter of kind ``scaled``: DenStream's
@@ -16,6 +17,22 @@ different scales or far from the origin (covtype, INSECTS raw): no single
 N(mu, sigma) covers them, and the protocol does not rescale. The rest carry no
 distance in their parameters: HPStream normalises internally and RepStream's
 ``alpha`` scales a representative's own local density.
+
+Every implementation that forgets searches one forgetting parameter:
+DenStream's and HPStream's ``decaying_factor``, DBSTREAM's and SOStream's
+``fading_factor`` (the same decay, 2^(-lambda * samples), so the same range),
+RepStream's ``decay_rate``, STREAMKMeans' ``halflife`` and CluStream's
+``time_window`` (when a point needs a new micro-cluster, one whose relevance
+stamp is older than the window is deleted to make room), from a tenth of
+River's 1000 (one window) up to it. Above it a model with many micro-clusters
+finds none old enough to delete and merges the closest pair on almost every
+point, an order of magnitude slower (800 micro-clusters, 20 000 points of
+Covertype: 56 s at 1000, 1013 s at 10 000), while a model renewed every window
+behaves alike at any value from 1000 up through its first window, which deletes
+nothing. The side that forgets faster, the one drift calls for, is searched in
+full. BIRCH does not forget. The other settings of a forgetting
+mechanism (SOStream's ``fade_threshold`` and ``fading_interval``, the
+``stream_speed`` of three of them) stay pinned.
 
 ``n_samples_init`` (and STREAMKMeans' ``chunk_size``) is capped at the window
 size, for the start (``start_params``) and for every child the ensemble draws
@@ -51,6 +68,7 @@ SPACES: dict[str, ParamSpace] = {
             Param("max_micro_clusters", "log_int", 25, 800),
             Param("micro_cluster_r_factor", "choice", values=(1, 2, 4, 8)),
             Param("sigma", "scaled", 0.01, 1.0),
+            Param("time_window", "log_int", 100, 1_000),
         ),
         fixed={"time_gap": 100},
     ),
@@ -101,8 +119,9 @@ SPACES: dict[str, ParamSpace] = {
             Param("alpha", "lin", 0.01, 0.5),
             Param("min_pts", "log_int", 2, 10),
             Param("merge_threshold", "scaled", 0.05, 2.0),
+            Param("fading_factor", "log", 0.001, 0.1),
         ),
-        fixed={"fading_factor": 0.1, "fade_threshold": 0.1, "fading_interval": 100, "stream_speed": 1},
+        fixed={"fade_threshold": 0.1, "fading_interval": 100, "stream_speed": 1},
     ),
     # Phase 3 stays OFF: with n_macro_clusters set River re-runs agglomerative
     # clustering on every predict_one (learn_one invalidates the cache), which is

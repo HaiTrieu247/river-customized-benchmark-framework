@@ -99,7 +99,7 @@
   },
   "declared_analysis": {
     "file": "conf_pipeline/campaigns/declared_v2.json",
-    "sha256": "482c310b7f71050408011710abf1cc3b614bed98e929b3693b21cf601d2cc105"
+    "sha256": "1ea2460333a08505b35f8611684a9cf1c77e458ddd4d05a14d66555badb1a4e5"
   },
   "closed_conditions": {
     "two_machines": {

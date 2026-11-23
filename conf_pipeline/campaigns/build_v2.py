@@ -35,12 +35,16 @@ REAL_TWINS = list(C.UNSCALED_TWIN_FOLDS_V2)
 SYNTH = list(C.SYNTH_FOLDS)
 SYNTH_TWINS = list(C.SCALED_TWIN_FOLDS)
 MAIN_ARMS = ["default", "scaled_default", "confstream", "frozen_prefix"]
-E3_ARMS = ["frozen_prefix", "frozen_reinit", "frozen_ensemble", "portfolio_renewal", "random_after_prefix",
-           "confstream", "frozen_prefix_matched"]
+E3_ARMS = ["frozen_prefix", "frozen_reinit", "frozen_ensemble", "portfolio_renewal", "clone_after_prefix",
+           "random_after_prefix", "confstream", "frozen_prefix_matched"]
 #: The factorial's arms on every stream of its design, and the mechanism branches (those of ``E3_ARMS``, the keys
 #: of ``_common.BRANCH_ARMS``) it runs on a part of the design besides (``e8_mechanism_folds``).
 E8_BASE_ARMS = ["default", "confstream", "frozen_prefix"]
-E8_BRANCH_ARMS = ["frozen_ensemble", "portfolio_renewal", "random_after_prefix"]
+E8_BRANCH_ARMS = ["frozen_ensemble", "portfolio_renewal", "clone_after_prefix", "random_after_prefix"]
+#: The mechanism branches full_v2_prefix runs beside the main arms: the renewal contrasts under a scaler fitted on
+#: the first window and then held fixed, where a stored summary keeps its meaning (GPT-feedback-2, 2.1). Parent-clone
+#: renewal is not among them (2.2): T - ZPR is read under the rolling scaler and on the designed streams only.
+FIXED_SCALER_BRANCH_ARMS = ["frozen_reinit", "frozen_ensemble", "portfolio_renewal"]
 
 PROTOCOL = {
     "seed_policy": "split", "model_seed": 201, "fixed_model_seeds": [201], "data_seed": "per_run",
@@ -187,10 +191,13 @@ DECLARED = {
                      "replicates.level", "informative_source", "headroom.gap", "headroom.ceiling", "headroom.split",
                      "static_reference.block_windows", "static_reference.min_blocks_per_half", "heldout_choice",
                      "axis_rule"],
+    # the second contrast is continued tuning minus parent-clone renewal (plan 7): configuration perturbation with the
+    # replacement rule held fixed; it replaced continued minus portfolio renewal, which carried the difference of
+    # replacement rule
     "families": [
         {"name": "real", "campaign": "e3_mechanism_v2", "group": "real", "unit": "block", "metric": "ari",
          "alternative": "two-sided", "alpha": 0.05,
-         "contrasts": [["confstream", "frozen_prefix"], ["confstream", "portfolio_renewal"],
+         "contrasts": [["confstream", "frozen_prefix"], ["confstream", "clone_after_prefix"],
                        ["frozen_ensemble", "frozen_prefix"]]},
     ],
     # absolute: in tail ARI; relative: on the scale of a source block (analysis_support.block_scales under
@@ -438,10 +445,16 @@ def campaigns() -> dict[str, dict]:
         protocol={"shadow_size": 10, "snapshot_eval": True}, reference=REFERENCE)
     out["e3_mechanism_v2"] = _campaign(
         "e3_mechanism_v2", "Review point 3: parameter change, renewal and continued selection, branched from one "
-        "prefix, under the v2 protocol and seeds.", REAL, SYNTH, E3_ARMS)
+        "prefix, under the v2 protocol and seeds; parent-clone renewal (clone_after_prefix) holds the tuner's renewal "
+        "and replacement rule and copies its parents' configurations, so that continued tuning minus it reads "
+        "configuration perturbation alone.", REAL, SYNTH, E3_ARMS)
     out["full_v2_prefix"] = _campaign(
         "full_v2_prefix", "Review point 4: the real streams standardised with the first window's statistics, then "
-        "held fixed, beside full_v2 (rolling) and its *_raw twins (none).", REAL, [], MAIN_ARMS,
+        "held fixed, beside full_v2 (rolling) and its *_raw twins (none); with the main arms, the three mechanism "
+        "branches of build_v2.FIXED_SCALER_BRANCH_ARMS, so that renewal is also read where a stored summary keeps its "
+        "meaning. Parent-clone renewal is not run here: continued tuning minus it is read under the rolling scaler "
+        "only. The contrasts, the prefix identity (with s and the fitted scaling) and the diversity reading are those "
+        "of e3_mechanism_v2 (CONTRAST_CAMPAIGNS).", REAL, [], [*MAIN_ARMS, *FIXED_SCALER_BRANCH_ARMS],
         protocol={"stream_scaling": "none", "prefix_scaling": "standard"})
     out["signals_v2"] = _campaign(
         "signals_v2", "Review point 4: label-free selection criteria other than the silhouette, on the real streams; "
@@ -477,7 +490,7 @@ def campaigns() -> dict[str, dict]:
         groups=[{"name": "other_streams_three_arms", "algos": ALGOS,
                  "folds": [f for f in e8_folds() if f not in mechanism], "tuner_seeds": SYNTH_SEEDS,
                  "arms": list(E8_BASE_ARMS)},
-                {"name": "mechanism_streams_six_arms", "algos": ALGOS, "folds": mechanism,
+                {"name": "mechanism_streams_seven_arms", "algos": ALGOS, "folds": mechanism,
                  "tuner_seeds": SYNTH_SEEDS}])
     budget_arms = ["confstream", "frozen_prefix", "frozen_prefix_matched"]
     out["budgets_v2"] = _campaign(
@@ -677,7 +690,9 @@ NO_MINIATURE = ("full_v2_repeat", "timeout_probe_v2", "headroom_probe_v2")
 #: contrasts (``report --contrasts``) and checks the prefix their branches share (``prefix_identity_step``), each once
 #: on the miniature before the lock (``preflight <name> contrasts``, ``preflight <name> prefix identity``) and once on
 #: the runs (``<name> contrasts``, ``<name> prefix identity``). full_v2's contrasts are read on its runs only.
-CONTRAST_CAMPAIGNS = {"e3_mechanism_v2": "e3", "e8_factorial": "e8"}
+#: full_v2_prefix joins them with the three branches it runs under the fixed scaler; its diversity reading
+#: (``diversity_step``) runs with the other two.
+CONTRAST_CAMPAIGNS = {"e3_mechanism_v2": "e3", "e8_factorial": "e8", "full_v2_prefix": "fixed-scaler"}
 #: The tuner seeds of a preflight miniature: one, except for the campaigns of ``CONTRAST_CAMPAIGNS``, whose
 #: contrast report splits the replicates of a cell into two halves (filter / read) under the declared
 #: ``headroom.split``: with one seed there is nothing to read, so their miniatures run two. lam_v2's miniature runs
@@ -693,6 +708,9 @@ PREFLIGHT_FOLDS = ("covtype", "covtype_raw", "scale_drift", "scale_drift_std")
 #: miniature runs a same-identity variant whose design is one of them (``preflight_override``), so that the trial of
 #: the reading of the variants beside their designs has pairs.
 PREFLIGHT_FOLDS_E3 = (*PREFLIGHT_FOLDS, "k_drift")
+#: full_v2_prefix's miniature: one real stream of each of three source blocks, for the interval over blocks of its
+#: contrast report (the real streams alone are read there, so PREFLIGHT_FOLDS would leave one).
+PREFLIGHT_FOLDS_FIXED_SCALER = ("covtype", "electricity", "rialto")
 #: The ensemble budget of budgets_v2's miniature: smaller than the preflight protocol's, which e3_mechanism_v2's
 #: miniature runs, so that the trial of the quality-cost reading reads a budget beside that miniature as its
 #: reference.
@@ -715,7 +733,8 @@ def preflight_override(name: str, cfg: dict) -> dict:
         difficulty = mechanism[0].split("_")[3]          # fd_<type>_<mechanism>_<difficulty>_<timing>
         folds = [*mechanism[:2], f"fd_stationary_{difficulty}"]
     else:
-        wanted = PREFLIGHT_FOLDS_E3 if name in ("e3_mechanism_v2", "budgets_v2") else PREFLIGHT_FOLDS
+        wanted = (PREFLIGHT_FOLDS_E3 if name in ("e3_mechanism_v2", "budgets_v2")
+                  else PREFLIGHT_FOLDS_FIXED_SCALER if name == "full_v2_prefix" else PREFLIGHT_FOLDS)
         folds = [f for f in cfg["folds"] if f in wanted] or cfg["folds"][:2]
     algos = list(dict.fromkeys(a for g in cfg["groups"] for a in g["algos"]))
     over = {"name": f"preflight_{name}", "out_dir": f"{OUT}/_preflight/{name}", "folds": folds,
@@ -859,6 +878,17 @@ def prefix_identity_step(name: str, root: str = OUT) -> dict:
     return {"name": f"{'preflight ' if trial else ''}{CONTRAST_CAMPAIGNS[name]} prefix identity",
             "module": "conf_pipeline.followup", **({} if trial else {"blocking": False}),
             "args": ["prefix-identity", "--out-dir", d, "--strict"], "reads": [d]}
+
+
+def diversity_step(name: str, root: str = OUT) -> dict:
+    """``readings_v2 diversity --strict`` on the dir under ``root`` of campaign ``name``, one of ``CONTRAST_CAMPAIGNS``:
+    the configurations each procedure holds and admits after the freeze, from the member logs; exit 1 when no ok run
+    has a member log. On the campaign's dir (``OUT``) a reading of the run phase, not blocking; on its miniature's
+    (``{OUT}/_preflight``) the trial of that reading before the lock, blocking, with the same arguments but the dir."""
+    d, trial = f"{root}/{name}", root != OUT
+    return {"name": f"{'preflight ' if trial else ''}{CONTRAST_CAMPAIGNS[name]} diversity",
+            "module": "conf_pipeline.readings_v2", **({} if trial else {"blocking": False}),
+            "args": ["diversity", "--out-dir", d, "--strict"], "reads": [d]}
 
 
 def factor_effects_step(root: str = OUT) -> dict:
@@ -1012,6 +1042,8 @@ def plan() -> dict:
         if name in CONTRAST_CAMPAIGNS:
             # blocking: the check of the prefix the branches share, under --strict, as the run phase reads the dir
             steps.append(prefix_identity_step(name, f"{OUT}/_preflight"))
+            # blocking: the diversity reading of the run phase on this miniature
+            steps.append(diversity_step(name, f"{OUT}/_preflight"))
     # blocking, before the lock: the k-means reference of every real stream under the protocol's h, cap and
     # scaling, written where robustness and the declared reading of the sources look. The file is not a
     # campaign result (campaign.guard_out_dir does not count it), so full_v2's campaign still starts in this dir.
@@ -1131,12 +1163,14 @@ def plan() -> dict:
     # waits for it
     steps.append(prefix_identity_step("e3_mechanism_v2"))
     steps += declared_readings("e3_mechanism_v2")
+    steps.append(diversity_step("e3_mechanism_v2"))
     steps.append({"name": "e8_factorial runs", "campaign": cfg("e8_factorial"), "stage": "runs"})
     steps.append(prefix_identity_step("e8_factorial"))
     steps.append(factor_effects_step())
     # each same-identity variant beside its design, which e3_mechanism_v2 ran above on the same realisations
     steps.append(same_identity_step())
     steps += declared_readings("e8_factorial")
+    steps.append(diversity_step("e8_factorial"))
     for k in FREEZE_POINTS:
         folds = freeze_folds(k)
         steps.append({"name": f"freeze_v2 k{k}", "campaign": cfg("freeze_v2"), "stage": "runs",
@@ -1160,9 +1194,14 @@ def plan() -> dict:
              ["criterion", "--silhouette", full, "--signals", f"{OUT}/signals_v2"]),
             *((v, f"{v} beside {b}", f"{OUT}/{b}", variant_args(v)) for v, (b, _) in VARIANT_CAMPAIGNS.items())):
         steps.append({"name": f"{name} runs", "campaign": cfg(name), "stage": "runs"})
+        if name in CONTRAST_CAMPAIGNS:
+            # full_v2_prefix: the branches must share their prefix, s and fitted scaling before any contrast is read
+            steps.append(prefix_identity_step(name))
         steps.append({"name": reading, "module": "conf_pipeline.readings_v2", "blocking": False, "args": args,
                       "reads": [base, f"{OUT}/{name}"]})
         steps += declared_readings(name)
+        if name in CONTRAST_CAMPAIGNS:
+            steps.append(diversity_step(name))
         if name == "lam_v2":
             steps.append(lam_factors_step())
         if name == "inherit_v2":

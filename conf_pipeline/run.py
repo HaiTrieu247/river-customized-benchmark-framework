@@ -11,6 +11,7 @@ scored window and one ``kind == "run"`` summary row at the end.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import subprocess
 import sys
@@ -943,9 +944,18 @@ class PrefixStandardised:
         for x, y in chain(head, it):
             yield self.transform(x), y
 
+    def fit_sha(self) -> str | None:
+        """A hash of the statistics fitted on the first window (feature -> mean, scale): two runs with the same hash
+        read the same transformation. None before the stream is read."""
+        if self.mean is None:
+            return None
+        blob = json.dumps({"mean": self.mean, "scale": self.scale}, sort_keys=True)
+        return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
+
     def summary(self) -> dict:
         return {"fitted_on_samples": self.h, "n_features": len(self.mean or {}),
-                "n_constant_features": int(self.n_constant), "n_passthrough_values": int(self.n_passthrough)}
+                "n_constant_features": int(self.n_constant), "n_passthrough_values": int(self.n_passthrough),
+                "fit_sha": self.fit_sha()}
 
 
 def _counts(values) -> dict:

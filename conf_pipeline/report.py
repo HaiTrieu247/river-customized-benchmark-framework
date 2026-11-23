@@ -23,8 +23,9 @@ Tables (each a function, each written as a CSV and a section of ``report.md``):
 ``--contrasts`` writes the mechanism campaign's paired contrasts instead (``CONTRASTS``: E1
 ``scaled_default-default`` and ``confstream-scaled_default``, E2 ``frozen_reinit-frozen_prefix`` and
 ``confstream-frozen_reinit``, E5 ``confstream-random_online``; the E3 branches, where a dir holds them:
-``frozen_ensemble``, ``portfolio_renewal``, ``random_after_prefix`` and ``confstream`` each against
-``frozen_prefix``, ``portfolio_renewal-frozen_ensemble``, ``confstream-portfolio_renewal`` and
+``frozen_ensemble``, ``portfolio_renewal``, ``clone_after_prefix``, ``random_after_prefix`` and ``confstream``
+each against ``frozen_prefix``, ``portfolio_renewal-frozen_ensemble``, ``confstream-portfolio_renewal``,
+``clone_after_prefix-portfolio_renewal``, ``confstream-clone_after_prefix`` and
 ``confstream-random_after_prefix``, and at equal budget each continuous procedure against
 ``frozen_prefix_matched`` and ``frozen_prefix_matched-frozen_prefix``, each with its post-freeze cost in
 ``costs.csv``), on common tail windows, source block as
@@ -1505,12 +1506,22 @@ CONTRASTS: tuple[tuple[str, str, str], ...] = (
     # numbering these are E3; the labels above keep the campaign's own numbering.
     ("frozen_ensemble", "frozen_prefix", "branch: continued selection among the kept portfolio, no new model"),
     ("portfolio_renewal", "frozen_ensemble", "branch: renewing the portfolio's models, its configurations fixed"),
-    ("confstream", "portfolio_renewal", "branch: changing configurations beyond renewing the portfolio"),
+    ("confstream", "portfolio_renewal", "branch: changing configurations beyond renewing the portfolio (with the "
+                                        "difference of replacement rule; the chain reads it as the two links "
+                                        "through clone_after_prefix)"),
+    ("clone_after_prefix", "portfolio_renewal", "branch: the renewal-policy transition: the tuner's renewal (a parent "
+                                                "drawn by roulette, a fresh model of its configuration replacing any "
+                                                "member but the best) against renewing the kept portfolio in "
+                                                "rotation, each fresh model meeting its own configuration's"),
+    ("confstream", "clone_after_prefix", "branch: configuration perturbation under parent-clone renewal: the "
+                                         "tuner's children against exact copies of their parents' configurations, "
+                                         "same parent draw, schedule and replacement rule"),
     ("confstream", "random_after_prefix", "branch: evolutionary against uniform children from the same state "
                                           "(same schedule; not a matched-compute comparison)"),
     ("portfolio_renewal", "frozen_prefix", "branch: renewing the kept portfolio against the frozen single model"),
     ("random_after_prefix", "frozen_prefix", "branch: uniform search from the same state against the frozen single "
                                              "model"),
+    ("clone_after_prefix", "frozen_prefix", "branch: parent-clone renewal against the frozen single model"),
     ("confstream", "frozen_prefix", "branch: evolutionary search after the freeze against the frozen single model"),
     # Equal budget (C.MATCHED_ARMS): the frozen single model tuned before the freeze with the models confstream
     # evaluates over the whole stream, so both sides evaluate as many models in all.
@@ -1520,6 +1531,8 @@ CONTRASTS: tuple[tuple[str, str, str], ...] = (
                                                      "the same budget spent before the freeze"),
     ("portfolio_renewal", "frozen_prefix_matched", "equal budget: renewing the kept portfolio against the same "
                                                    "budget spent before the freeze"),
+    ("clone_after_prefix", "frozen_prefix_matched", "equal budget: parent-clone renewal against the same budget "
+                                                    "spent before the freeze"),
     ("frozen_ensemble", "frozen_prefix_matched", "equal budget: selection among the kept portfolio against the same "
                                                  "budget spent before the freeze"),
     ("frozen_prefix_matched", "frozen_prefix", "the frozen single model with confstream's budget spent before the "
@@ -1534,6 +1547,127 @@ def ceiling_arms(present) -> list[str]:
     ``report --contrasts`` and ``readings_declared headroom-probe`` both take their arms from here."""
     have = set(present)
     return sorted({x for a, b, _ in CONTRASTS if a in have and b in have for x in (a, b)})
+
+
+#: The chains the mechanism contrasts are read along (``chain.csv`` of ``report --contrasts``): each adds one
+#: ingredient per link, from prefix tuning to continued tuning. ``main``: continued selection (kept ensemble),
+#: portfolio renewal, the renewal-policy transition (parent-clone renewal) and configuration perturbation under
+#: parent-clone renewal; ``single_configuration``: renewal of the one selected configuration, then every other
+#: configuration under the tuner's replacement rule. A dir that lacks an arm between the two ends reads the chain
+#: without it (full_v2_prefix runs no parent-clone renewal).
+CHAINS: dict[str, tuple[str, ...]] = {
+    "main": ("frozen_prefix", "frozen_ensemble", "portfolio_renewal", "clone_after_prefix", "confstream"),
+    "single_configuration": ("frozen_prefix", "frozen_reinit", "confstream"),
+}
+CHAIN_COLS = ["chain", "arms", "metric", "subset", "group", "term", "contrast", "delta", "ci_low", "ci_high",
+              "n_blocks", "n_cells"]
+#: ``model_seed`` of a run without one, while the arms' windows are matched (a null key matches nothing reliably).
+_NO_MODEL_SEED = -1
+
+
+def chain_arms(chain: str, present) -> list[str]:
+    """The arms of ``CHAINS[chain]`` that ``present`` holds, in the chain's order, when both ends are among them and
+    at least one arm between (without one the chain is the anchor contrast alone); else []."""
+    have = set(present)
+    arms = [a for a in CHAINS[chain] if a in have]
+    first, last = CHAINS[chain][0], CHAINS[chain][-1]
+    return arms if len(arms) >= 3 and arms[0] == first and arms[-1] == last else []
+
+
+def chain_pairs(tw: pd.DataFrame, arms: list[str], metric: str) -> dict[str, pd.DataFrame]:
+    """Per link of ``arms`` (each arm minus the one before it, keyed ``"<a>-<b>"``) and for the anchor (last minus
+    first): rows shaped as ``analysis_support.paired_contrast``'s (``algo, fold, group, block, replicate,
+    model_seed, delta, n_common``), every replicate read on the windows that EVERY arm of the chain scores for it,
+    so that on each replicate the links sum to the anchor. A replicate one arm lacks is in no row."""
+    from . import analysis_support as AS
+
+    key = ["algo", "fold", "replicate", "model_seed"]
+    per = {}
+    for a in arms:
+        w = AS.arm_windows(tw, a, metric)
+        per[a] = w.assign(model_seed=w["model_seed"].astype(object).where(w["model_seed"].notna(), _NO_MODEL_SEED))
+    common = None
+    for a in arms:
+        k = per[a][[*key, "window"]]
+        common = k if common is None else common.merge(k, on=[*key, "window"])
+    n_common = common.groupby(key).size().rename("n_common")
+    means = {a: per[a].merge(common, on=[*key, "window"]).groupby(key)["value"].mean() for a in arms}
+    out = {}
+    for a, b in [*((hi, lo) for lo, hi in zip(arms, arms[1:])), (arms[-1], arms[0])]:
+        d = (means[a] - means[b]).rename("delta").to_frame().join(n_common).reset_index()
+        gb = [AS._group_block(f) for f in d["fold"]]
+        d["group"], d["block"] = [g for g, _ in gb], [blk for _, blk in gb]
+        d["model_seed"] = d["model_seed"].where(d["model_seed"] != _NO_MODEL_SEED, None)
+        out[f"{a}-{b}"] = d
+    return out
+
+
+def chain_table(filled_tw: pd.DataFrame, readings, split, threshold: float, n_boot: int, boot_seed: int,
+                level: float) -> pd.DataFrame:
+    """Per chain of ``CHAINS`` the dir holds (``chain_arms``), metric and subset, per stream group (and ``all``):
+
+    - ``link``: each arm minus the one before it, on the windows all arms of the chain score (``chain_pairs``);
+    - ``chain_anchor``: last minus first on those windows, which the links sum to;
+    - ``pairwise_anchor``: last minus first as the contrast table reads it (``paired_contrast``: the windows the
+      two score);
+    - ``residual``: pairwise minus chain anchor: what the windows and replicates an arm of the chain lacks move.
+
+    Every term is aggregated by ``aggregate_contrast`` (its ``group`` rows: cells, algorithms within a source
+    block, blocks), so ``delta`` is on the scale of the contrast table's ``delta_block_mean``. Subsets: ``all``,
+    and ``headroom`` when the headroom rule let cells in (``readings``, as ``contrast_tables`` builds them): each
+    filtering half's cells read on the other half's windows; under ``crossfit`` each direction aggregated apart
+    and the two averaged (``crossfit_groups``), otherwise the readings pooled, as for the contrasts."""
+    from . import analysis_support as AS
+
+    rows = []
+    present = set(filled_tw["arm"]) if len(filled_tw) else set()
+    for chain in CHAINS:
+        arms = chain_arms(chain, present)
+        if not arms:
+            continue
+        anchor = f"{arms[-1]}-{arms[0]}"
+        for metric, col in AS.METRICS.items():
+            if col not in filled_tw or filled_tw[col].notna().sum() == 0:
+                continue
+            subsets = [("all", [("all", filled_tw, None)])]
+            if any(ok for _, _, ok in readings):
+                subsets.append((HEADROOM_SUBSET, list(readings)))
+            for subset, parts in subsets:
+                terms: dict[str, list[pd.DataFrame]] = {}
+                for _, read_tw, ok in parts:
+                    found = chain_pairs(read_tw, arms, col)
+                    found["pairwise"] = AS.paired_contrast(read_tw, arms[-1], arms[0], col)
+                    for term, q in found.items():
+                        if ok is not None:
+                            q = q[[(al, f) in ok for al, f in zip(q["algo"], q["fold"])]]
+                        terms.setdefault(term, []).append(q)
+                got = {}
+                for term, qs in terms.items():
+                    if subset == HEADROOM_SUBSET and split == "crossfit":
+                        both = {name: AS.aggregate_contrast(q, threshold, n_boot, boot_seed, level)
+                                for (name, _, _), q in zip(parts, qs)}
+                        g = AS.crossfit_groups(both, n_boot, boot_seed)
+                    else:
+                        g = AS.aggregate_contrast(pd.concat(qs, ignore_index=True), threshold, n_boot, boot_seed,
+                                                  level)["groups"]
+                    got[term] = g[g["level"] == "group"].set_index("unit") if len(g) else pd.DataFrame()
+                base = {"chain": chain, "arms": ",".join(arms), "metric": metric, "subset": subset}
+                for term, g in got.items():
+                    kind = ("pairwise_anchor" if term == "pairwise" else "chain_anchor" if term == anchor
+                            else "link")
+                    for unit, r in g.iterrows():
+                        rows.append({**base, "group": unit, "term": kind,
+                                     "contrast": anchor if term == "pairwise" else term,
+                                     "delta": r["delta_block_mean"], "ci_low": r.get("ci_low"),
+                                     "ci_high": r.get("ci_high"), "n_blocks": r.get("n_blocks"),
+                                     "n_cells": r.get("n_cells")})
+                pw, ca = got.get("pairwise", pd.DataFrame()), got.get(anchor, pd.DataFrame())
+                for unit in [u for u in pw.index if u in ca.index]:
+                    rows.append({**base, "group": unit, "term": "residual", "contrast": anchor,
+                                 "delta": pw.at[unit, "delta_block_mean"] - ca.at[unit, "delta_block_mean"],
+                                 "ci_low": None, "ci_high": None, "n_blocks": pw.at[unit, "n_blocks"],
+                                 "n_cells": pw.at[unit, "n_cells"] if "n_cells" in pw else None})
+    return pd.DataFrame(rows, columns=CHAIN_COLS)
 
 
 COST_COLS = ["contrast", "group", "n_cells", "post_freeze_s_a", "post_freeze_s_b", "cost_ratio_median",
@@ -1664,7 +1798,9 @@ def contrast_tables(out_dir: Path, threshold: float = C.MIN_CEILING_GAIN, n_boot
     in or out, ``headroom`` counts the cells per stream group. The ceiling is checked over ``ceiling_arms``.
 
     ``folds`` (``--folds``, checked by ``read_folds``): every table is built on those streams only, the coverage
-    and the costs too; every stream of the dir when None."""
+    and the costs too; every stream of the dir when None.
+
+    ``chain``: the contrasts read along ``CHAINS`` (``chain_table``)."""
     from . import analysis_support as AS
 
     folds = read_folds(out_dir, folds)
@@ -1742,6 +1878,7 @@ def contrast_tables(out_dir: Path, threshold: float = C.MIN_CEILING_GAIN, n_boot
                 mean = AS.crossfit_groups(both_ways, n_boot, boot_seed)
                 if len(mean):
                     groups.append(mean.assign(contrast=f"{a}-{b}", metric=metric, subset=HEADROOM_SUBSET, question=what))
+    chain = chain_table(filled_tw, readings, split, threshold, n_boot, boot_seed, level)
     cat = lambda xs: pd.concat(xs, ignore_index=True) if xs else pd.DataFrame()  # noqa: E731
     expected = None
     camp = Path(out_dir) / "campaign" / "manifest.json"
@@ -1780,7 +1917,8 @@ def contrast_tables(out_dir: Path, threshold: float = C.MIN_CEILING_GAIN, n_boot
     head_summary = pd.DataFrame(summary, columns=HEADROOM_SUMMARY_COLS)
     head_summary.attrs["ceiling_arms"] = arms          # for contrasts.md; not a column of headroom.csv
     return {"pairs": cat(pairs), "cells": cat(cells), "algo_blocks": cat(algo_blocks), "blocks": cat(blocks),
-            "groups": cat(groups), "point_support": pd.DataFrame(support, columns=POINT_SUPPORT_COLS),
+            "groups": cat(groups), "chain": chain,
+            "point_support": pd.DataFrame(support, columns=POINT_SUPPORT_COLS),
             "costs": contrast_costs(out_dir, folds),
             "coverage": AS.coverage(runs, tw, expected),
             "filled": pd.DataFrame({"algo": filled, "scaled_default_read_from": "default"}),
@@ -2084,6 +2222,18 @@ def write_contrasts(out_dir: Path, rep_dir: Path | None = None, threshold: float
         if len(supp):
             lines += ["Supplementary, windows with verified identical point support only (the rest left out; "
                       "coverage above):", "", _md_table(supp, cols, 4), ""]
+    ch = t["chain"]
+    if len(ch):
+        lines += ["## Chains", "",
+                  "Each chain adds one ingredient per link, from prefix tuning to continued tuning (`CHAINS`). The "
+                  "links are read on the windows every procedure of the chain scores, replicate by replicate, so "
+                  "they sum to the chain anchor (last minus first on those windows). The pairwise anchor is the same "
+                  "difference as the contrast above reads it, on the windows the two procedures score; the residual "
+                  "(pairwise minus chain anchor) is what the windows and replicates a procedure of the chain lacks "
+                  "move. The links are not an additive causal decomposition: another order of the ingredients would "
+                  "give each another share. Per link: `chain.csv`.", "",
+                  _md_table(ch[(ch["term"] != "link") & (ch["metric"] == "ari")],
+                            ["chain", "subset", "group", "term", "delta", "n_blocks", "n_cells"], 4), ""]
     lines += ["## Coverage per arm", "", *left_out_lines(out_dir, folds),
               "Three member-window rates are kept apart, because a member can fail more than one way at once: "
               "`share_partition_*`, the sequential partition without a silhouette whatever the caps did (over "

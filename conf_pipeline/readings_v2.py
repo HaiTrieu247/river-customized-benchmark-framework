@@ -12,6 +12,7 @@
         --differs-in pins
     python -m conf_pipeline.readings_v2 same-identity --variants .../e8_factorial --designs .../e3_mechanism_v2
     python -m conf_pipeline.readings_v2 inheritance --dir .../inherit [--base .../fresh] [--strict]
+    python -m conf_pipeline.readings_v2 diversity --out-dir conf_pipeline/out/e3_mechanism_v2 [--strict]
 
 Each writes CSV tables and a short markdown under ``<out-dir>/report/readings_v2/<name>/`` and reads only
 ``runs.jsonl``, ``windows.jsonl`` and the member and shadow logs. The functions take data frames, so the
@@ -37,10 +38,14 @@ tests state each rule on a table small enough to check by hand.
 - ``same-identity``: each same-identity variant of one dir beside its design's runs in another, with the same
   algorithm, arm and seeds, and whether the two runs made the same predictions; a sensitivity reading of the
   labelling, outside the declared families.
+- ``diversity``: per run of a dir, from its member log, how many distinct configurations its active set holds and
+  how many admitted challengers bring a configuration the set did not hold, on the evaluation windows.
 """
 from __future__ import annotations
 
 import argparse
+import os
+from multiprocessing import Pool
 from pathlib import Path
 
 import numpy as np
@@ -1328,6 +1333,142 @@ def _markdown(df: pd.DataFrame) -> str:
     return "\n".join([head, rule, *("| " + " | ".join(cell(v) for v in row) + " |" for row in df.itertuples(index=False))])
 
 
+# --- configuration diversity of the mechanism procedures --------------------------------------------------
+
+DIVERSITY_STATS: tuple[str, ...] = ("unique_active_mean", "unique_active_last", "admitted_duplicate_rate",
+                                    "admitted_novel_rate")
+DIVERSITY_COUNTS: tuple[str, ...] = ("n_windows", "n_challengers", "n_admitted", "n_admitted_duplicate",
+                                     "n_admitted_novel", "n_unresolved")
+DIVERSITY_RUN_COLS = ["algo", "fold", "group", "arm", "seed", "model_seed", "from_window", *DIVERSITY_COUNTS,
+                      *DIVERSITY_STATS]
+
+
+def canonical_params(params) -> tuple:
+    """A constructor configuration as the key two configurations are compared by: its items sorted by name; a float
+    written with 12 significant digits, an integer-valued one as the integer; an int, a bool, a string or None as it
+    is. Two children whose draws differ but resolve to the same constructor arguments (a rounded integer, the same
+    categorical value) are one configuration; ``u`` is never compared."""
+    def one(v):
+        if v is None or isinstance(v, (bool, str)):
+            return v
+        if isinstance(v, (int, np.integer)):
+            return int(v)
+        if isinstance(v, (float, np.floating)):
+            f = float(v)
+            return int(f) if f.is_integer() else float(f"{f:.12g}")
+        return repr(v)
+
+    return tuple(sorted((str(k), one(v)) for k, v in (params or {}).items()))
+
+
+def run_diversity(rows: list[dict], from_window: int) -> dict:
+    """One run's member-log rows (one per member and window; ``is_test`` true for a challenger scored on the
+    window), on the windows >= ``from_window``:
+
+    - ``unique_active_mean`` / ``unique_active_last``: the distinct configurations (``canonical_params``) among
+      the window's active members, averaged over the windows / on the last one;
+    - ``n_challengers``: the challengers scored on such a window whose fate the log shows (it has the next
+      window); ``n_unresolved``: those of a window without a next one;
+    - ``n_admitted``: the challengers active on the next window (accepted or filled); ``n_admitted_duplicate``:
+      those whose configuration an active member of the window they were challenged on held (so a parent replaced
+      on that same window still makes its clone a duplicate); ``n_admitted_novel``: the others;
+    - ``admitted_duplicate_rate`` / ``admitted_novel_rate``: per challenger, None without one."""
+    by_w: dict[int, dict[str, list]] = {}
+    for r in rows:
+        w = r.get("window")
+        if w is None or int(w) < from_window:
+            continue
+        by_w.setdefault(int(w), {"active": [], "test": []})["test" if r.get("is_test") else "active"].append(r)
+    windows = sorted(by_w)
+    uniq = [len({canonical_params(r.get("params")) for r in by_w[w]["active"]}) for w in windows]
+    n_ch = n_adm = n_dup = n_unres = 0
+    for w in windows:
+        nxt = by_w.get(w + 1)
+        held = {canonical_params(r.get("params")) for r in by_w[w]["active"]}
+        later = {r.get("member_id") for r in nxt["active"]} if nxt is not None else set()
+        for r in by_w[w]["test"]:
+            if nxt is None:
+                n_unres += 1
+                continue
+            n_ch += 1
+            if r.get("member_id") in later:
+                n_adm += 1
+                n_dup += canonical_params(r.get("params")) in held
+    rate = lambda n: n / n_ch if n_ch else None  # noqa: E731
+    return {"from_window": from_window, "n_windows": len(windows),
+            "unique_active_mean": float(np.mean(uniq)) if uniq else None,
+            "unique_active_last": uniq[-1] if uniq else None, "n_challengers": n_ch, "n_admitted": n_adm,
+            "n_admitted_duplicate": n_dup, "n_admitted_novel": n_adm - n_dup, "n_unresolved": n_unres,
+            "admitted_duplicate_rate": rate(n_dup), "admitted_novel_rate": rate(n_adm - n_dup)}
+
+
+def _diversity_of_file(task) -> dict | None:
+    path, from_window = task
+    rows = list(C.read_jsonl(Path(path)))
+    if not rows:
+        return None
+    first = rows[0]
+    return {**{k: first.get(k) for k in ("algo", "fold", "arm", "seed", "model_seed")},
+            **run_diversity(rows, from_window)}
+
+
+def _group_of(fold) -> str:
+    try:
+        return C.stream_group(fold)
+    except ValueError:
+        return "other"
+
+
+def diversity_tables(out_dir: Path, workers: int | None = None) -> dict[str, pd.DataFrame]:
+    """``runs``: ``run_diversity`` of every ok run of ``out_dir`` with a member log, from its ``tail_from`` (the
+    protocol's evaluation region when the row has none); ``cells``: per (algo, fold, arm), the mean over its runs;
+    ``groups``: per (arm, stream group, and ``all``), the mean over its cells and ``n_cells``. Runs without a member
+    log are left out and counted in ``groups`` (``n_runs_without_log``)."""
+    from . import followup as F
+
+    runs = ok_runs(out_dir)
+    logs = F.member_logs(out_dir) if len(runs) else {}
+    start = C.tail_start(C.FREEZE_AFTER_WINDOW)
+    tails = runs["tail_from"] if "tail_from" in runs else pd.Series([None] * len(runs))
+    todo, missing = [], {}
+    for key, arm, t in zip(F._jobkeys(runs) if len(runs) else [], runs.get("arm", []), tails):
+        t = pd.to_numeric(t, errors="coerce")
+        if key in logs:
+            todo.append((str(logs[key]), int(t) if pd.notna(t) else start))
+        else:
+            missing[arm] = missing.get(arm, 0) + 1
+    n = workers if workers is not None else min(8, os.cpu_count() or 1)
+    if n > 1 and len(todo) > 4:
+        with Pool(n) as pool:
+            parts = pool.map(_diversity_of_file, sorted(todo), chunksize=4)
+    else:
+        parts = [_diversity_of_file(t) for t in sorted(todo)]
+    per = pd.DataFrame([p for p in parts if p is not None])
+    if per.empty:
+        empty = pd.DataFrame(columns=DIVERSITY_RUN_COLS)
+        return {"runs": empty, "cells": empty, "groups": pd.DataFrame(columns=["arm", "group", "n_cells"])}
+    per.insert(2, "group", [_group_of(f) for f in per["fold"]])
+    per = per[DIVERSITY_RUN_COLS]
+    for c in DIVERSITY_STATS:                    # a column of None only (no challenger anywhere) is not numeric
+        per[c] = pd.to_numeric(per[c], errors="coerce")
+    cells = (per.groupby(["algo", "fold", "group", "arm"], sort=True)
+             .agg(n_runs=("seed", "size"), **{c: (c, "mean") for c in DIVERSITY_STATS},
+                  n_challengers=("n_challengers", "sum"), n_unresolved=("n_unresolved", "sum"))
+             .reset_index())
+    rows = []
+    for arm, g in cells.groupby("arm", sort=True):
+        for group in [*C.STREAM_GROUPS, "all"]:
+            sub = g if group == "all" else g[g["group"] == group]
+            if sub.empty:
+                continue
+            rows.append({"arm": arm, "group": group, "n_cells": int(len(sub)),
+                         **{c: float(sub[c].mean()) if sub[c].notna().any() else None for c in DIVERSITY_STATS},
+                         "n_challengers": int(sub["n_challengers"].sum()),
+                         "n_unresolved": int(sub["n_unresolved"].sum()),
+                         "n_runs_without_log": int(missing.get(arm, 0))})
+    return {"runs": per, "cells": cells, "groups": pd.DataFrame(rows)}
+
+
 def _save(out_dir: Path, name: str, tables: dict[str, pd.DataFrame], notes: list[str]) -> Path:
     rep = Path(out_dir) / C.REPORT_DIR.name / "readings_v2" / name
     rep.mkdir(parents=True, exist_ok=True)
@@ -1382,6 +1523,11 @@ def main(argv=None) -> None:
                     help="the out dir of the same runs with fresh children (error share and time beside them)")
     sp.add_argument("--strict", action="store_true",
                     help="exit 1, after writing, when the dir holds no ok run under child_init inherit")
+    sp = sub.add_parser("diversity")
+    sp.add_argument("--out-dir", type=Path, required=True)
+    sp.add_argument("--workers", type=int, default=None, help="processes that read the member logs")
+    sp.add_argument("--strict", action="store_true",
+                    help="exit 1, after writing, when no ok run of the dir has a member log to read")
     sp = sub.add_parser("same-identity")
     sp.add_argument("--variants", type=Path, required=True, help="the out dir that ran the same-identity variants")
     sp.add_argument("--designs", type=Path, required=True, help="the out dir that ran their designs")
@@ -1502,6 +1648,21 @@ def main(argv=None) -> None:
             C.relabel_reports([rep], *[d for d in (a.dir, a.base) if d is not None])
             raise SystemExit(f"{a.dir}: no run under child_init inherit (--strict)" if table.empty else
                              f"{a.dir}: no run matched a run of --base {a.base} (--strict)")
+    elif a.command == "diversity":
+        tables = diversity_tables(a.out_dir, a.workers)
+        rep = _save(a.out_dir, "diversity", tables, [
+            "Per run, from its member log, on the evaluation windows (from `tail_from`): `unique_active_*`, the "
+            "distinct configurations among the active members of a window; `admitted_duplicate_rate`, the share of "
+            "challengers admitted (active on the next window) whose configuration an active member of the window "
+            "they were challenged on already held; `admitted_novel_rate`, the share admitted with a configuration "
+            "that window's active set did not hold. Configurations are compared on their constructor arguments "
+            "(floats to 12 significant digits), never on the sampler's coordinates. A challenger of the last "
+            "window has no next window and is counted in `n_unresolved`, in neither rate. `cells`: the mean over a "
+            "cell's runs; `groups`: the mean over cells, per procedure and stream group. Descriptive: no interval, "
+            "no test."])
+        if a.strict and tables["runs"].empty:
+            C.relabel_reports([rep], a.out_dir)
+            raise SystemExit(f"{a.out_dir}: no ok run with a member log to read (--strict)")
     elif a.command == "same-identity":
         for d in (a.variants, a.designs):           # before anything is written: a mistyped dir makes no report
             if not (Path(d) / "runs.jsonl").exists():
@@ -1552,6 +1713,7 @@ def main(argv=None) -> None:
             "budgets": lambda: [d.split("=", 1)[1] for d in a.dirs], "variant": lambda: [a.base, a.variant],
             "same-identity": lambda: [a.variants, a.designs],
             "inheritance": lambda: [d for d in (a.dir, a.base) if d is not None],
+            "diversity": lambda: [a.out_dir],
             "freeze": lambda: [a.online, *[d.split("=", 1)[1] for d in a.dirs]]}[a.command]()
     C.relabel_reports([rep], *read)
     print(rep)

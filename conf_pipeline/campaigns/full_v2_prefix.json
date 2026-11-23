@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "name": "full_v2_prefix",
-  "description": "Review point 4: the real streams standardised with the first window's statistics, then held fixed, beside full_v2 (rolling) and its *_raw twins (none).",
+  "description": "Review point 4: the real streams standardised with the first window's statistics, then held fixed, beside full_v2 (rolling) and its *_raw twins (none); with the main arms, the three mechanism branches of build_v2.FIXED_SCALER_BRANCH_ARMS, so that renewal is also read where a stored summary keeps its meaning. Parent-clone renewal is not run here: continued tuning minus it is read under the rolling scaler only. The contrasts, the prefix identity (with s and the fitted scaling) and the diversity reading are those of e3_mechanism_v2 (CONTRAST_CAMPAIGNS).",
   "out_dir": "conf_pipeline/out/full_v2_prefix",
   "folds": [
     "covtype",
@@ -22,7 +22,10 @@
     "default",
     "scaled_default",
     "confstream",
-    "frozen_prefix"
+    "frozen_prefix",
+    "frozen_reinit",
+    "frozen_ensemble",
+    "portfolio_renewal"
   ],
   "groups": [
     {
@@ -99,7 +102,7 @@
   },
   "declared_analysis": {
     "file": "conf_pipeline/campaigns/declared_v2.json",
-    "sha256": "482c310b7f71050408011710abf1cc3b614bed98e929b3693b21cf601d2cc105"
+    "sha256": "1ea2460333a08505b35f8611684a9cf1c77e458ddd4d05a14d66555badb1a4e5"
   },
   "closed_conditions": {
     "two_machines": {
