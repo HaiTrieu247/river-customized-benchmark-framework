@@ -797,6 +797,26 @@
       "phase": "prelock"
     },
     {
+      "name": "preflight kept sets at their own budget",
+      "module": "conf_pipeline.readings_v2",
+      "args": [
+        "budgets",
+        "--dirs",
+        "ec2_1=conf_pipeline/out/_preflight/budgets_v2",
+        "--out",
+        "conf_pipeline/out/_preflight/budgets_v2",
+        "--reference",
+        "ec2_1",
+        "--margin",
+        "0.05",
+        "--strict"
+      ],
+      "reads": [
+        "conf_pipeline/out/_preflight/budgets_v2"
+      ],
+      "phase": "prelock"
+    },
+    {
       "name": "preflight freeze_v2 runs",
       "campaign": "conf_pipeline/campaigns/freeze_v2.json",
       "stage": "runs",
@@ -2473,6 +2493,27 @@
       "phase": "run"
     },
     {
+      "name": "kept sets at their own budget ec10_5",
+      "module": "conf_pipeline.readings_v2",
+      "blocking": false,
+      "args": [
+        "budgets",
+        "--dirs",
+        "ec10_5=conf_pipeline/out/budgets_v2_ec10_5",
+        "--out",
+        "conf_pipeline/out/budgets_v2_ec10_5",
+        "--reference",
+        "ec10_5",
+        "--margin",
+        "0.05",
+        "--strict"
+      ],
+      "reads": [
+        "conf_pipeline/out/budgets_v2_ec10_5"
+      ],
+      "phase": "run"
+    },
+    {
       "name": "budgets_v2 ec5_2",
       "campaign": "conf_pipeline/campaigns/budgets_v2.json",
       "stage": "runs",
@@ -2492,6 +2533,27 @@
           "portfolio_renewal"
         ]
       },
+      "phase": "run"
+    },
+    {
+      "name": "kept sets at their own budget ec5_2",
+      "module": "conf_pipeline.readings_v2",
+      "blocking": false,
+      "args": [
+        "budgets",
+        "--dirs",
+        "ec5_2=conf_pipeline/out/budgets_v2_ec5_2",
+        "--out",
+        "conf_pipeline/out/budgets_v2_ec5_2",
+        "--reference",
+        "ec5_2",
+        "--margin",
+        "0.05",
+        "--strict"
+      ],
+      "reads": [
+        "conf_pipeline/out/budgets_v2_ec5_2"
+      ],
       "phase": "run"
     },
     {

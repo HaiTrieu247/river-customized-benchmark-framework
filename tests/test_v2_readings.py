@@ -876,6 +876,24 @@ def test_the_kept_set_arms_are_read_at_the_budgets_that_ran_them_and_set_against
     assert RV.against_protocol(budgets, q.reset_index(), None).empty           # no reference, no row
 
 
+def test_against_protocol_reads_one_small_budget_alone_against_its_own_online_arm():
+    """The run plan's second reading of the kept sets: the dir of one small budget, that budget the reference, so
+    that each kept set is set against continued tuning at the same budget."""
+    values = {("A", "confstream"): 0.40, ("A", "frozen_prefix"): 0.20, ("A", "frozen_prefix_matched"): 0.30,
+              ("A", "frozen_ensemble"): 0.35, ("A", "portfolio_renewal"): 0.45}
+    budgets = {"ec10_5": _kept_runs(10, 5, values)}
+    q = RV.budget_table(budgets, reference="ec10_5")
+    assert set(q["budget"]) == {"ec10_5"} and set(q["arm"]) == set(RV.BUDGET_ARMS)
+    assert RV.reference_budget(q, "ec10_5") == "ec10_5"
+    t = RV.against_protocol(budgets, q, "ec10_5", margin=0.05).set_index("arm")
+    # every arm of the budget but its own online arm, each against that online arm
+    assert set(t.index) == set(RV.BUDGET_ARMS) - {RV.ONLINE} and set(t["budget"]) == {"ec10_5"}
+    assert t["reference"].tolist() == pytest.approx([0.40] * 4) and set(zip(t["e_size"], t["e_test"])) == {(10, 5)}
+    assert t.loc["frozen_ensemble", "delta"] == pytest.approx(0.35 - 0.40)
+    assert t.loc["portfolio_renewal", "delta"] == pytest.approx(0.45 - 0.40)
+    assert t.loc["frozen_prefix", "delta"] == pytest.approx(0.20 - 0.40)
+
+
 def test_against_protocol_pairs_the_runs_of_two_dirs_on_algorithm_stream_and_seed():
     ref = _budget_runs([("A", "covtype", s, "confstream", 20, 10, v, 3600.0) for s, v in ((101, 0.5), (102, 0.7))]
                        + [("A", "covtype", 103, "confstream", 20, 10, 0.9, 3600.0)])

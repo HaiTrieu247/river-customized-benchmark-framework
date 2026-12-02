@@ -930,6 +930,33 @@ def quality_cost_step(root: str = OUT) -> dict:
             "reads": list(dirs.values())}
 
 
+def own_budget_step(tag: str | None = None, root: str = OUT) -> dict:
+    """``readings_v2 budgets --strict`` on the dir of one small budget alone, that budget its own reference: every arm
+    the budget ran, its two kept sets (``KEPT_SET_ARMS``) among them, against continued tuning at the same budget,
+    with the declared absolute equivalence margin. ``quality_cost_step`` sets the same kept sets against continued
+    tuning at the protocol's own budget; the two readings answer different questions (what a small kept set loses
+    to the tuner the protocol runs, and what it loses to the tuner of its own size), both are run, and neither is
+    chosen here. The tables go to the budget's own dir, apart from those of ``quality_cost_step`` (the reference's
+    dir, e3_mechanism_v2's). On the campaigns' dirs (``OUT``), ``tag`` one of ``KEPT_SET_BUDGETS``: a reading of the
+    run phase, not blocking. On the miniatures' (``{OUT}/_preflight``, whatever ``tag``), the trial of that reading
+    before the lock, blocking: budgets_v2's miniature alone, which runs the kept sets, named after its budget
+    (``budget_name``) under the miniatures' protocol."""
+    trial = root != OUT
+    if trial:
+        camps = campaigns()
+        mini = preflight_override("budgets_v2", camps["budgets_v2"])
+        tag, d = budget_name({**camps["budgets_v2"]["protocol"], **mini["protocol"]}), f"{root}/budgets_v2"
+    else:
+        if tag not in KEPT_SET_BUDGETS:
+            raise ValueError(f"{tag!r} is not a budget that runs the kept sets ({', '.join(KEPT_SET_BUDGETS)})")
+        d = budget_dir(tag)
+    return {"name": "preflight kept sets at their own budget" if trial else f"kept sets at their own budget {tag}",
+            "module": "conf_pipeline.readings_v2", **({} if trial else {"blocking": False}),
+            "args": ["budgets", "--dirs", f"{tag}={d}", "--out", d, "--reference", tag,
+                     "--margin", str(DECLARED["equivalence"]["absolute"]), "--strict"],
+            "reads": [d]}
+
+
 #: The campaigns a declared family names, in the order of the declaration: each gets the declared reading once
 #: on its miniature (preflight) and once on its runs.
 FAMILY_CAMPAIGNS = tuple(dict.fromkeys(fam["campaign"] for fam in DECLARED["families"]))
@@ -1019,6 +1046,9 @@ def plan() -> dict:
         if name == "budgets_v2":
             # blocking: the quality-cost reading on this miniature beside e3_mechanism_v2's (made above), the reference
             steps.append(quality_cost_step(f"{OUT}/_preflight"))
+            # blocking: the same reading on this miniature alone, its own budget the reference (the kept sets
+            # against continued tuning at their own budget)
+            steps.append(own_budget_step(root=f"{OUT}/_preflight"))
         if name in FAMILY_CAMPAIGNS:
             # blocking: the declared reading runs once on the miniature of every campaign a declared family names,
             # before the lock, so that a crash of it is found now; the miniature's dir is named after its
@@ -1213,7 +1243,11 @@ def plan() -> dict:
             over["arms"] = [*campaigns()["budgets_v2"]["arms"], *KEPT_SET_ARMS]
         steps.append({"name": f"budgets_v2 {tag}", "campaign": cfg("budgets_v2"), "stage": "runs",
                       "config_name": f"budgets_v2_{tag}", "override": over})
-    # the protocol's own budget is read from e3's dir (BASE_BUDGET)
+        if tag in KEPT_SET_BUDGETS:
+            # the kept sets against continued tuning at this very budget, read as soon as the budget has run
+            steps.append(own_budget_step(tag))
+    # the protocol's own budget is read from e3's dir (BASE_BUDGET): among its rows, the kept sets of the small
+    # budgets against continued tuning at the protocol's budget
     steps.append(quality_cost_step())
     # last: the immutable release of every out dir above (refused on a tree with uncommitted changes). It copies the
     # dir of every campaign stage of the plan, of the three phases (release.plan_out_dirs), so it reads them all,

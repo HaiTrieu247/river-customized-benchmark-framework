@@ -157,7 +157,7 @@ def test_the_plan_opens_with_a_preflight_of_every_campaign_that_requires_every_j
         "preflight fixed-scaler prefix identity", "preflight fixed-scaler diversity", "preflight e8 contrasts",
         "preflight same-identity variants beside e3_mechanism_v2", "preflight factor effects",
         "preflight e8 prefix identity", "preflight e8 diversity", "preflight quality against cost",
-        "preflight fidelity_v2_birch_global5 beside full_v2",
+        "preflight kept sets at their own budget", "preflight fidelity_v2_birch_global5 beside full_v2",
         "preflight fidelity_v2_birch_global20 beside full_v2",
         "preflight fidelity_v2_hpstream_init2000 beside full_v2", "preflight lam_v2 beside e8_factorial",
         "preflight lam_v2 factor effects", "preflight lam_real_v2 beside e3_mechanism_v2",
@@ -287,7 +287,7 @@ def test_the_plan_reads_the_sources_before_the_lock_and_again_under_the_declared
     assert names.index("label reach of the real streams") + 1 == names.index(pre["name"]) < names.index("full_v2 runs")
     assert post["args"] == ["sources", "--out-dir", f"{B.OUT}/full_v2"] and post["blocking"] is False
     assert names.index(post["name"]) > names.index("full_v2 runs")
-    assert len(plan["steps"]) == 116
+    assert len(plan["steps"]) == 119
 
 
 def test_the_declared_rule_for_an_informative_source_is_well_formed_and_states_the_protocol():
@@ -392,7 +392,7 @@ def test_the_declared_file_states_what_the_headroom_rule_compares_and_on_which_m
 
 def test_only_the_miniatures_the_contrast_report_reads_and_the_two_lam_variants_beside_them_run_two_tuner_seeds():
     plan = runall.load_plan(DIR / "v2_all.json")
-    assert len(plan["steps"]) == 116
+    assert len(plan["steps"]) == 119
     seeds = {}
     for s in plan["steps"]:
         if s["name"].startswith("preflight ") and "campaign" in s:
@@ -522,8 +522,8 @@ def test_the_placeholders_name_the_values_still_to_decide_not_the_keys_that_hold
 
 def test_the_prelock_steps_come_first_and_no_run_stage_writes_under_a_prelock_dir():
     plan = json.loads((DIR / "v2_all.json").read_text(encoding="utf-8"))
-    assert [s["phase"] for s in plan["steps"]] == (["prelock"] * 49 + ["probe"] * 4  # counted here, not derived
-                                                   + ["run"] * 63)
+    assert [s["phase"] for s in plan["steps"]] == (["prelock"] * 50 + ["probe"] * 4  # counted here, not derived
+                                                   + ["run"] * 65)
 
     def out_dir(step):
         cfg = runall.merge(json.loads((C.REPO_ROOT / step["campaign"]).read_text(encoding="utf-8")),
@@ -1001,8 +1001,8 @@ def test_the_run_phase_runs_first_the_campaigns_the_paper_rests_on_most():
         "fidelity_v2_birch_global5 runs", "fidelity_v2_birch_global20 runs", "fidelity_v2_hpstream_init2000 runs",
         "lam_v2 runs", "lam_real_v2 runs", "inherit_v2 runs", "budgets_v2 ec15_7", "budgets_v2 ec10_5",
         "budgets_v2 ec5_2", "budgets_v2 ec20_5", "budgets_v2 ec20_2"]
-    assert len(plan["steps"]) == 116 and plan["steps"][-1]["name"] == "release"
-    assert Counter(s["phase"] for s in plan["steps"]) == {"prelock": 49, "probe": 4, "run": 63}
+    assert len(plan["steps"]) == 119 and plan["steps"][-1]["name"] == "release"
+    assert Counter(s["phase"] for s in plan["steps"]) == {"prelock": 50, "probe": 4, "run": 65}
 
 
 def test_every_reading_of_the_run_phase_stands_right_after_the_last_campaign_stage_it_reads():
@@ -2022,15 +2022,15 @@ def test_the_plans_counts_with_the_twin_as_the_runbook_states_them():
     # sample (two runs and their check)
     minis = [s for s in pre if s["name"].startswith("preflight ") and "campaign" in s]
     trials = [s for s in pre if s["name"].startswith("preflight ") and "campaign" not in s]
-    assert (len(minis), len(trials)) == (15, 27)
-    assert len(pre) == 2 + len(minis) + len(trials) + 2 + 3 == 49
+    assert (len(minis), len(trials)) == (15, 28)
+    assert len(pre) == 2 + len(minis) + len(trials) + 2 + 3 == 50
     # run: the campaign stages, the two checks on full_v2's own run, the readings and reports, the release
     stages = [s for s in run if "campaign" in s]
     checks = {"challenger timing audit", "partition identity on the run"}
     readings = [s for s in run if "module" in s and s["name"] not in checks | {"release"}]
-    assert (len(stages), len(readings)) == (21, 39)
-    assert len(run) == len(stages) + len(checks) + len(readings) + 1 == 63
-    assert len(steps) == len(pre) + len(of("probe")) + len(run) == 49 + 4 + 63 == 116
+    assert (len(stages), len(readings)) == (21, 41)
+    assert len(run) == len(stages) + len(checks) + len(readings) + 1 == 65
+    assert len(steps) == len(pre) + len(of("probe")) + len(run) == 50 + 4 + 65 == 119
 
 
 def test_the_texts_on_lam_point_from_lam_v2_to_its_twin_on_the_real_streams():
@@ -2175,6 +2175,56 @@ def test_the_quality_cost_reading_is_tried_on_the_budgets_miniature_beside_e3s_a
     flags = lambda s: [a for a in s["args"] if a.startswith("--")]  # noqa: E731
     assert flags(trial) == flags(real) == ["--dirs", "--out", "--reference", "--margin", "--strict"]
     assert real["args"][-3:] == ["--margin", str(B.DECLARED["equivalence"]["absolute"]), "--strict"]
+
+
+def test_the_kept_sets_are_also_read_against_continued_tuning_at_their_own_budget(tmp_path):
+    """Whether a small kept set is set against continued tuning at the protocol's budget or at its own is not
+    chosen in the plan: quality against cost reads the first, these steps the second, each on the dir of one small
+    budget alone with that budget as the reference."""
+    plan = runall.load_plan(DIR / "v2_all.json")
+    names = [s["name"] for s in plan["steps"]]
+    steps = {s["name"]: s for s in plan["steps"]}
+    tail = ["--margin", str(B.DECLARED["equivalence"]["absolute"]), "--strict"]
+    for tag in B.KEPT_SET_BUDGETS:
+        real, d = steps[f"kept sets at their own budget {tag}"], f"{B.OUT}/budgets_v2_{tag}"
+        assert real == {**B.own_budget_step(tag), "phase": "run"} and real["blocking"] is False
+        assert real["args"] == ["budgets", "--dirs", f"{tag}={d}", "--out", d, "--reference", tag, *tail]
+        assert real["reads"] == [d]
+        # right after the budget's own runs, which hold the kept sets and continued tuning at that budget
+        assert names.index(f"budgets_v2 {tag}") + 1 == names.index(real["name"])
+        cfg = K.load_config(runall.step_config(plan, steps[f"budgets_v2 {tag}"]))
+        assert {"confstream", *B.KEPT_SET_ARMS} <= set(cfg["arms"])
+        assert B.budget_name(cfg["protocol"]) == tag
+    # only the budgets that run the kept sets have the step
+    assert [n for n in names if n.startswith("kept sets at their own budget")] == [
+        f"kept sets at their own budget {t}" for t in B.RUN_BUDGETS if t in B.KEPT_SET_BUDGETS]
+    with pytest.raises(ValueError, match="not a budget that runs the kept sets"):
+        B.own_budget_step("ec20_5")
+    # the other reading of the same question stays: the kept sets against continued tuning at the protocol's budget
+    other = steps["quality against cost"]["args"]
+    assert other[other.index("--reference") + 1] == B.BASE_BUDGET
+    assert all(f"{t}={B.OUT}/budgets_v2_{t}" in other for t in B.KEPT_SET_BUDGETS)
+    # the trial: the budgets' miniature alone, its own budget the reference, blocking, right after the other trial
+    trial = steps["preflight kept sets at their own budget"]
+    bud = K.load_config(runall.step_config(plan, steps["preflight budgets_v2 runs"]))
+    tag = B.budget_name(bud["protocol"])
+    assert trial == {**B.own_budget_step(root=f"{B.OUT}/_preflight"), "phase": "prelock"} and "blocking" not in trial
+    assert trial["args"] == ["budgets", "--dirs", f"{tag}={bud['out_dir']}", "--out", bud["out_dir"],
+                             "--reference", tag, *tail]
+    assert trial["reads"] == [bud["out_dir"]] and tag == "ec2_1"
+    assert names.index("preflight quality against cost") + 1 == names.index(trial["name"])
+    assert {"confstream", *B.KEPT_SET_ARMS} <= set(bud["arms"])
+    # the two readings of a budget write apart: this one into the budget's dir, the other into the reference's
+    out = lambda s: s["args"][s["args"].index("--out") + 1]  # noqa: E731
+    assert out(trial) != out(steps["preflight quality against cost"])
+    assert all(out(steps[f"kept sets at their own budget {t}"]) != out(steps["quality against cost"])
+               for t in B.KEPT_SET_BUDGETS)
+    # the trial's very arguments on a dir with no run: the reading writes its tables, then --strict fails
+    empty = B.own_budget_step(root=str(tmp_path))
+    Path(empty["reads"][0]).mkdir()
+    with pytest.raises(SystemExit, match=r"quality_cost has no rows and against_protocol has no rows \(--strict\)"):
+        RV.main(empty["args"])
+    assert (tmp_path / "budgets_v2" / "report" / "readings_v2" / "budgets" / "budgets.md").is_file()
 
 
 def test_the_budgets_miniature_runs_every_arm_a_budget_runs_at_a_budget_below_e3s_miniature():
