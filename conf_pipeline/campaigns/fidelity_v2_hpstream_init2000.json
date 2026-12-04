@@ -85,13 +85,13 @@
   },
   "locked_to_repo_constants": [],
   "operational": {
-    "timeout_s": 172800,
+    "timeout_s": 136800,
     "workers": 16,
-    "timeout_source": "48 h, twice e3_mechanism.json's projection for its longest job; to be replaced by the measurement of the timeout probe (campaign timeout_probe_v2, phase probe)"
+    "timeout_source": "38 h: 3 x the longest job the timeout probe measured on the machine of the full run (campaign timeout_probe_v2, phase probe: CluStream kdd99 confstream, tuner seed 101, 44 600.9 s), rounded up to a whole hour"
   },
   "declared_analysis": {
     "file": "conf_pipeline/campaigns/declared_v2.json",
-    "sha256": "1ea2460333a08505b35f8611684a9cf1c77e458ddd4d05a14d66555badb1a4e5"
+    "sha256": "3aa6d38337a4445f4334f7e1f5e31a5db4fb4da4b1ca99ab8f37db0de77b3516"
   },
   "closed_conditions": {
     "two_machines": {
@@ -101,6 +101,10 @@
     "real_stream_smoke": {
       "by": "evidence",
       "note": "the plan's steps 'repeat sample a' and 'repeat sample b' each run 12 jobs: the algorithms CluStream, DBSTREAM and STREAMKMeans on the streams covtype and scale_drift (covtype is real) under the arms default and confstream, with full_v2's protocol in every key but the cap: h 1000, E 20, C 10, 30 000 observations. The plan's blocking step 'repeat check' requires every job ok and identical in the two runs (windows, member logs, shadow logs, lifecycle). This smoke does not cover the campaigns' other algorithms, arms and streams, nor the larger ensemble frozen_prefix_matched builds before the freeze (_common.matched_sizes), which before the lock runs at full length only in the timeout probe (campaign timeout_probe_v2, phase probe)."
+    },
+    "timeout_measured": {
+      "by": "evidence",
+      "note": "timeout_s is 3 x the longest job of conf_pipeline/out/timeout_probe_v2 (44600.92644872799 s), rounded up to an hour; the factor covers what the measurement does not hold: the streams, arms, tuner seeds, pinned settings, fixed sampling schedules and child initialisations it did not run (the pins BIRCH.n_macro_clusters=5 of fidelity_v2_birch_global5, BIRCH.n_macro_clusters=20 of fidelity_v2_birch_global20 and HPStreamStableLabels.n_samples_init=2000 of fidelity_v2_hpstream_init2000; the fixed lams 0.05 of lam_v2 and 0.05 of lam_real_v2; the child initialisation inherit of inherit_v2), and the load of a full machine, since the probe runs 18 jobs: once fewer of them are left than there are workers, those still running have idle workers beside them, where a campaign of many more jobs than workers keeps every worker busy for nearly all of its run. conf_pipeline/out/timeout_probe_v2 is the out dir of the campaign timeout_probe_v2, which runs 9 algorithms on the stream kdd99 under the arms confstream and frozen_prefix_matched, with tuner seed 101 and full_v2's protocol"
     }
   }
 }

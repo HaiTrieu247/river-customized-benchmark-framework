@@ -1,20 +1,6 @@
 {
   "schema": 1,
-  "placeholders": [
-    "families",
-    "equivalence.relative",
-    "equivalence.scale_arm",
-    "equivalence.min_denominator",
-    "replicates.level",
-    "informative_source",
-    "headroom.gap",
-    "headroom.ceiling",
-    "headroom.split",
-    "static_reference.block_windows",
-    "static_reference.min_blocks_per_half",
-    "heldout_choice",
-    "axis_rule"
-  ],
+  "placeholders": [],
   "families": [
     {
       "name": "real",

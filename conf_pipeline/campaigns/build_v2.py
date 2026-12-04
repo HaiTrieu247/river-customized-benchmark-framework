@@ -54,16 +54,19 @@ PROTOCOL = {
     "tie_break": "micro_clusters", "log_members": True, "signals": [], "signal_noise": "label", "cmm": True,
     "score_partition": "snapshot", "stream_scaling": "protocol", "scaling_window": None, "equivalence_margin": 0.05,
 }
-#: Placeholder until the timeout probe (campaign timeout_probe_v2, phase probe) measures the jobs the timeout is set
-#: from (``TIMEOUT_MEASUREMENT``): 48 h, twice the projection e3_mechanism.json carries for its longest job.
-OPERATIONAL = {"timeout_s": 172800, "workers": 16,
-               "timeout_source": "48 h, twice e3_mechanism.json's projection for its longest job; to be replaced by "
-                                 "the measurement of the timeout probe (campaign timeout_probe_v2, phase probe)"}
+#: Set on 2026-12-04 from the timeout probe (campaign timeout_probe_v2, phase probe), run on the machine of the full
+#: run (``TIMEOUT_MEASUREMENT``): 38 h. Before the measurement it was a placeholder of 48 h, twice the projection
+#: e3_mechanism.json carries for its longest job.
+OPERATIONAL = {"timeout_s": 136800, "workers": 16,
+               "timeout_source": "38 h: 3 x the longest job the timeout probe measured on the machine of the full "
+                                 "run (campaign timeout_probe_v2, phase probe: CluStream kdd99 confstream, tuner "
+                                 "seed 101, 44 600.9 s), rounded up to a whole hour"}
 #: The measurement ``OPERATIONAL["timeout_s"]`` is set from, filled in by the author once the timeout probe has
 #: run: ``from`` (the out dir measured), ``longest_s`` (its longest job, in seconds) and ``factor`` (timeout_s is
 #: factor x longest_s, rounded up to an hour). While it is None the campaign condition ``timeout_measured``
 #: stays open (``closed_conditions``).
-TIMEOUT_MEASUREMENT: dict | None = None
+TIMEOUT_MEASUREMENT: dict | None = {"from": "conf_pipeline/out/timeout_probe_v2", "longest_s": 44600.92644872799,
+                                    "factor": 3}
 #: The timeout the timeout probe's reading proposes (``conf_pipeline.cost --propose-timeout``) is this many times
 #: the longest job the probe measured, rounded up to an hour: the factor covers the arms, streams, tuner seeds,
 #: pinned settings (a campaign's ``protocol.pins``), fixed sampling schedules (a ``protocol.lam`` other than None)
@@ -187,10 +190,8 @@ def closed_conditions(built: dict | None = None) -> dict:
 #: campaign names it by its hash, and conf_pipeline.declared refuses a reading that departs from it.
 DECLARED = {
     "schema": 1,
-    "placeholders": ["families", "equivalence.relative", "equivalence.scale_arm", "equivalence.min_denominator",
-                     "replicates.level", "informative_source", "headroom.gap", "headroom.ceiling", "headroom.split",
-                     "static_reference.block_windows", "static_reference.min_blocks_per_half", "heldout_choice",
-                     "axis_rule"],
+    # emptied on 2026-12-04: the thirteen values it listed were decided as written on 2026-12-02
+    "placeholders": [],
     # the second contrast is continued tuning minus parent-clone renewal (plan 7): configuration perturbation with the
     # replacement rule held fixed; it replaced continued minus portfolio renewal, which carried the difference of
     # replacement rule

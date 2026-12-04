@@ -1347,7 +1347,7 @@
         "--stat",
         "max",
         "--timeout",
-        "172800",
+        "136800",
         "--propose-timeout",
         "3",
         "--out",
